@@ -109,13 +109,34 @@ def convex_intersection_area(poly1: np.ndarray, poly2: np.ndarray) -> float:
 # Rotated BEV / 3D IoU (LiDAR boxes: x,y,z,dx,dy,dz,heading)
 # --------------------------------------------------------------------------- #
 def _bev_intersection_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
+    """Pairwise BEV intersection areas, exact but fast.
+
+    Two rotated rectangles can only intersect if their axis-aligned bounding boxes
+    overlap. That AABB test is fully vectorized (pure arithmetic over the N×M grid),
+    so the expensive exact polygon clip runs only on the handful of near candidates —
+    turning full-grid anchor assignment (hundreds of thousands of anchors) from
+    minutes into ~a second, with identical results.
+    """
     a_corners = boxes_to_bev_corners(boxes_a).reshape(-1, 4, 2)
     b_corners = boxes_to_bev_corners(boxes_b).reshape(-1, 4, 2)
     n, m = len(a_corners), len(b_corners)
     inter = np.zeros((n, m), dtype=np.float64)
-    for i in range(n):
-        for j in range(m):
-            inter[i, j] = convex_intersection_area(a_corners[i], b_corners[j])
+    if n == 0 or m == 0:
+        return inter
+
+    # Axis-aligned bounding boxes of each rotated rectangle.
+    a_min, a_max = a_corners.min(axis=1), a_corners.max(axis=1)   # (n, 2)
+    b_min, b_max = b_corners.min(axis=1), b_corners.max(axis=1)   # (m, 2)
+
+    # AABB-overlap mask (n, m): overlap on both x and y is necessary for intersection.
+    overlap = (
+        (a_min[:, None, 0] <= b_max[None, :, 0]) & (b_min[None, :, 0] <= a_max[:, None, 0])
+        & (a_min[:, None, 1] <= b_max[None, :, 1]) & (b_min[None, :, 1] <= a_max[:, None, 1])
+    )
+
+    # Exact rotated-rectangle clip only for candidate pairs.
+    for i, j in zip(*np.nonzero(overlap)):
+        inter[i, j] = convex_intersection_area(a_corners[i], b_corners[j])
     return inter
 
 

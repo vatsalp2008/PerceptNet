@@ -155,3 +155,44 @@ def test_iou_matrix_shape():
     a = np.zeros((3, 7)); a[:, 3:6] = 1.0
     b = np.zeros((4, 7)); b[:, 3:6] = 1.0
     assert iou_3d(a, b).shape == (3, 4)
+
+
+def _brute_iou_bev(a, b):
+    """Reference: exact rotated IoU over every pair, no AABB prefilter."""
+    from perceptnet.geometry.boxes import box_bev_area, boxes_to_bev_corners
+    from perceptnet.geometry.iou import convex_intersection_area
+
+    ac = boxes_to_bev_corners(a).reshape(-1, 4, 2)
+    bc = boxes_to_bev_corners(b).reshape(-1, 4, 2)
+    aa, ba = box_bev_area(a), box_bev_area(b)
+    out = np.zeros((len(ac), len(bc)))
+    for i in range(len(ac)):
+        for j in range(len(bc)):
+            inter = convex_intersection_area(ac[i], bc[j])
+            union = aa[i] + ba[j] - inter
+            out[i, j] = inter / union if union > 0 else 0.0
+    return out
+
+
+def test_prefiltered_iou_matches_bruteforce():
+    # Random rotated boxes with a mix of overlapping and disjoint pairs.
+    rng = np.random.default_rng(0)
+    n, m = 60, 40
+    a = np.zeros((n, 7)); b = np.zeros((m, 7))
+    a[:, :2] = rng.uniform(-20, 20, (n, 2)); a[:, 3:6] = rng.uniform(1, 5, (n, 3)); a[:, 6] = rng.uniform(-np.pi, np.pi, n)
+    b[:, :2] = rng.uniform(-20, 20, (m, 2)); b[:, 3:6] = rng.uniform(1, 5, (m, 3)); b[:, 6] = rng.uniform(-np.pi, np.pi, m)
+    fast = iou_bev(a, b)
+    assert fast.shape == (n, m)
+    assert np.allclose(fast, _brute_iou_bev(a, b), atol=1e-9)
+    assert (fast > 0).any() and (fast == 0).any()   # exercised both prefilter branches
+
+
+def test_iou_scales_to_many_boxes():
+    # Sparse layout (most pairs disjoint) — completes quickly thanks to the prefilter.
+    rng = np.random.default_rng(1)
+    n = 4000
+    a = np.zeros((n, 7)); a[:, :2] = rng.uniform(-70, 70, (n, 2)); a[:, 3:6] = 2.0
+    gt = np.array([[0, 0, 0, 4, 1.6, 1.5, 0.3], [30, -10, 0, 4, 1.6, 1.5, -1.0]])
+    out = iou_bev(a, gt)
+    assert out.shape == (n, 2)
+    assert np.all((out >= 0) & (out <= 1.0 + 1e-9))

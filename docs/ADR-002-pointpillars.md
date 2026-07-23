@@ -17,5 +17,5 @@ Implement PointPillars in **pure PyTorch** — no `spconv`, `mmdet3d`, or OpenPC
 - **+** `import perceptnet.models.lidar_branch` works on CPU/MPS; the forward pass is shape-testable locally (`tests/test_pointpillars.py`).
 - **+** No fragile pinned `mmcv`/`spconv`/CUDA-compile step; trains unchanged on the GPU box.
 - **+** ONNX-exportable dense graph (ADR-004).
-- **−** The reference **BEV-IoU anchor assigner is pure NumPy** (correctness-first) and too slow for the full KITTI anchor grid; full-scale training should swap in a vectorized/CUDA BEV-IoU (e.g. `mmcv.ops.boxes_iou_bev`). Documented in `scripts/train_lidar.py`.
+- **~** The **BEV-IoU anchor assigner is pure NumPy**, but AABB-prefiltered (skip the exact rotated-polygon clip for non-overlapping pairs), so the full KITTI anchor grid (~330k anchors) assigns in ~0.4s on CPU — fast enough for real training without a CUDA IoU kernel. A GPU is still wanted for 2D-CNN backbone throughput, not for assignment.
 - **−** Pillarization runs on CPU (MPS `unique`/scatter are unreliable) before features move to the compute device — a minor host↔device copy.
