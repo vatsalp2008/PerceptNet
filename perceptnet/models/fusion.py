@@ -51,20 +51,17 @@ def boxes_lidar_to_image_rois(
     uv = uv.reshape(n, 8, 2)
     depth = depth.reshape(n, 8)
 
+    # min / max over the corners in front of the camera, vectorized over boxes
+    front = depth > 1e-3                                         # (N, 8)
+    any_front = front.any(axis=1)
+    lo = np.where(front[..., None], uv, np.inf).min(axis=1)     # (N, 2)
+    hi = np.where(front[..., None], uv, -np.inf).max(axis=1)
     rois = np.zeros((n, 4))
-    valid = np.zeros(n, dtype=bool)
-    for i in range(n):
-        front = depth[i] > 1e-3
-        if not front.any():
-            continue
-        pts = uv[i][front]
-        x1, y1 = pts.min(axis=0)
-        x2, y2 = pts.max(axis=0)
-        rois[i] = [
-            np.clip(x1, 0, w - 1), np.clip(y1, 0, h - 1),
-            np.clip(x2, 0, w - 1), np.clip(y2, 0, h - 1),
-        ]
-        valid[i] = (rois[i, 2] > rois[i, 0]) and (rois[i, 3] > rois[i, 1])
+    rois[any_front] = np.concatenate([lo, hi], axis=1)[any_front]
+    rois[:, [0, 2]] = np.clip(rois[:, [0, 2]], 0, w - 1)
+    rois[:, [1, 3]] = np.clip(rois[:, [1, 3]], 0, h - 1)
+    valid = any_front & (rois[:, 2] > rois[:, 0]) & (rois[:, 3] > rois[:, 1])
+    rois[~any_front] = 0.0
     return rois, valid
 
 
@@ -84,8 +81,8 @@ def roi_align_features(
     """
     from torchvision.ops import roi_align
 
-    rois = torch.as_tensor(rois, dtype=torch.float32)
-    batch_index = torch.zeros((len(rois), 1), dtype=torch.float32)
+    rois = torch.as_tensor(rois, dtype=feature_map.dtype, device=feature_map.device).reshape(-1, 4)
+    batch_index = torch.zeros((len(rois), 1), dtype=feature_map.dtype, device=feature_map.device)
     rois_b = torch.cat([batch_index, rois], dim=1)            # (N, 5): [batch, x1,y1,x2,y2]
     return roi_align(feature_map, rois_b, output_size=output_size, spatial_scale=spatial_scale, aligned=True)
 
@@ -103,6 +100,8 @@ class ROIFusionHead(nn.Module):
         num_classes: int = 3,
     ):
         super().__init__()
+        self.roi_size = roi_size
+        self.image_channels = image_channels
         self.image_feat_dim = image_feat_dim
         self.lidar_proj = nn.Linear(lidar_channels, lidar_feat_dim)
         self.image_proj = nn.Linear(image_channels * roi_size * roi_size, image_feat_dim)
@@ -113,24 +112,33 @@ class ROIFusionHead(nn.Module):
         )
         self.cls_head = nn.Linear(64, num_classes)
         self.box_head = nn.Linear(64, 7)        # box refinement residual
+        # start as the identity refinement: the head can only move a proposal once it has
+        # learned to, instead of perturbing every LiDAR box from the first step
+        nn.init.zeros_(self.box_head.weight)
+        nn.init.zeros_(self.box_head.bias)
 
     def forward(
         self,
         lidar_feats: torch.Tensor,
         roi_image_feats: Optional[torch.Tensor] = None,
         camera_available: bool = True,
+        image_valid: Optional[torch.Tensor] = None,
     ) -> dict:
         """Args:
             lidar_feats: ``(N, lidar_channels)`` per-proposal LiDAR features.
             roi_image_feats: ``(N, C, roi, roi)`` ROIAligned image features, or ``None``.
             camera_available: when False (or features missing), image branch is
                 zero-filled (modality dropout).
+            image_valid: optional ``(N,)`` bool; proposals whose box does not project
+                into the image get a zero image vector too (same contract per box).
         """
         n = lidar_feats.shape[0]
         lidar_vec = self.lidar_proj(lidar_feats)
 
         if camera_available and roi_image_feats is not None:
             img_vec = self.image_proj(roi_image_feats.reshape(n, -1))
+            if image_valid is not None:
+                img_vec = img_vec * torch.as_tensor(image_valid, device=img_vec.device).reshape(n, 1).to(img_vec.dtype)
         else:
             img_vec = torch.zeros((n, self.image_feat_dim), device=lidar_feats.device, dtype=lidar_feats.dtype)
 

@@ -1,118 +1,286 @@
 #!/usr/bin/env python
-"""Train the ROI fusion head on top of a (frozen) LiDAR branch + camera branch.
+"""Train the ROI fusion head on top of the frozen LiDAR and camera branches.
 
-Real training runs on a CUDA box (``make train-fusion``) and uses the camera. Use
-``--smoke`` to verify the fusion-head training step on the fixture (CPU, LiDAR-only,
-no network/weights download).
+    python scripts/train_fusion.py                       # needs a trained LiDAR checkpoint
+    python scripts/train_fusion.py --resume auto
+    python scripts/train_fusion.py --no-camera           # ablation: same head, LiDAR features only
+    python scripts/train_fusion.py --smoke               # one step on the fixture (CPU)
 
-Proposal-level targets: each LiDAR proposal is matched to the best ground-truth box
-by 3D IoU; matches above ``--iou-thr`` get that GT's class + an encoded box
-refinement, and the head learns classification + refinement on them.
+Per frame: LiDAR proposals (frozen PointPillars, no grad) plus noisy copies of the GT
+boxes -> camera FPN features ROIAligned over each projected box (frozen YOLO, no
+grad; dropped with probability ``train.camera_dropout`` per ADR-006) -> fusion head
+(trained) -> BCE re-scoring + box-refinement loss against 3D-IoU-matched GT.
+
+Validation reports three rows on the val split, which is the experiment the
+fusion module exists for:
+    lidar_only            first-stage PointPillars output
+    fusion                second stage with camera features
+    fusion (no camera)    same head, image features zero-filled
+The ``--no-camera`` ablation trains the second stage without images, separating
+"a second stage helps" from "the camera helps".
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import torch
-import torch.nn.functional as F
 import yaml
-
-from perceptnet.data.kitti_dataset import KITTIDataset
-from perceptnet.geometry.iou import iou_3d
-from perceptnet.models.fusion import ROIFusionHead
-from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
-from perceptnet.models.losses import smooth_l1_loss
-from perceptnet.models.perceptnet import PerceptNet
-from perceptnet.models.target_assigner import encode_box_residuals
-from perceptnet.utils import get_device, seed_everything
+from torch.utils.data import DataLoader
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
+from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
+from perceptnet.models.builder import build_camera, build_fusion_head, build_lidar, probe_image_channels  # noqa: E402
+from perceptnet.models.perceptnet import PerceptNet, gather_bev_features  # noqa: E402
+from perceptnet.training import (  # noqa: E402
+    fusion_loss,
+    fusion_targets,
+    jitter_boxes,
+    load_checkpoint,
+    save_checkpoint,
+)
+from perceptnet.utils import get_device, seed_everything  # noqa: E402
+
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
+FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
 
 
-def fusion_step(model: PerceptNet, sample, loss_classes: int, iou_thr: float, device):
-    """One fusion-head training step on a single frame (LiDAR-only path)."""
-    out = model.predict(sample["points"].to(device), modality="lidar_only")
-    proposals = out["boxes"]
-    if len(proposals) == 0:
-        return None
-
-    gt = sample["boxes_3d"]
-    gt_labels = sample["labels"]
-    if len(gt) == 0:
-        return None
-
-    iou = torch.as_tensor(iou_3d(proposals.cpu().numpy(), gt.numpy()))   # (N, M)
-    best_iou, best_gt = iou.max(dim=1)
-    positive = best_iou >= iou_thr
-    if not positive.any():
-        return None
-
-    pos_idx = positive.nonzero(as_tuple=True)[0]
-    cls_logits = out["cls_logits"][pos_idx]
-    cls_target = gt_labels[best_gt[pos_idx]]
-    cls_loss = F.cross_entropy(cls_logits, cls_target)
-
-    refine = out["box_refine"][pos_idx]
-    target_refine = encode_box_residuals(gt[best_gt[pos_idx]], proposals[pos_idx].cpu())
-    box_loss = smooth_l1_loss(refine.cpu(), target_refine)
-    return cls_loss + box_loss
+def first(batch):
+    return batch[0]
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Train the ROI fusion head")
-    parser.add_argument("--config", default=str(REPO / "configs" / "fusion.yaml"))
-    parser.add_argument("--smoke", action="store_true", help="1-step wiring test on the fixture (CPU OK)")
-    parser.add_argument("--iou-thr", type=float, default=0.25)
-    args = parser.parse_args()
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Train the ROI fusion head")
+    p.add_argument("--config", default=str(REPO / "configs" / "fusion.yaml"))
+    p.add_argument("--lidar-config", default=None)
+    p.add_argument("--lidar-checkpoint", default=None)
+    p.add_argument("--camera-weights", default=None)
+    p.add_argument("--no-camera", action="store_true", help="train the second stage on LiDAR features only")
+    p.add_argument("--data-root", default=None)
+    p.add_argument("--checkpoint-dir", default=None)
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--resume", default=None, help="path or 'auto'")
+    p.add_argument("--eval-every", type=int, default=None)
+    p.add_argument("--val-frames", type=int, default=None)
+    p.add_argument("--max-frames", type=int, default=None, help="limit frames per epoch (timing)")
+    p.add_argument("--time-budget-min", type=float, default=None,
+                   help="stop cleanly before an epoch that would overrun this many minutes (resume later)")
+    p.add_argument("--fixture", action="store_true")
+    p.add_argument("--overfit", type=int, default=None)
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="auto")
+    return p.parse_args(argv)
 
-    seed_everything(0)
-    cfg_dict = yaml.safe_load(Path(args.config).read_text())
-    device = get_device()
 
-    if args.smoke:
-        print("[smoke] verifying the fusion-head training step on the mini-KITTI fixture")
-        pp_cfg = PointPillarsConfig(pc_range=(0.0, -8.0, -3.0, 11.2, 8.0, 1.0))
-        dataset = KITTIDataset(FIXTURE, split="training")
-    else:
-        pp_cfg = PointPillarsConfig()
-        dataset = KITTIDataset(cfg_dict.get("dataset", {}).get("root", "data/kitti"), split="training")
-        if device.type != "cuda":
-            print("[warn] no CUDA — run full fusion training in docker/Dockerfile.cuda.")
+def main(argv=None):
+    args = parse_args(argv)
+    seed_everything(args.seed)
+    gen = torch.Generator().manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    fcfg = yaml.safe_load(Path(args.config).read_text())
+    lidar_cfg_path = Path(args.lidar_config or REPO / fcfg.get("lidar_config", "configs/kitti_pointpillars.yaml"))
+    lcfg = yaml.safe_load(lidar_cfg_path.read_text())
+    tcfg, tgt = fcfg["train"], fcfg["targets"]
+    device = get_device(args.device)
+    fixture = args.fixture or args.smoke
+    classes = tuple(lcfg["dataset"]["classes"])
 
-    lidar = PointPillars(pp_cfg).to(device).eval()
-    if not args.smoke and Path(cfg_dict["lidar_checkpoint"]).exists():
-        lidar.load_state_dict(torch.load(cfg_dict["lidar_checkpoint"], map_location=device))
-    for p in lidar.parameters():            # freeze LiDAR branch
+    overrides = {"pc_range": FIXTURE_PC_RANGE} if fixture else {}
+    lidar_ckpt = args.lidar_checkpoint or (None if args.smoke else fcfg["lidar_checkpoint"])
+    lidar = build_lidar(lcfg, lidar_ckpt, device, **overrides)
+    for p in lidar.parameters():
         p.requires_grad_(False)
+    if lidar_ckpt is None:
+        print("[warn] no LiDAR checkpoint: proposals come from an untrained branch (smoke only)")
 
-    fcfg = cfg_dict["fusion"]
-    fusion_head = ROIFusionHead(
-        lidar_channels=fcfg["lidar_channels"], image_channels=fcfg["image_channels"],
-        roi_size=fcfg["roi_size"], num_classes=fcfg["num_classes"],
-    ).to(device).train()
+    # --smoke stays offline unless camera weights are given explicitly
+    no_camera = args.no_camera or (args.smoke and not args.camera_weights)
+    camera = None if no_camera else build_camera(fcfg, device, args.camera_weights)
+    image_channels = probe_image_channels(camera, fcfg["camera"]["fpn_level"]) if camera is not None else 1
+    head = build_fusion_head(fcfg, lidar.backbone.out_channels, image_channels).to(device)
+    model = PerceptNet.from_config(lidar, lcfg.get("postprocess"), fusion_head=head, camera_branch=camera,
+                                   fpn_level=fcfg["camera"]["fpn_level"], fpn_stride=fcfg["camera"]["fpn_stride"],
+                                   score_fusion=fcfg["fusion"].get("score_fusion", "geometric"))
 
-    model = PerceptNet(lidar, fusion_head, camera_branch=None, score_threshold=0.0, top_k=50)
-    optimizer = torch.optim.AdamW(fusion_head.parameters(), lr=cfg_dict["train"]["lr"])
+    root = args.data_root or (str(FIXTURE) if fixture else lcfg["dataset"]["root"])
+    if fixture:
+        train_ids = val_ids = None
+    else:
+        train_ids, val_ids = read_split(lcfg["dataset"]["train_split"]), read_split(lcfg["dataset"]["val_split"])
+    if args.overfit is not None:
+        ids = train_ids or sorted(p.stem for p in (Path(root) / "training" / "velodyne").glob("*.bin"))
+        train_ids = val_ids = ids[: args.overfit]
+    fov = lcfg["dataset"].get("fov_only", True)
+    train_set = KITTIDataset(root, "training", classes=classes, frame_ids=train_ids, fov_only=fov,
+                             load_image=camera is not None)
+    val_n = args.val_frames if args.val_frames is not None else tcfg.get("val_frames", 0)
+    if val_ids and val_n and val_n < len(val_ids):
+        val_ids = [val_ids[i] for i in np.linspace(0, len(val_ids) - 1, val_n).round().astype(int)]
+    val_set = KITTIDataset(root, "training", classes=classes, frame_ids=val_ids, fov_only=fov,
+                           load_image=camera is not None)
+    workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
+    loader = DataLoader(train_set, batch_size=1, shuffle=not args.smoke, num_workers=workers,
+                        collate_fn=first, persistent_workers=workers > 0)
+
+    def frame_loss(sample, camera_on: bool):
+        with torch.no_grad():
+            props = model.propose(sample["points"].to(device))
+            extra = jitter_boxes(sample["boxes_3d"].to(device), tgt.get("gt_jitter", 0),
+                                 tgt.get("jitter_std", [0.25] * 7), gen)
+            boxes = torch.cat([props["boxes"], extra], 0)
+            feats = torch.cat([props["features"], gather_bev_features(props["bev_features"], extra, lidar.cfg)], 0)
+            roi = valid = None
+            if camera_on and len(boxes):
+                roi, valid = model.image_features(sample["image"], sample["calib"], boxes, sample["image_shape"])
+        if len(boxes) == 0:
+            return None
+        fused = head(feats, roi, camera_available=roi is not None, image_valid=valid)
+        targets = fusion_targets(boxes, sample["boxes_3d"], sample["labels"], len(classes),
+                                 tgt["fg_iou"], tgt["bg_iou"])
+        return fusion_loss(fused, targets, tcfg.get("box_weight", 1.0))
 
     if args.smoke:
-        sample = dataset[0]
-        loss = fusion_step(model, sample, fcfg["num_classes"], args.iou_thr, device)
-        if loss is None:
-            print("[smoke] no positive proposals matched GT (untrained LiDAR) — head still wired; "
-                  "run with trained LiDAR weights for a meaningful step.")
-            return
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
-        print(f"[smoke] step 0: fusion loss={loss.item():.4f}")
-        print("[smoke] OK — fusion-head forward/backward/step wired correctly.")
+        print("[smoke] fusion-head training step on the mini-KITTI fixture")
+        opt = torch.optim.AdamW(head.parameters(), lr=1e-3)
+        head.train()
+        losses = frame_loss(train_set[0], camera is not None)
+        opt.zero_grad()
+        losses["loss"].backward()
+        opt.step()
+        print(f"[smoke] loss={losses['loss'].item():.4f} (cls={losses['cls_loss'].item():.4f} "
+              f"box={losses['box_loss'].item():.4f}); {int(losses['num_fg'])} foreground proposals")
+        print("[smoke] OK - proposals -> ROI features -> fusion head -> loss -> backward -> step")
         return
 
-    print("[info] full fusion training loop would iterate the dataset here with the camera enabled; "
-          "see ADR-001/ADR-006. Run on the CUDA box.")
+    epochs = args.epochs or tcfg["epochs"]
+    batch_frames = tcfg.get("batch_size", 8)
+    frames_per_epoch = len(train_set) if args.max_frames is None else min(len(train_set), args.max_frames)
+    steps_per_epoch = max(1, math.ceil(frames_per_epoch / batch_frames))
+    optimizer = torch.optim.AdamW(head.parameters(), lr=args.lr or tcfg["lr"],
+                                  weight_decay=tcfg.get("weight_decay", 0.01))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * steps_per_epoch)
+
+    ckpt_dir = Path(args.checkpoint_dir or tcfg["checkpoint_dir"])
+    if fixture and not args.checkpoint_dir:
+        ckpt_dir = REPO / "outputs" / "fixture_fusion"
+    if args.no_camera and not args.checkpoint_dir:
+        ckpt_dir = ckpt_dir.with_name(ckpt_dir.name + "_no_camera")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"image_channels": image_channels, "camera": camera is not None,
+            "camera_half": bool(camera is not None and camera.half),
+            "camera_weights": args.camera_weights or fcfg["camera"]["weights"], "lidar_checkpoint": str(lidar_ckpt)}
+    metrics_path = ckpt_dir / "metrics.jsonl"
+
+    start_epoch, step = 0, 0
+    if args.resume:
+        path = ckpt_dir / "last.pth" if args.resume == "auto" else Path(args.resume)
+        if path.exists():
+            ck = load_checkpoint(path, head, optimizer, scheduler, map_location=device)
+            start_epoch, step = ck["epoch"], ck["step"]
+            print(f"resumed from {path}: {start_epoch} epochs done")
+        elif args.resume != "auto":
+            raise FileNotFoundError(path)
+
+    def log(rec):
+        with metrics_path.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    lidar_only_row = {}          # the LiDAR branch is frozen: its row is computed once per job
+
+    def validate():
+        head.eval()
+        rows = {"lidar_only": lambda s: model.predict(s["points"].to(device), modality="lidar_only"),
+                "fusion_no_camera": lambda s: model.predict(s["points"].to(device), modality="fusion")}
+        if camera is not None:
+            rows["fusion"] = lambda s: model.predict(s["points"].to(device), s["image"], s["calib"],
+                                                     modality="fusion", image_shape=s["image_shape"])
+        out = {}
+        for name, fn in rows.items():
+            if name == "lidar_only" and lidar_only_row:
+                out[name] = lidar_only_row
+                continue
+            res, timing = evaluate_model(fn, val_set, classes,
+                                         min_overlaps=lcfg.get("eval", {}).get("iou_thresholds"),
+                                         interpolation="exact" if len(val_set) < 100 else "official",
+                                         log_every=0)
+            out[name] = {"results": res, "mAP3d_mod_R40": moderate_map(res, "3d"),
+                         "mAPbev_mod_R40": moderate_map(res, "bev"), "ms_per_frame": timing["mean_ms"]}
+            if name == "lidar_only":
+                lidar_only_row.update(out[name])
+            print(f"--- {name}  (3D mAP Mod R40 = {out[name]['mAP3d_mod_R40']:.2f}, "
+                  f"{timing['mean_ms']:.0f} ms/frame)\n{format_kitti_results(res)}", flush=True)
+        head.train()
+        return out
+
+    eval_every = args.eval_every if args.eval_every is not None else tcfg.get("eval_every", 5)
+    log_every = tcfg.get("log_every", 200)
+    dropout = tcfg.get("camera_dropout", 0.2)
+    print(f"training fusion head on {frames_per_epoch} frames/epoch ({batch_frames} frames/step), "
+          f"camera={'on' if camera else 'off'} (dropout {dropout if camera else '-'}), epochs "
+          f"{start_epoch + 1}..{epochs}, device {device}; validating on {len(val_set)} frames")
+
+    head.train()
+    t_job = time.time()
+    epoch_times = []
+    for epoch in range(start_epoch, epochs):
+        if args.time_budget_min and epoch_times:
+            needed = (max(epoch_times[-3:]) + (1800 if eval_every and (epoch + 1) % eval_every == 0 else 0)) / 60
+            if (time.time() - t_job) / 60 + needed > args.time_budget_min:
+                print(f"time budget: stopping before epoch {epoch + 1}; resume with --resume auto", flush=True)
+                break
+        t0 = time.time()
+        optimizer.zero_grad(set_to_none=True)
+        acc, n_acc, running = 0, 0, []
+        for i, sample in enumerate(loader):
+            if i >= frames_per_epoch:
+                break
+            camera_on = camera is not None and rng.random() >= dropout
+            losses = frame_loss(sample, camera_on)
+            if losses is None:
+                continue
+            if not math.isfinite(losses["loss"].item()):
+                raise FloatingPointError(f"non-finite fusion loss at epoch {epoch} frame {i}")
+            (losses["loss"] / batch_frames).backward()
+            running.append({k: float(v.detach()) for k, v in losses.items()})
+            acc += 1
+            if acc == batch_frames or i == frames_per_epoch - 1:
+                torch.nn.utils.clip_grad_norm_(head.parameters(), 10.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                acc = 0
+                step += 1
+                n_acc += 1
+                if step % max(1, log_every // batch_frames) == 0 or n_acc == 1:
+                    mean = {k: float(np.mean([r[k] for r in running])) for k in running[0]}
+                    running = []
+                    rec = {"type": "train", "epoch": epoch + 1, "step": step, "lr": scheduler.get_last_lr()[0], **mean}
+                    log(rec)
+                    print(f"epoch {epoch + 1} step {step}: loss={mean['loss']:.4f} cls={mean['cls_loss']:.4f} "
+                          f"box={mean['box_loss']:.4f} fg/frame={mean['num_fg']:.1f}", flush=True)
+        save_checkpoint(ckpt_dir / "last.pth", head, optimizer, scheduler, None, epoch + 1, step, meta)
+        save_checkpoint(ckpt_dir / "fusion_head.pth", head, epoch=epoch + 1, step=step, extra=meta)
+        epoch_times.append(time.time() - t0)
+        print(f"epoch {epoch + 1}/{epochs} done in {epoch_times[-1]:.0f}s", flush=True)
+        if (eval_every and (epoch + 1) % eval_every == 0) or epoch + 1 == epochs:
+            out = validate()
+            log({"type": "eval", "epoch": epoch + 1, "step": step, "rows": out})
+            (ckpt_dir / "last_eval.json").write_text(json.dumps(out, indent=2))
+        if epoch + 1 == epochs:
+            (ckpt_dir / "DONE").write_text(f"{epochs} epochs\n")
 
 
 if __name__ == "__main__":

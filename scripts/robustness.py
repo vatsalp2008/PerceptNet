@@ -1,81 +1,95 @@
 #!/usr/bin/env python
-"""Run the modality-dropout robustness study and print the mAP-degradation table.
+"""Modality robustness study: degrade a sensor, measure the AP drop per model.
 
-Demonstrates the study structure on the fixture (LiDAR-only path, so the LiDAR
-point-drop scenarios are the meaningful ones). Numbers are only meaningful with a
-trained checkpoint — untrained, expect ~0 everywhere; the value here is that the
-scenario transforms + evaluation harness run end-to-end.
+    python scripts/robustness.py --lidar-checkpoint checkpoints/pointpillars/pointpillars.pth \\
+        --fusion-checkpoint checkpoints/fusion/fusion_head.pth
+    python scripts/robustness.py --smoke
+
+Scenarios (``configs/fusion.yaml`` -> robustness): full, camera dropout, 50% / 90%
+LiDAR point dropout, camera dropout + 50% LiDAR dropout. Models: LiDAR-only (first
+stage) and, given a fusion checkpoint, the fusion model. Point dropout is seeded per
+frame, so both models see identical corrupted clouds. Writes a Markdown table and
+JSON to ``outputs/robustness/``.
 """
 
 from __future__ import annotations
 
 import argparse
-from functools import partial
+import json
+import sys
 from pathlib import Path
 
 import numpy as np
-import torch
-
-from perceptnet.data.kitti_dataset import KITTIDataset
-from perceptnet.evaluation.kitti_eval import eval_kitti_3d
-from perceptnet.evaluation.robustness_study import default_scenarios, run_robustness_study
-from perceptnet.models.fusion import ROIFusionHead
-from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
-from perceptnet.models.perceptnet import PerceptNet
-from perceptnet.utils import get_device
+import yaml
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.evaluation.robustness_study import default_scenarios, format_robustness_table, run_robustness_study  # noqa: E402
+from perceptnet.models.builder import build_perceptnet  # noqa: E402
+from perceptnet.utils import get_device  # noqa: E402
+
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
+FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
 
 
-class _Adapter:
-    """Expose model.predict(frame_dict) -> {boxes, scores, labels} for the study runner."""
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Modality-dropout robustness study")
+    p.add_argument("--lidar-config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
+    p.add_argument("--fusion-config", default=str(REPO / "configs" / "fusion.yaml"))
+    p.add_argument("--lidar-checkpoint", default=None)
+    p.add_argument("--fusion-checkpoint", default=None)
+    p.add_argument("--camera-weights", default=None)
+    p.add_argument("--data-root", default=None)
+    p.add_argument("--max-frames", type=int, default=None)
+    p.add_argument("--scenarios", nargs="+", default=None)
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--device", default="auto")
+    args = p.parse_args(argv)
 
-    def __init__(self, model: PerceptNet, device):
-        self.model = model
-        self.device = device
+    lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
+    fcfg = yaml.safe_load(Path(args.fusion_config).read_text())
+    device = get_device(args.device)
+    classes = tuple(lcfg["dataset"]["classes"])
+    seed = fcfg.get("robustness", {}).get("seed", 0)
+    wanted = args.scenarios or fcfg.get("robustness", {}).get("scenarios")
+    scenarios = [s for s in default_scenarios(seed) if not wanted or s.name in wanted]
 
-    def predict(self, frame):
-        pts = frame["points"]
-        pts = pts if isinstance(pts, torch.Tensor) else torch.as_tensor(np.asarray(pts), dtype=torch.float32)
-        out = self.model.predict(pts.to(self.device), modality="lidar_only")
-        return {
-            "boxes": out["boxes"].cpu().numpy(),
-            "scores": out["scores"].cpu().numpy(),
-            "labels": out["labels"].cpu().numpy(),     # integer class ids
-        }
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Modality-dropout robustness study")
-    parser.add_argument("--data-root", default=str(FIXTURE))
-    parser.add_argument("--lidar-checkpoint", default=None)
-    args = parser.parse_args()
-
-    device = get_device()
-    cfg = PointPillarsConfig(pc_range=(0.0, -8.0, -3.0, 11.2, 8.0, 1.0)) if args.data_root == str(FIXTURE) \
-        else PointPillarsConfig()
-    lidar = PointPillars(cfg).to(device).eval()
-    if args.lidar_checkpoint and Path(args.lidar_checkpoint).exists():
-        lidar.load_state_dict(torch.load(args.lidar_checkpoint, map_location=device))
+    if args.smoke:
+        root, ids, overrides = str(FIXTURE), None, {"pc_range": FIXTURE_PC_RANGE}
     else:
-        print("[warn] no trained checkpoint — degradation numbers will be ~0 (untrained model).")
+        root, ids, overrides = args.data_root or lcfg["dataset"]["root"], read_split(lcfg["dataset"]["val_split"]), {}
+        if args.max_frames and args.max_frames < len(ids):
+            ids = [ids[i] for i in np.linspace(0, len(ids) - 1, args.max_frames).round().astype(int)]
+    if args.lidar_checkpoint is None:
+        print("[warn] no LiDAR checkpoint - untrained model, numbers are ~0 (harness check only)")
 
-    model = PerceptNet(lidar, ROIFusionHead(lidar_channels=384).to(device).eval(),
-                       camera_branch=None, score_threshold=0.1, top_k=100)
-    adapter = _Adapter(model, device)
+    fusion = args.fusion_checkpoint is not None
+    model = build_perceptnet(lcfg, fcfg if fusion else None, args.lidar_checkpoint, args.fusion_checkpoint,
+                             use_camera=fusion, camera_weights=args.camera_weights, device=device,
+                             lidar_overrides=overrides)
+    dataset = KITTIDataset(root, "training", classes=classes, frame_ids=ids,
+                           fov_only=lcfg["dataset"].get("fov_only", True), load_image=fusion)
 
-    dataset = [KITTIDataset(args.data_root, split="training")[i]
-               for i in range(len(KITTIDataset(args.data_root, split="training")))]
-    evaluate_fn = partial(eval_kitti_3d, classes=[0, 1, 2],
-                          iou_thresholds={0: 0.7, 1: 0.5, 2: 0.5})
-
-    results = run_robustness_study(adapter, dataset, default_scenarios(seed=0), evaluate_fn)
-
-    print("\nModality robustness (Car/Ped/Cyclist mAP per scenario):\n")
-    print("| Scenario | mAP |\n|---|---|")
-    for name, metrics in results.items():
-        print(f"| {name} | {metrics.get('mAP', 0.0) * 100:.2f}% |")
+    fns = {"lidar_only": lambda s: model.predict(s["points"].to(device), modality="lidar_only")}
+    if fusion:
+        fns["fusion"] = lambda s: model.predict(s["points"].to(device), s["image"], s["calib"],
+                                                modality="fusion", image_shape=s["image_shape"])
+    interpolation = "exact" if len(dataset) < 100 else "official"
+    print(f"robustness: {[s.name for s in scenarios]} x {list(fns)} on {len(dataset)} frames")
+    results = run_robustness_study(fns, dataset, classes, scenarios,
+                                   min_overlaps=lcfg.get("eval", {}).get("iou_thresholds"),
+                                   interpolation=interpolation)
+    table = format_robustness_table(results, classes=classes)
+    print("\n" + table)
+    out_dir = REPO / "outputs" / "robustness"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = "smoke" if args.smoke else "val"
+    (out_dir / f"{name}.md").write_text(table + "\n")
+    (out_dir / f"{name}.json").write_text(json.dumps({"frames": len(dataset), "interpolation": interpolation,
+                                                      "results": results}, indent=2))
+    print(f"wrote {out_dir / name}.md / .json")
 
 
 if __name__ == "__main__":

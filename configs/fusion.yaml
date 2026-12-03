@@ -1,30 +1,50 @@
 # ROI fusion-model configuration (Module 4). Trains the fusion head on top of a
-# trained LiDAR branch + a (frozen or fine-tuned) YOLO v8 camera branch.
+# trained, frozen LiDAR branch and a frozen YOLO v8 camera branch.
 camera:
-  weights: yolov8m.pt        # spec: medium variant; CameraBranch default is yolov8n for fast smoke
-  conf_threshold: 0.25
-  fpn_stride: 8              # FPN level P3 stride, for ROIAlign spatial_scale
+  weights: yolov8m.pt        # spec: medium variant; a KITTI fine-tuned checkpoint can replace it
+  fpn_level: p3              # finest FPN map (stride 8)
+  fpn_stride: 8
+  half: false                # FP16 PyTorch YOLO on CUDA. Measured *slower* on an A5000 (10.1 vs 8.9 ms): the
+                             # network is launch-bound at batch 1, so the speed-up comes from TensorRT instead
 
-lidar_checkpoint: checkpoints/pointpillars.pth
+lidar_config: configs/kitti_pointpillars.yaml
+lidar_checkpoint: checkpoints/pointpillars/pointpillars.pth
 
 fusion:
   lidar_channels: 384
-  image_channels: 64
+  image_channels: auto       # read from the camera (yolov8m P3: 192, yolov8n: 64)
   roi_size: 7
   lidar_feat_dim: 128
   image_feat_dim: 64
   num_classes: 3
+  # second-stage score: geometric mean of first-stage and head probabilities per class
+  # (geometric) | head probabilities only (head) | LiDAR scores + refined boxes (first_stage)
+  score_fusion: geometric
+
+# Second-stage proposal targets (by the class of the best-matching GT box).
+targets:
+  fg_iou: [0.6, 0.5, 0.5]
+  bg_iou: [0.45, 0.35, 0.35]
+  gt_jitter: 4                                    # noisy copies of each GT added as proposals
+  jitter_std: [0.25, 0.25, 0.1, 0.08, 0.08, 0.08, 0.15]   # xyz m, log-dims, heading rad
 
 train:
-  epochs: 40
-  batch_size: 4
+  epochs: 20
+  batch_size: 8              # frames per optimizer step
   optimizer: adamw
   lr: 0.001
+  weight_decay: 0.01
   scheduler: cosine
-  freeze_lidar: true         # train fusion head first; optionally unfreeze later
-  checkpoint_dir: checkpoints
+  box_weight: 1.0
+  camera_dropout: 0.2        # ADR-006: train with random camera loss so the head copes without it
+  num_workers: 4
+  checkpoint_dir: checkpoints/fusion
+  eval_every: 5
+  val_frames: 0
+  log_every: 200
   mlflow_experiment: perceptnet-fusion
 
 # Modality robustness study scenarios (evaluated post-training).
 robustness:
-  scenarios: [full_fusion, camera_dropout, lidar_drop_50, lidar_drop_90]
+  scenarios: [full, camera_dropout, lidar_drop_50, lidar_drop_90, camera_dropout+lidar_drop_50, lidar_missing]
+  seed: 0

@@ -3,17 +3,19 @@
 The point of this study (and the bullet it supports) is to show *graceful
 degradation*: fusion should lose far less accuracy under LiDAR corruption than a
 LiDAR-only model. The transforms below are pure NumPy and unit-tested; the runner
-orchestrates a (trained) model over a dataset under each scenario and is therefore
-only meaningful once weights exist — it is structured here so the experiment is
-one call on the GPU box.
+evaluates any number of models over a dataset under each scenario with the official
+KITTI protocol (via :mod:`perceptnet.evaluation.runner`). Corruptions are seeded per
+frame, so LiDAR-only and fusion are scored on identical inputs.
 """
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
+import torch
 
 
 def drop_lidar_points(points: np.ndarray, drop_ratio: float, rng: Optional[np.random.Generator] = None) -> np.ndarray:
@@ -52,62 +54,96 @@ def add_lidar_noise(points: np.ndarray, sigma: float, rng: Optional[np.random.Ge
 
 @dataclass
 class Scenario:
-    """A named perturbation applied to a frame's inputs before inference."""
+    """A named perturbation applied to a dataset sample before inference."""
 
     name: str
     transform: Callable[[dict], dict]
 
 
-def default_scenarios(seed: int = 0) -> List[Scenario]:
-    """The standard robustness scenarios from the project spec."""
-    rng = np.random.default_rng(seed)
+def _frame_rng(seed: int, frame_id) -> np.random.Generator:
+    """Per-frame generator: every model sees the *same* corrupted cloud for a frame."""
+    return np.random.default_rng([seed, int(zlib.crc32(str(frame_id).encode()))])
 
-    def identity(frame):
-        return frame
 
-    def lidar_drop(ratio):
-        def fn(frame):
-            out = dict(frame)
-            out["points"] = drop_lidar_points(frame["points"], ratio, rng)
-            return out
-        return fn
-
-    def camera_dropout(frame):
-        out = dict(frame)
-        out["image"] = None          # signals the model to zero-fill image features
-        out["camera_available"] = False
+def lidar_drop(ratio: float, seed: int = 0) -> Callable[[dict], dict]:
+    def fn(sample):
+        out = dict(sample)
+        pts = sample["points"]
+        arr = pts.numpy() if hasattr(pts, "numpy") else np.asarray(pts)
+        kept = drop_lidar_points(arr, ratio, _frame_rng(seed, sample.get("frame_id", 0)))
+        out["points"] = torch.from_numpy(np.ascontiguousarray(kept)) if hasattr(pts, "numpy") else kept
         return out
+    return fn
 
+
+def camera_dropout(sample):
+    """Remove the image: the fusion model then zero-fills image features (ADR-006)."""
+    out = dict(sample)
+    out["image"] = None
+    return out
+
+
+def compose(*fns):
+    def fn(sample):
+        for f in fns:
+            sample = f(sample)
+        return sample
+    return fn
+
+
+def default_scenarios(seed: int = 0) -> List[Scenario]:
+    """The spec's robustness scenarios, both sensors degraded together, and a full
+    LiDAR outage (the camera-only fallback)."""
     return [
-        Scenario("full_fusion", identity),
+        Scenario("full", lambda s: s),
         Scenario("camera_dropout", camera_dropout),
-        Scenario("lidar_drop_50", lidar_drop(0.5)),
-        Scenario("lidar_drop_90", lidar_drop(0.9)),
+        Scenario("lidar_drop_50", lidar_drop(0.5, seed)),
+        Scenario("lidar_drop_90", lidar_drop(0.9, seed)),
+        Scenario("camera_dropout+lidar_drop_50", compose(camera_dropout, lidar_drop(0.5, seed))),
+        # LiDAR outage: fusion falls back to the monocular camera path, LiDAR-only has nothing
+        Scenario("lidar_missing", lidar_drop(1.0, seed)),
     ]
 
 
 def run_robustness_study(
-    model,
+    predict_fns: Dict[str, Callable[[dict], dict]],
     dataset,
+    classes,
     scenarios: Optional[List[Scenario]] = None,
-    evaluate_fn: Optional[Callable] = None,
-) -> Dict[str, dict]:
-    """Run ``model`` over ``dataset`` under each scenario and evaluate.
+    **eval_kwargs,
+) -> Dict[str, Dict[str, dict]]:
+    """Evaluate every model (``{name: sample -> detections}``) under every scenario.
 
-    Requires a trained model and an ``evaluate_fn`` mapping (predictions, gts) -> metrics
-    (e.g. :func:`perceptnet.evaluation.kitti_eval.eval_kitti_3d`). Returns
-    ``{scenario_name: metrics}``. Intended to run on the GPU box.
+    Returns ``{scenario: {model_name: kitti_eval results}}``. A predict function that
+    needs the camera reads ``sample["image"]``, which camera-dropout scenarios set to
+    ``None``.
     """
-    if evaluate_fn is None:
-        raise ValueError("provide evaluate_fn, e.g. functools.partial(eval_kitti_3d, classes=[...])")
-    scenarios = scenarios or default_scenarios()
+    from perceptnet.evaluation.runner import evaluate_model
 
-    results: Dict[str, dict] = {}
+    scenarios = scenarios or default_scenarios()
+    results: Dict[str, Dict[str, dict]] = {}
     for scenario in scenarios:
-        preds, gts = [], []
-        for frame in dataset:
-            perturbed = scenario.transform(frame)
-            preds.append(model.predict(perturbed))
-            gts.append({"boxes": frame["boxes_3d"], "labels": frame["labels"]})
-        results[scenario.name] = evaluate_fn(preds, gts)
+        results[scenario.name] = {}
+        for name, fn in predict_fns.items():
+            res, _ = evaluate_model(fn, dataset, classes, frame_transform=scenario.transform,
+                                    log_every=0, **eval_kwargs)
+            results[scenario.name][name] = res
     return results
+
+
+def format_robustness_table(results: dict, metric: str = "3d", recall: str = "R40",
+                            classes=("Car", "Pedestrian", "Cyclist")) -> str:
+    """Moderate AP per scenario x model, with the drop relative to the ``full`` scenario."""
+    lines = ["| Scenario | Model | " + " | ".join(classes) + " | mAP (Mod.) | vs full |",
+             "|---|---|" + "---|" * len(classes) + "---|---|"]
+    base = results.get("full", {})
+    for scen, per_model in results.items():
+        for name, res in per_model.items():
+            aps = [res[metric][c]["moderate"][recall] for c in classes]
+            m = float(np.mean(aps))
+            delta = ""
+            if scen != "full" and name in base:
+                b = float(np.mean([base[name][metric][c]["moderate"][recall] for c in classes]))
+                delta = f"{m - b:+.2f} ({(m - b) / b * 100:+.0f}%)" if b > 0 else f"{m - b:+.2f}"
+            lines.append(f"| {scen} | {name} | " + " | ".join(f"{a:.2f}" for a in aps) + f" | {m:.2f} | {delta} |")
+    return "\n".join(lines)

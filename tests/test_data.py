@@ -55,8 +55,9 @@ def test_dataset_length_and_ids():
 def test_sample_shapes_and_keys():
     ds = make_dataset()
     s = ds[0]
-    assert set(s) == {"frame_id", "image", "points", "boxes_3d", "labels", "calib"}
+    assert set(s) == {"frame_id", "image", "image_shape", "points", "boxes_3d", "labels", "calib"}
     assert s["image"].shape == (3, 375, 1242)
+    assert s["image_shape"] == (375, 1242)
     assert s["points"].ndim == 2 and s["points"].shape[1] == 4
     assert s["boxes_3d"].shape == (3, 7)         # 3 in-class objects
     assert s["labels"].tolist() == [0, 0, 1]     # Car, Car, Pedestrian

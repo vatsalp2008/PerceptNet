@@ -56,3 +56,6 @@ env/
 ros2/install/
 ros2/build/
 ros2/log/
+
+# Saved reference pages / papers (not part of the repo)
+*.pdf

@@ -38,32 +38,57 @@ test-all: ## run ALL tests incl. gpu/ros/network (cloud box)
 test-network: ## run network-gated tests (downloads YOLO weights)
 	$(PY) -m pytest -m network
 
-train-lidar: ## train PointPillars on KITTI (needs CUDA)
-	$(PY) scripts/train_lidar.py
+LIDAR_CKPT ?= checkpoints/pointpillars/pointpillars.pth
+FUSION_CKPT ?= checkpoints/fusion/fusion_head.pth
+
+gt-database: ## build the GT-sampling database from the KITTI train split
+	$(PY) scripts/create_gt_database.py
+
+train-lidar: ## train PointPillars on KITTI train split (CUDA); resumes from last.pth
+	$(PY) scripts/train_lidar.py --resume auto
 
 train-lidar-smoke: ## 1-step LiDAR training wiring check on the fixture (CPU OK)
 	$(PY) scripts/train_lidar.py --smoke
 
-train-fusion: ## train the ROI fusion head (needs trained LiDAR + CUDA)
-	$(PY) scripts/train_fusion.py
+overfit: ## train + evaluate on the 2 fixture frames; must reach ~100 AP (CPU, ~1 min)
+	$(PY) scripts/train_lidar.py --fixture --overfit 2 --epochs 150 --eval-every 0 --workers 0
+
+train-camera: ## convert KITTI to YOLO format and fine-tune YOLO v8m (CUDA)
+	$(PY) scripts/train_camera.py prepare && $(PY) scripts/train_camera.py train
+
+train-fusion: ## train the ROI fusion head on the trained LiDAR branch (CUDA)
+	$(PY) scripts/train_fusion.py --lidar-checkpoint $(LIDAR_CKPT) --resume auto
 
 train-fusion-smoke: ## fusion-head training wiring check on the fixture (CPU OK)
 	$(PY) scripts/train_fusion.py --smoke
 
-evaluate: ## run the KITTI mAP evaluation table
-	$(PY) scripts/evaluate.py
+evaluate: ## official KITTI AP on val: lidar_only / fusion / fusion_no_camera
+	$(PY) scripts/evaluate.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT))
 
-evaluate-smoke: ## run evaluation on the fixture (CPU OK)
+evaluate-smoke: ## run the evaluation harness on the fixture (CPU OK)
 	$(PY) scripts/evaluate.py --smoke
 
-benchmark: ## latency benchmark (p50/p95/p99 + FPS) on the available device
-	$(PY) scripts/benchmark.py
+benchmark: ## latency + AP: PyTorch CPU/GPU vs TensorRT FP32/FP16/INT8 (TensorRT needs sm_75+)
+	$(PY) scripts/benchmark.py $(if $(wildcard $(LIDAR_CKPT)),--lidar-checkpoint $(LIDAR_CKPT) --data-root data/kitti)
 
-robustness: ## modality-dropout robustness study (meaningful with a trained checkpoint)
-	$(PY) scripts/robustness.py
+plot: ## training curves (loss + val AP) from the LiDAR run's metrics.jsonl
+	$(PY) scripts/plot_training.py $(dir $(LIDAR_CKPT))metrics.jsonl --out outputs/plots/lidar_training.png
 
-visualize: ## render a fixture frame overlay PNG (works on CPU/Mac)
-	$(PY) scripts/visualize.py
+robustness: ## modality-dropout robustness study on val (needs trained checkpoints)
+	$(PY) scripts/robustness.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT))
+
+track: ## detector + AB3DMOT on KITTI tracking val sequences (AB3DMOT's KITTI 3D MOT protocol)
+	$(PY) scripts/track.py --lidar-checkpoint $(LIDAR_CKPT) --save-dir outputs/tracking/lidar/data
+
+track-plot: ## world-frame trajectories of one tracking drive (SEQ=0001): ground truth vs tracker output
+	$(PY) scripts/plot_tracks.py --root data/kitti_tracking --seq $(or $(SEQ),0001) --results outputs/tracking/lidar/data \
+		$(if $(wildcard outputs/tracking/lidar.json),--summary outputs/tracking/lidar.json)
+
+report: ## collect every results JSON under outputs/ into outputs/RESULTS.md
+	$(PY) scripts/report.py
+
+visualize: ## camera + BEV renders: GT vs predictions on val frames (fixture GT if no checkpoint)
+	$(PY) scripts/visualize.py $(if $(wildcard $(LIDAR_CKPT)),--data-root data/kitti --split val --frames 0 100 200 300 --lidar-checkpoint $(LIDAR_CKPT))
 
 export-onnx: ## export backbone+head to ONNX and verify vs ONNX Runtime (CPU OK)
 	$(PY) scripts/export_onnx.py
@@ -71,11 +96,20 @@ export-onnx: ## export backbone+head to ONNX and verify vs ONNX Runtime (CPU OK)
 build-trt: ## build a TensorRT engine from the ONNX (CUDA box only)
 	$(PY) -c "from perceptnet.optimization.build_trt import build_engine; build_engine('outputs/perceptnet_backbone.onnx','outputs/perceptnet.trt','fp16')"
 
+cluster-sync: ## copy the working tree to the cluster (cluster/explorer/sync.sh)
+	cluster/explorer/sync.sh
+
+cluster-fetch: ## copy result JSONs and figures from the cluster's outputs/ to ./outputs
+	cluster/explorer/fetch.sh
+
 ros2-build: ## build the ROS 2 Humble docker image
 	docker build -f docker/Dockerfile.ros2 -t perceptnet:ros2 .
 
-ros2-run: ## run the ROS 2 perception node container
-	docker compose run --rm ros2
+ros2-track: ## ROS 2 tracking demo: replay KITTI tracking drive SEQ (default 0001) with OXTS ego-motion
+	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true kitti_root:=/workspace/perceptnet_src/data/kitti_tracking/training sequence:=$(or $(SEQ),0001)"
+
+ros2-run: ## run node + KITTI player on the fixture inside the ROS 2 container
+	docker run --rm perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
 
 docker-train: ## build + run training in the CUDA container
 	docker compose run --rm train
@@ -84,6 +118,6 @@ clean: ## remove caches / build artifacts
 	rm -rf .pytest_cache .coverage htmlcov build dist *.egg-info outputs
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
-.PHONY: help setup data test test-all test-network train-lidar train-lidar-smoke \
-	train-fusion train-fusion-smoke evaluate evaluate-smoke benchmark robustness \
-	visualize export-onnx build-trt ros2-build ros2-run docker-train clean
+.PHONY: help setup data test test-all test-network gt-database train-lidar train-lidar-smoke overfit \
+	train-camera train-fusion train-fusion-smoke evaluate evaluate-smoke benchmark robustness track track-plot report \
+	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track docker-train clean

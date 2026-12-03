@@ -15,4 +15,4 @@ A safety-critical perception stack must degrade gracefully when a sensor fails �
 - **+** One model, one code path; trivially testable (`tests/test_fusion.py` asserts the image input is ignored under dropout).
 - **+** Matches the LiDAR-primary design (ADR-001): losing the camera degrades to a competent LiDAR-only detector.
 - **−** Zero-filling is a blunt signal vs. learned masking; some achievable accuracy under partial failure is left on the table.
-- **−** LiDAR-unavailable is the harder case (LiDAR seeds proposals); the documented fallback is monocular depth estimation, a stretch goal.
+- **−** LiDAR-unavailable is the harder case (LiDAR seeds proposals). The fallback is a monocular geometric baseline (`perceptnet/models/mono3d.py`): YOLO 2D boxes lifted to 3D with class size priors, depth from box height, and the dominant road-aligned heading. `predict(modality="fusion")` switches to it on an empty cloud; the robustness study measures it as `lidar_missing`. It keeps classes and coarse positions (enough for tracking through an outage), not IoU-0.7 accuracy.

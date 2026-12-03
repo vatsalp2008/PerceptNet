@@ -88,8 +88,11 @@ class AugmentationPipeline:
         seed: Optional[int] = None,
     ):
         self.flip_prob = flip_prob
-        self.rot_range = rot_range
-        self.scale_range = scale_range
+        self.rot_range = tuple(rot_range)
+        self.scale_range = tuple(scale_range)
+        self.rng = np.random.default_rng(seed)
+
+    def reseed(self, seed: int) -> None:
         self.rng = np.random.default_rng(seed)
 
     def __call__(self, points: np.ndarray, boxes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:

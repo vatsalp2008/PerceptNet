@@ -12,11 +12,11 @@ round-trip tested:
    This map is an involution (its own inverse), so the same formula converts both
    directions.
 
-2. **sin(2*theta) ambiguity.** A ``sin(2*theta)`` heading loss is invariant to a
-   pi flip, so it only resolves orientation up to 180 deg -- cars can come out facing
-   backward. PerceptNet therefore regresses the heading as a (sin, cos) pair (full
-   2*pi), optionally paired with a direction classifier. See ADR-002 / ADR for the
-   decision. The encode/decode helpers below are the (sin, cos) path.
+2. **Half-turn ambiguity.** The detector regresses the heading as a residual to its
+   anchor with SECOND's sin-difference loss (``sin(pred - target)``), which is blind to
+   a pi flip, so a 2-bin direction classifier picks the half-turn at decode time
+   (:func:`perceptnet.models.lidar_branch.apply_direction`). The (sin, cos) and
+   bin/residual helpers below are alternative encodings, kept for experiments.
 """
 
 from __future__ import annotations

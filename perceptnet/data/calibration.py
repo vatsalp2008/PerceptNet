@@ -55,18 +55,21 @@ class Calibration:
     # ------------------------------------------------------------------ #
     @classmethod
     def from_file(cls, path) -> "Calibration":
-        """Parse a KITTI ``calib/xxxxxx.txt`` file."""
+        """Parse a KITTI calibration file: the object benchmark's ``calib/xxxxxx.txt``
+        (``R0_rect:``, ``Tr_velo_to_cam:``) or the tracking benchmark's ``calib/<seq>.txt``
+        (``R_rect``, ``Tr_velo_cam``, colons optional)."""
         values = {}
         for line in Path(path).read_text().splitlines():
-            line = line.strip()
-            if not line or ":" not in line:
-                continue
-            key, raw = line.split(":", 1)
-            values[key.strip()] = np.array([float(v) for v in raw.split()])
+            parts = line.replace(":", " ").split()
+            if len(parts) > 1:
+                try:
+                    values[parts[0]] = np.array([float(v) for v in parts[1:]])
+                except ValueError:
+                    continue
         return cls(
             P2=values["P2"],
-            R0_rect=values["R0_rect"],
-            Tr_velo_to_cam=values["Tr_velo_to_cam"],
+            R0_rect=values["R0_rect"] if "R0_rect" in values else values["R_rect"],
+            Tr_velo_to_cam=values["Tr_velo_to_cam"] if "Tr_velo_to_cam" in values else values["Tr_velo_cam"],
         )
 
     # ------------------------------------------------------------------ #
@@ -145,3 +148,22 @@ def boxes_camera_to_lidar(boxes_cam: np.ndarray, calib: Calibration) -> np.ndarr
     xyz_lidar[:, 2] += h / 2.0                       # bottom-center -> centroid
     yaw = rotation_y_to_lidar_yaw(ry)
     return np.column_stack([xyz_lidar, l, w, h, yaw])
+
+
+def boxes_lidar_to_camera(boxes_lidar: np.ndarray, calib: Calibration) -> np.ndarray:
+    """Inverse of :func:`boxes_camera_to_lidar`.
+
+    Returns ``(N, 7)`` ``[x, y, z, l, w, h, rotation_y]`` with ``(x, y, z)`` the
+    bottom-center in rectified-camera coordinates — the KITTI ``label_2`` layout, so
+    predictions can be written out for the official devkit.
+    """
+    from perceptnet.geometry.heading import lidar_yaw_to_rotation_y
+
+    boxes_lidar = np.atleast_2d(np.asarray(boxes_lidar, dtype=np.float64))
+    if len(boxes_lidar) == 0:
+        return np.zeros((0, 7))
+    bottom = boxes_lidar[:, :3].copy()
+    bottom[:, 2] -= boxes_lidar[:, 5] / 2.0          # centroid -> bottom-center
+    xyz_cam = calib.velo_to_rect(bottom)
+    ry = lidar_yaw_to_rotation_y(boxes_lidar[:, 6])
+    return np.column_stack([xyz_cam, boxes_lidar[:, 3], boxes_lidar[:, 4], boxes_lidar[:, 5], ry])

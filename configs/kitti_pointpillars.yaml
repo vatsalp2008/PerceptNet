@@ -2,11 +2,14 @@
 dataset:
   root: data/kitti
   classes: [Car, Pedestrian, Cyclist]
+  train_split: train          # perceptnet/data/splits/train.txt (3,712 frames)
+  val_split: val              # perceptnet/data/splits/val.txt   (3,769 frames)
+  fov_only: true              # KITTI labels only cover the front camera's view
 
 model:
   num_point_features: 4
   voxel_size: [0.16, 0.16, 4.0]
-  pc_range: [0.0, -40.0, -3.0, 70.4, 40.0, 1.0]   # xmin ymin zmin xmax ymax zmax
+  pc_range: [0.0, -40.0, -3.0, 70.4, 40.0, 1.0]   # xmin ymin zmin xmax ymax zmax (spec)
   max_points_per_pillar: 100
   max_pillars: 12000
   pillar_feat_channels: 64
@@ -15,25 +18,61 @@ model:
   anchor_sizes: [[3.9, 1.6, 1.56], [0.8, 0.6, 1.73], [1.76, 0.6, 1.73]]  # Car, Ped, Cyclist
   anchor_z: [-1.0, -0.6, -0.6]
   anchor_rotations: [0.0, 1.5707963]
+  dir_offset: 0.78539
+  num_dir_bins: 2
 
+# Class-aware matching: anchors only compete for boxes of their own class.
 assigner:
+  iou_mode: nearest           # SECOND/OpenPCDet "nearest BEV IoU" (vectorized); "rotated" = exact but ~40x slower
   pos_iou: 0.6
   neg_iou: 0.45
+  class_pos_iou: [0.6, 0.5, 0.5]
+  class_neg_iou: [0.45, 0.35, 0.35]
 
 loss:
   cls_weight: 1.0
   box_weight: 2.0
   dir_weight: 0.2
+  sin_difference: true
+
+augmentation:
+  flip_prob: 0.5
+  rot_range: [-0.78539816, 0.78539816]   # spec: global rotation +/- pi/4
+  scale_range: [0.95, 1.05]
+  gt_sampling:                           # spec: "GT sampling"; build with scripts/create_gt_database.py
+    enabled: true
+    db_info: kitti_dbinfos_train.pkl     # relative to dataset.root
+    sample_groups: {Car: 15, Pedestrian: 15, Cyclist: 15}
+    min_points: {Car: 5, Pedestrian: 5, Cyclist: 5}
+    skip_difficulty: [-1]
+
+postprocess:
+  score_threshold: 0.1
+  nms_pre: 1000
+  nms_iou: 0.01               # rotated BEV IoU, class-agnostic
+  max_detections: 100
+  rotated_nms: true
+  class_agnostic_nms: true
 
 train:
   epochs: 80
-  batch_size: 4            # GPU-memory constrained (spec)
-  optimizer: adam
-  lr: 0.0002
-  scheduler: one_cycle
+  batch_size: 4               # GPU-memory constrained (spec)
+  optimizer: adamw
+  # One-cycle peak LR. The spec's 2e-4 is the PointPillars paper's base LR for
+  # step decay; with one-cycle + AdamW the tested recipe (OpenPCDet pointpillar.yaml)
+  # peaks at 3e-3 with weight decay 0.01, 40% warm-up and gradient clipping at 10.
+  lr: 0.003
+  weight_decay: 0.01
+  pct_start: 0.4
+  div_factor: 10
+  grad_clip: 10.0
+  amp: false
   augment: true
-  num_workers: 4
-  checkpoint_dir: checkpoints
+  num_workers: 6
+  checkpoint_dir: checkpoints/pointpillars
+  eval_every: 10              # epochs between validation runs (0 = only at the end)
+  val_frames: 0               # 0 = full val split; >0 = evenly spaced subset
+  log_every: 50
   mlflow_experiment: perceptnet-lidar
 
 eval:

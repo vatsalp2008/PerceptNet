@@ -1,7 +1,8 @@
 """PointPillars losses: focal (classification) + smooth-L1 (box) + direction.
 
 These match the spec's "Focal loss (cls) + SmoothL1 (reg) + heading" recipe and are
-numerically unit-tested. They consume *assigned* targets from
+numerically unit-tested. The heading term uses SECOND's sin-difference encoding
+(:func:`add_sin_difference`) together with a 2-bin direction classifier. They consume *assigned* targets from
 :mod:`perceptnet.models.target_assigner`.
 """
 
@@ -30,6 +31,22 @@ def sigmoid_focal_loss(
     return loss
 
 
+def add_sin_difference(pred: torch.Tensor, target: torch.Tensor, dim: int = 6):
+    """Replace the heading column so the box loss sees ``sin(pred - target)``.
+
+    ``sin(a)cos(b)`` and ``cos(a)sin(b)`` differ by ``sin(a - b)``, so a smooth-L1 on the
+    rewritten columns penalizes the heading error modulo pi: a box regressed facing the
+    wrong way along the same axis costs nothing here, and the direction classifier
+    resolves that half-turn instead (SECOND, Yan et al. 2018).
+    """
+    p, t = pred[..., dim:dim + 1], target[..., dim:dim + 1]
+    p_new = torch.sin(p) * torch.cos(t)
+    t_new = torch.cos(p) * torch.sin(t)
+    pred = torch.cat([pred[..., :dim], p_new, pred[..., dim + 1:]], dim=-1)
+    target = torch.cat([target[..., :dim], t_new, target[..., dim + 1:]], dim=-1)
+    return pred, target
+
+
 def smooth_l1_loss(pred: torch.Tensor, target: torch.Tensor, beta: float = 1.0 / 9.0,
                    reduction: str = "mean") -> torch.Tensor:
     """Smooth-L1 (Huber-like) regression loss."""
@@ -52,12 +69,13 @@ class PointPillarsLoss(torch.nn.Module):
     """
 
     def __init__(self, num_classes: int = 3, cls_weight: float = 1.0,
-                 box_weight: float = 2.0, dir_weight: float = 0.2):
+                 box_weight: float = 2.0, dir_weight: float = 0.2, sin_difference: bool = True):
         super().__init__()
         self.num_classes = num_classes
         self.cls_weight = cls_weight
         self.box_weight = box_weight
         self.dir_weight = dir_weight
+        self.sin_difference = sin_difference
 
     def forward(self, cls_preds, box_preds, dir_preds, cls_targets, box_targets, dir_targets) -> dict:
         positives = cls_targets >= 0
@@ -72,7 +90,10 @@ class PointPillarsLoss(torch.nn.Module):
 
         # box + direction only on positives
         if positives.any():
-            box_loss = smooth_l1_loss(box_preds[positives], box_targets[positives], reduction="sum") / num_pos
+            bp, bt = box_preds[positives], box_targets[positives]
+            if self.sin_difference:
+                bp, bt = add_sin_difference(bp, bt)
+            box_loss = smooth_l1_loss(bp, bt, reduction="sum") / num_pos
             dir_loss = F.cross_entropy(dir_preds[positives], dir_targets[positives])
         else:
             box_loss = box_preds.sum() * 0.0

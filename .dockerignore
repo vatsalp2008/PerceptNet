@@ -1,0 +1,13 @@
+.git
+.venv
+.venv-cluster
+**/__pycache__
+.pytest_cache
+*.egg-info
+/data
+/outputs
+/checkpoints
+/mlruns
+/logs
+.claude
+.DS_Store

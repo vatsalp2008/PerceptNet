@@ -1,48 +1,413 @@
 #!/usr/bin/env python
-"""Benchmark PointPillars forward-pass latency on the available device.
+"""Inference benchmark: PyTorch CPU / GPU vs TensorRT FP32 / FP16 / INT8 (spec Module 6).
 
-Prints a p50/p95/p99 + FPS table (the README inference table is filled from runs like
-this on each backend). On the GPU box, compare against the TensorRT engine via the
-same harness.
+    python scripts/benchmark.py --lidar-checkpoint checkpoints/pointpillars/pointpillars.pth \\
+        --data-root data/kitti                      # full table on the val split (GPU box)
+    python scripts/benchmark.py                     # PyTorch only, random clouds (any machine)
+
+For every backend it measures
+  * end-to-end latency per frame: points -> pillars -> backbone/head -> decode -> NMS
+    (p50/p95/p99, FPS; spec protocol: 50 warm-up runs, 500 timed runs on the GPU),
+  * dense latency: backbone + head alone on a BEV pseudo-image (what TensorRT replaces),
+  * accuracy: 3D AP (Moderate, R40) on val frames, and the drop vs. PyTorch FP32.
+TensorRT engines are built from the ONNX export (with backbone features, so fusion can use
+them too) and cached under ``--engine-dir``; INT8 is calibrated on *train* frames.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
 
+import numpy as np
 import torch
+import yaml
 
-from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
-from perceptnet.optimization.benchmark import benchmark_latency, format_benchmark_table
-from perceptnet.utils import get_device, seed_everything
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.evaluation.runner import evaluate_model  # noqa: E402
+from perceptnet.models.builder import build_lidar  # noqa: E402
+from perceptnet.models.perceptnet import PerceptNet  # noqa: E402
+from perceptnet.optimization.benchmark import benchmark_latency  # noqa: E402
+from perceptnet.utils import seed_everything  # noqa: E402
+
+ALL_BACKENDS = ("torch-cpu", "torch-gpu", "trt-fp32", "trt-fp16", "trt-int8")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Benchmark PointPillars latency")
-    parser.add_argument("--num-points", type=int, default=60000)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--runs", type=int, default=20)
-    args = parser.parse_args()
+def random_clouds(cfg, n_frames=8, n_points=20000):
+    x0, y0, z0, x1, y1, z1 = cfg.pc_range
+    out = []
+    for _ in range(n_frames):
+        c = torch.rand(n_points, 4)
+        c[:, 0] = c[:, 0] * (x1 - x0) + x0
+        c[:, 1] = c[:, 1] * (y1 - y0) + y0
+        c[:, 2] = c[:, 2] * (z1 - z0) + z0
+        out.append(c)
+    return out
+
+
+def weights_fingerprint(model) -> str:
+    """Short hash of a model's weights: engines on disk are reused only for the same weights."""
+    h = hashlib.sha1()
+    for k, v in sorted(model.state_dict().items()):
+        h.update(k.encode())
+        h.update(v.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def build_trt_engines(model, backends, engine_dir: Path, calib_clouds, rebuild=False, calib_max=32):
+    """Export ONNX, build the requested engines; returns ``{backend: TRTBackboneHead}``.
+
+    TensorRT >= 11 is strongly typed: FP16 needs a half-precision ONNX and INT8 a
+    ModelOpt-quantized (Q/DQ) ONNX. Older TensorRT uses builder flags + a calibrator.
+    Files already in ``engine_dir`` are reused only if they were built from the same
+    weights and INT8 recipe (``weights.sha1``); otherwise everything is rebuilt.
+    """
+    from perceptnet.optimization.build_trt import (HIGH_PRECISION_PREFIXES, BEVEntropyCalibrator, build_engine,
+                                                   calibration_batches, quantize_onnx_int8, strongly_typed)
+    from perceptnet.optimization.export_onnx import export_backbone_head
+    from perceptnet.optimization.trt_runtime import TRTBackboneHead
+
+    engine_dir.mkdir(parents=True, exist_ok=True)
+    # weights + INT8 recipe: a changed quantization setup rebuilds too
+    stamp = engine_dir / "weights.sha1"
+    fingerprint = f"{weights_fingerprint(model)} int8=max,fp16:{','.join(HIGH_PRECISION_PREFIXES)}"
+    if not rebuild and (not stamp.exists() or stamp.read_text().strip() != fingerprint):
+        if any(engine_dir.glob("*.onnx")) or any(engine_dir.glob("*.trt")):
+            print(f"{engine_dir} holds engines built from other weights: rebuilding", flush=True)
+        rebuild = True
+    if rebuild:
+        stamp.unlink(missing_ok=True)
+        (engine_dir / "int8_calibration.cache").unlink(missing_ok=True)
+    onnx32 = engine_dir / "pointpillars_dense_fp32.onnx"
+    if rebuild or not onnx32.exists():
+        export_backbone_head(model.cpu(), str(onnx32), with_features=True)
+        model.cuda()
+    typed = strongly_typed()
+    runners = {}
+    for b in backends:
+        if not b.startswith("trt-"):
+            continue
+        precision = b.split("-")[1]
+        engine = engine_dir / f"pointpillars_{precision}.trt"
+        if rebuild or not engine.exists():
+            onnx_in, calibrator = onnx32, None
+            if typed and precision == "fp16":
+                onnx_in = engine_dir / "pointpillars_dense_fp16.onnx"
+                export_backbone_head(model, str(onnx_in), with_features=True, half=True)
+            elif precision == "int8":
+                batches = calibration_batches(model, [c.cuda() for c in calib_clouds])
+                if typed:
+                    onnx_in = engine_dir / "pointpillars_dense_int8_qdq.onnx"
+                    calib = torch.cat(batches[:calib_max]).cpu().numpy()
+                    print(f"quantizing ONNX to INT8 Q/DQ on {len(calib)} train frames ...", flush=True)
+                    quantize_onnx_int8(str(onnx32), str(onnx_in), calib)
+                else:
+                    calibrator = BEVEntropyCalibrator(batches, str(engine_dir / "int8_calibration.cache"))
+            print(f"building {engine.name} (TensorRT {'strongly' if typed else 'weakly'} typed) ...", flush=True)
+            build_engine(str(onnx_in), str(engine), precision, int8_calibrator=calibrator)
+        runners[b] = TRTBackboneHead(engine)
+    stamp.write_text(fingerprint + "\n")
+    return runners
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--lidar-config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
+    p.add_argument("--lidar-checkpoint", default=None)
+    p.add_argument("--data-root", default=None, help="KITTI root; omit for random clouds (latency only)")
+    p.add_argument("--backends", nargs="+", default=None, choices=ALL_BACKENDS)
+    p.add_argument("--latency-frames", type=int, default=50, help="val frames cycled through for latency")
+    p.add_argument("--warmup", type=int, default=50)
+    p.add_argument("--runs", type=int, default=500)
+    p.add_argument("--cpu-runs", type=int, default=20, help="timed runs for the (slow) CPU backend")
+    p.add_argument("--eval-frames", type=int, default=0, help="val frames for AP (0 = whole split, -1 = skip)")
+    p.add_argument("--calib-frames", type=int, default=200, help="train frames for INT8 calibration")
+    p.add_argument("--engine-dir", default=str(REPO / "outputs" / "trt"))
+    p.add_argument("--rebuild", action="store_true")
+    p.add_argument("--pipeline", action="store_true",
+                   help="also time the full pipeline per stage (camera, LiDAR, fusion, tracking)")
+    p.add_argument("--fusion-config", default=str(REPO / "configs" / "fusion.yaml"))
+    p.add_argument("--fusion-checkpoint", default=None, help="for --pipeline (untrained head if omitted)")
+    p.add_argument("--camera-weights", default=None, help="for --pipeline (default: the head's own)")
+    p.add_argument("--out", default=str(REPO / "outputs" / "benchmark" / "benchmark.json"))
+    args = p.parse_args(argv)
 
     seed_everything(0)
-    device = get_device()
-    cfg = PointPillarsConfig()
-    model = PointPillars(cfg).to(device).eval()
+    lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
+    classes = tuple(lcfg["dataset"]["classes"])
+    cuda = torch.cuda.is_available()
+    backends = list(args.backends or (ALL_BACKENDS if cuda else ("torch-cpu",)))
+    from perceptnet.optimization.build_trt import tensorrt_available
+    if not (cuda and tensorrt_available()):
+        dropped = [b for b in backends if b.startswith("trt-")]
+        backends = [b for b in backends if not b.startswith("trt-")]
+        if dropped:
+            print(f"[warn] TensorRT/CUDA unavailable: skipping {dropped}")
+    if not cuda:
+        backends = [b for b in backends if b != "torch-gpu"]
 
-    x0, y0, z0, x1, y1, z1 = cfg.pc_range
-    cloud = torch.rand(args.num_points, 4)
-    cloud[:, 0] = cloud[:, 0] * (x1 - x0) + x0
-    cloud[:, 1] = cloud[:, 1] * (y1 - y0) + y0
-    cloud[:, 2] = cloud[:, 2] * (z1 - z0) + z0
+    device = torch.device("cuda" if cuda else "cpu")
+    model = build_lidar(lcfg, args.lidar_checkpoint, device)
+    post = lcfg.get("postprocess", {})
+    if args.data_root:
+        fov = lcfg["dataset"].get("fov_only", True)
+        val_ids = read_split(lcfg["dataset"]["val_split"])
+        lat_ds = KITTIDataset(args.data_root, "training", classes=classes, fov_only=fov, load_image=False,
+                              frame_ids=val_ids[: args.latency_frames])
+        clouds = [lat_ds[i]["points"] for i in range(len(lat_ds))]
+        calib_ds = KITTIDataset(args.data_root, "training", classes=classes, fov_only=fov, load_image=False,
+                                frame_ids=read_split(lcfg["dataset"]["train_split"])[:: max(1, 3712 // args.calib_frames)][: args.calib_frames])
+        calib_clouds = [calib_ds[i]["points"] for i in range(len(calib_ds))]
+        eval_ds = None
+        if args.eval_frames >= 0:
+            ids = val_ids if args.eval_frames == 0 else \
+                [val_ids[i] for i in np.linspace(0, len(val_ids) - 1, args.eval_frames).round().astype(int)]
+            eval_ds = KITTIDataset(args.data_root, "training", classes=classes, fov_only=fov, load_image=False,
+                                   frame_ids=ids)
+    else:
+        clouds = calib_clouds = random_clouds(model.cfg)
+        eval_ds = None
+        if args.lidar_checkpoint is None:
+            print("[info] random weights + random clouds: latency only")
 
-    @torch.no_grad()
-    def run():
-        model([cloud])
+    trt_runners = build_trt_engines(model, backends, Path(args.engine_dir), calib_clouds, args.rebuild) \
+        if any(b.startswith("trt-") for b in backends) else {}
 
-    print(f"PointPillars forward, {args.num_points} pts, device={device.type} "
-          f"(warmup={args.warmup}, runs={args.runs})")
-    results = {f"PyTorch {device.type.upper()}": benchmark_latency(run, args.warmup, args.runs)}
-    print(format_benchmark_table(results))
+    results = {}
+    for b in backends:
+        on_cpu = b == "torch-cpu"
+        m = build_lidar(lcfg, args.lidar_checkpoint, "cpu") if on_cpu else model
+        m.dense_backend = trt_runners.get(b)
+        net = PerceptNet.from_config(m, post)
+        dev = torch.device("cpu") if on_cpu else device
+        frames = [c.to(dev) for c in clouds]
+        bev = m.pseudo_image([frames[0]]).detach()
+        state = {"i": 0}
+
+        def e2e():
+            net.predict(frames[state["i"] % len(frames)], modality="lidar_only")
+            state["i"] += 1
+
+        warm, runs = (3, args.cpu_runs) if on_cpu else (args.warmup, args.runs)
+        with torch.no_grad():
+            e2e_stats = benchmark_latency(e2e, warm, runs, label=b)
+            dense_stats = benchmark_latency(lambda: m.dense(bev), warm, runs, label=b)
+        row = {"end_to_end": e2e_stats, "dense": dense_stats}
+        print(f"{b:10s} end-to-end p50 {e2e_stats['p50_ms']:7.2f} ms  p99 {e2e_stats['p99_ms']:7.2f} ms  "
+              f"{e2e_stats['fps']:6.1f} FPS | dense p50 {dense_stats['p50_ms']:7.2f} ms", flush=True)
+        if eval_ds is not None and not on_cpu:
+            res, _ = evaluate_model(lambda s: net.predict(s["points"].to(dev), modality="lidar_only"), eval_ds,
+                                    classes, metrics=("3d",), log_every=0,
+                                    interpolation="exact" if len(eval_ds) < 100 else "official")
+            row["ap3d_moderate_R40"] = {c: res["3d"][c]["moderate"]["R40"] for c in classes}
+            row["map3d_moderate_R40"] = float(np.mean(list(row["ap3d_moderate_R40"].values())))
+            print(f"{'':10s} 3D AP (Mod, R40): {row['ap3d_moderate_R40']}  mAP {row['map3d_moderate_R40']:.2f}",
+                  flush=True)
+        results[b] = row
+        m.dense_backend = None
+
+    print("\n" + format_table(results, classes))
+    pipeline = None
+    if args.pipeline and cuda and args.data_root:
+        from perceptnet.models.builder import build_perceptnet
+
+        fcfg = yaml.safe_load(Path(args.fusion_config).read_text())
+        pnet = build_perceptnet(lcfg, fcfg, args.lidar_checkpoint, args.fusion_checkpoint, use_camera=True,
+                                camera_weights=args.camera_weights, device=device)
+        fastest = deployable_backend(results)
+        pnet.lidar.dense_backend = trt_runners.get(fastest)
+        img_ds = KITTIDataset(args.data_root, "training", classes=classes, fov_only=lcfg["dataset"].get("fov_only", True),
+                              load_image=True, frame_ids=read_split(lcfg["dataset"]["val_split"])[: args.latency_frames])
+        frames = [(s["points"].to(device), s["image"], s["calib"], s["image_shape"])
+                  for s in (img_ds[i] for i in range(len(img_ds)))]
+        stats_torch_camera = pipeline_latency(pnet, frames, classes)
+        camera_backend, stats = "PyTorch FP32", stats_torch_camera
+        if tensorrt_available():
+            pnet.camera.use_tensorrt(build_camera_engine(pnet.camera, Path(args.engine_dir)))
+            camera_backend, stats = "TensorRT FP16", pipeline_latency(pnet, frames, classes)
+        pipeline = {"lidar_backend": fastest, "lidar_backend_rule": DEPLOY_RULE,
+                    "camera_backend": camera_backend, "stages": stats,
+                    "stages_pytorch_camera": stats_torch_camera,
+                    "fusion_checkpoint": args.fusion_checkpoint, "budget_ms": SPEC_BUDGET_MS}
+        print("\n" + format_pipeline_table(stats, fastest, camera_backend))
+        pnet.lidar.dense_backend = None
+        # accuracy of the deployed camera engine: fusion AP with it vs. the PyTorch camera
+        if pnet.camera.trt is not None and args.eval_frames >= 0:
+            val_ids = read_split(lcfg["dataset"]["val_split"])
+            n = args.eval_frames or len(val_ids)
+            ids = [val_ids[i] for i in np.linspace(0, len(val_ids) - 1, n).round().astype(int)]
+            fds = KITTIDataset(args.data_root, "training", classes=classes,
+                               fov_only=lcfg["dataset"].get("fov_only", True), load_image=True, frame_ids=ids)
+
+            def fusion_ap():
+                res, _ = evaluate_model(lambda s: pnet.predict(s["points"].to(device), s["image"], s["calib"],
+                                                               modality="fusion", image_shape=s["image_shape"]),
+                                        fds, classes, metrics=("3d",), log_every=0,
+                                        interpolation="exact" if len(fds) < 100 else "official")
+                return {c: res["3d"][c]["moderate"]["R40"] for c in classes}
+
+            trt_cam = pnet.camera.trt
+            ap_trt = fusion_ap()
+            pnet.camera.trt = None
+            ap_torch = fusion_ap()
+            pnet.camera.trt = trt_cam
+            pipeline["fusion_ap3d_moderate_R40"] = {"pytorch_camera": ap_torch, "tensorrt_camera": ap_trt,
+                                                    "frames": len(fds)}
+            print(f"fusion 3D AP (Mod, R40) on {len(fds)} frames: PyTorch camera {ap_torch} | "
+                  f"TensorRT FP16 camera {ap_trt}", flush=True)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    meta = {"gpu": torch.cuda.get_device_name(0) if cuda else None, "torch": torch.__version__,
+            "frames_latency": len(clouds), "eval_frames": len(eval_ds) if eval_ds is not None else 0}
+    try:
+        import tensorrt as trt
+        meta["tensorrt"] = trt.__version__
+    except ImportError:
+        pass
+    out.write_text(json.dumps({"meta": meta, "results": results, "pipeline": pipeline}, indent=2))
+    print(f"wrote {out}")
+
+
+SPEC_BUDGET_MS = {"camera": 5.0, "lidar": 15.0, "fusion+tracking": 5.0, "end_to_end": 25.0}
+
+
+def build_camera_engine(camera, engine_dir: Path, half: bool = True, image_hw=(384, 1248)) -> Path:
+    """TensorRT engine of the YOLO backbone + neck (P3), cached per camera weights."""
+    from perceptnet.optimization.build_trt import build_engine
+    from perceptnet.optimization.export_onnx import export_camera_neck
+
+    engine_dir.mkdir(parents=True, exist_ok=True)
+    tag = "fp16" if half else "fp32"
+    engine, stamp = engine_dir / f"yolo_neck_{tag}.trt", engine_dir / f"yolo_neck_{tag}.sha1"
+    fingerprint = f"{weights_fingerprint(camera.yolo.model)} {image_hw}"
+    if not (engine.exists() and stamp.exists() and stamp.read_text().strip() == fingerprint):
+        onnx_path = engine_dir / f"yolo_neck_{tag}.onnx"
+        print(f"building {engine.name} (YOLO backbone + neck, {tag}) ...", flush=True)
+        export_camera_neck(camera, str(onnx_path), image_hw=image_hw, half=half)
+        build_engine(str(onnx_path), str(engine), tag)
+        stamp.write_text(fingerprint + "\n")
+    return engine
+
+
+MAX_CAR_AP_DROP = 1.0        # ADR-004: a lower precision ships only if Car Moderate AP drops < 1 point
+DEPLOY_RULE = f"fastest GPU backend whose Car Moderate 3D AP is within {MAX_CAR_AP_DROP} of PyTorch FP32"
+
+
+def deployable_backend(results: dict, max_car_drop: float = MAX_CAR_AP_DROP) -> str:
+    """The LiDAR backend the pipeline would ship (ADR-004): the fastest GPU backend whose Car
+    Moderate 3D AP stays within ``max_car_drop`` points of PyTorch FP32; the fastest GPU
+    backend outright when AP was not measured."""
+    gpu = [b for b in results if b != "torch-cpu"]
+    base = results.get("torch-gpu", {}).get("ap3d_moderate_R40", {}).get("Car")
+    if base is not None:
+        ok = [b for b in gpu if "ap3d_moderate_R40" in results[b]
+              and base - results[b]["ap3d_moderate_R40"]["Car"] < max_car_drop]
+        gpu = ok or gpu
+    return min(gpu, key=lambda b: results[b]["end_to_end"]["p50_ms"])
+
+
+def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=0.3) -> dict:
+    """Per-stage latency of the full pipeline on real frames (spec Module 6 budget).
+
+    ``frames``: ``(points on GPU, image (3,H,W) CPU tensor, calib, image_shape)``. Stages
+    run one after another, each fenced with a CUDA sync: camera (image upload + YOLO
+    FPN), LiDAR (pillars -> dense part -> decode -> NMS), fusion (ROI projection +
+    ROIAlign + head + re-scoring), tracking (per-class AB3DMOT update).
+    """
+    import itertools
+    import time
+
+    from perceptnet.models.fusion import boxes_lidar_to_image_rois, roi_align_features
+    from perceptnet.tracking.tracker import Tracker
+
+    ids = itertools.count()
+    trackers = [Tracker(iou_threshold=0.1, max_age=3, id_source=ids) for _ in classes]
+    times = {k: [] for k in ("camera", "lidar", "fusion", "tracking", "end_to_end")}
+
+    def sync():
+        torch.cuda.synchronize()
+        return time.perf_counter()
+
+    with torch.no_grad():
+        for i in range(warmup + runs):
+            pts, img, calib, shape = frames[i % len(frames)]
+            t0 = sync()
+            fmap = net.camera.features_from_tensor(img)[net.fpn_level]
+            t1 = sync()
+            props = net.propose(pts)
+            t2 = sync()
+            rois, valid = boxes_lidar_to_image_rois(props["boxes"].cpu().numpy(), calib, shape)
+            feats = roi_align_features(fmap, torch.as_tensor(rois), output_size=net.fusion.roi_size,
+                                       spatial_scale=1.0 / net.fpn_stride)
+            out = net.decode_refined(props, net.refine(props, feats, torch.as_tensor(valid, device=fmap.device)))
+            t3 = sync()
+            keep = (out["scores"] >= score_threshold).cpu().numpy()
+            boxes = out["boxes"].cpu().numpy()[keep]
+            scores = out["scores"].cpu().numpy()[keep]
+            labels = out["labels"].cpu().numpy()[keep]
+            for k, tr in enumerate(trackers):
+                m = labels == k
+                tr.update(boxes[m], scores[m], labels[m])
+            t4 = time.perf_counter()
+            if i >= warmup:
+                for k, dt in zip(times, (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0)):
+                    times[k].append(dt * 1000.0)
+    stats = {}
+    for k, v in times.items():
+        v = np.asarray(v)
+        stats[k] = {"p50_ms": float(np.percentile(v, 50)), "p95_ms": float(np.percentile(v, 95)),
+                    "p99_ms": float(np.percentile(v, 99)), "mean_ms": float(v.mean())}
+    stats["end_to_end"]["fps"] = 1000.0 / stats["end_to_end"]["mean_ms"]
+    return stats
+
+
+def format_pipeline_table(stats: dict, lidar_backend: str, camera_backend: str = "PyTorch FP32") -> str:
+    rows = [(f"Camera branch (YOLO v8m FPN, {camera_backend})", "camera", "< 5"),
+            (f"LiDAR branch ({lidar_backend})", "lidar", "< 15"),
+            ("Fusion head (ROI + MLP + re-scoring)", "fusion", "< 5 with tracking"),
+            ("Tracking (AB3DMOT, per class)", "tracking", "(in the fusion budget)"),
+            ("**End-to-end (sequential)**", "end_to_end", "< 25")]
+    lines = ["| Stage | p50 (ms) | p95 (ms) | p99 (ms) | spec budget (ms) |", "|---|---|---|---|---|"]
+    for label, k, budget in rows:
+        r = stats[k]
+        lines.append(f"| {label} | {r['p50_ms']:.2f} | {r['p95_ms']:.2f} | {r['p99_ms']:.2f} | {budget} |")
+    fps = stats["end_to_end"]["fps"]
+    lines.append(f"| FPS (end-to-end, mean) | {fps:.1f} | | | > 40 |")
+    return "\n".join(lines)
+
+
+def format_table(results: dict, classes) -> str:
+    names = list(results)
+    base = results.get("torch-gpu", {}).get("map3d_moderate_R40")
+    base_car = results.get("torch-gpu", {}).get("ap3d_moderate_R40", {}).get("Car")
+
+    def cell(b, fn):
+        try:
+            return fn(results[b])
+        except (KeyError, TypeError):
+            return "—"
+
+    rows = [
+        ("Latency p50 (ms)", lambda r: f"{r['end_to_end']['p50_ms']:.1f}"),
+        ("Latency p95 (ms)", lambda r: f"{r['end_to_end']['p95_ms']:.1f}"),
+        ("Latency p99 (ms)", lambda r: f"{r['end_to_end']['p99_ms']:.1f}"),
+        ("FPS", lambda r: f"{r['end_to_end']['fps']:.1f}"),
+        ("Backbone+head p50 (ms)", lambda r: f"{r['dense']['p50_ms']:.2f}"),
+        ("3D AP Car Mod. (R40)", lambda r: f"{r['ap3d_moderate_R40']['Car']:.2f}"),
+        ("3D mAP Mod. (R40)", lambda r: f"{r['map3d_moderate_R40']:.2f}"),
+        ("Car AP drop vs FP32", lambda r: f"{r['ap3d_moderate_R40']['Car'] - base_car:+.2f}" if base_car is not None else "—"),
+        ("mAP drop vs FP32", lambda r: f"{r['map3d_moderate_R40'] - base:+.2f}" if base is not None else "—"),
+    ]
+    lines = ["| Metric | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for label, fn in rows:
+        lines.append(f"| {label} | " + " | ".join(cell(b, fn) for b in names) + " |")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

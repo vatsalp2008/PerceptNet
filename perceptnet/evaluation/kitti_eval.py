@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
-from perceptnet.geometry.iou import iou_3d, iou_bev
+from perceptnet.geometry.iou import iou_2d, iou_3d, iou_bev
 
 # Default KITTI IoU thresholds by class name.
 DEFAULT_IOU_THRESHOLDS = {"Car": 0.7, "Pedestrian": 0.5, "Cyclist": 0.5}
@@ -167,3 +167,273 @@ def kitti_difficulty_mask(
         & (occlusions <= cfg["max_occlusion"])
         & (truncations <= cfg["max_truncation"])
     )
+
+
+# =========================================================================== #
+# Official KITTI protocol
+# =========================================================================== #
+# A port of the KITTI devkit's evaluation logic (as reimplemented in Python by
+# second.pytorch / OpenPCDet ``kitti_object_eval_python/eval.py``), without numba.
+# Differences from the simplified ``eval_kitti_3d`` above, all of which change the
+# reported numbers:
+#   * difficulty: GT boxes failing the Easy/Moderate/Hard height / occlusion /
+#     truncation limits are *ignored* (a detection on them is neither TP nor FP);
+#   * neighbor classes: Van counts as ignored for Car, Person_sitting for Pedestrian;
+#   * detections whose projected 2D box is shorter than the difficulty's minimum
+#     height are ignored rather than counted as false positives;
+#   * precision is sampled at 41 score thresholds chosen from the TP scores, then
+#     averaged over 11 (R11, pre-2019 leaderboard) or 40 (R40, current) recall points.
+# DontCare regions only matter for the 2D-box metric (``"2d"``): an unmatched
+# detection lying mostly inside one (intersection / detection area above the class
+# threshold) is not counted as a false positive.
+
+DIFFICULTIES = ("easy", "moderate", "hard")
+_MIN_HEIGHT = (40, 25, 25)
+_MAX_OCCLUSION = (0, 1, 2)
+_MAX_TRUNCATION = (0.15, 0.30, 0.50)
+_NEIGHBOR_CLASS = {"car": "van", "pedestrian": "person_sitting"}
+_NO_DETECTION = -1e7
+N_SAMPLE_PTS = 41
+
+
+def _clean_data(gt_anno: dict, dt_anno: dict, cls: str, difficulty: int):
+    """Per-box ignore flags for one class / difficulty (KITTI ``clean_data``).
+
+    ``ignored_gt``: 0 = counts, 1 = ignored (neighbor class or too hard), -1 = other
+    class. ``ignored_dt``: 0 = counts, 1 = ignored (too small in the image), -1 = other
+    class.
+    """
+    cls = cls.lower()
+    gt_names = [str(n).lower() for n in gt_anno["name"]]
+    gt_h = gt_anno["bbox"][:, 3] - gt_anno["bbox"][:, 1] if len(gt_names) else np.zeros(0)
+    ignored_gt = np.full(len(gt_names), -1, dtype=np.int64)
+    num_valid = 0
+    for i, name in enumerate(gt_names):
+        if name == cls:
+            valid_class = 1
+        elif _NEIGHBOR_CLASS.get(cls) == name:
+            valid_class = 0
+        else:
+            valid_class = -1
+        too_hard = (
+            gt_anno["occluded"][i] > _MAX_OCCLUSION[difficulty]
+            or gt_anno["truncated"][i] > _MAX_TRUNCATION[difficulty]
+            or gt_h[i] <= _MIN_HEIGHT[difficulty]
+        )
+        if valid_class == 1 and not too_hard:
+            ignored_gt[i] = 0
+            num_valid += 1
+        elif valid_class == 0 or (valid_class == 1 and too_hard):
+            ignored_gt[i] = 1
+
+    dt_names = [str(n).lower() for n in dt_anno["name"]]
+    ignored_dt = np.full(len(dt_names), -1, dtype=np.int64)
+    if len(dt_names):
+        dt_h = np.abs(dt_anno["bbox"][:, 3] - dt_anno["bbox"][:, 1])
+        for j, name in enumerate(dt_names):
+            if dt_h[j] < _MIN_HEIGHT[difficulty]:
+                ignored_dt[j] = 1
+            elif name == cls:
+                ignored_dt[j] = 0
+    return num_valid, ignored_gt, ignored_dt
+
+
+def _compute_statistics(overlaps, dt_scores, ignored_gt, ignored_dt, candidates, dc_overlaps=None,
+                        min_overlap: float = 0.0, thresh: float = 0.0, compute_fp: bool = False):
+    """Greedy GT-centric matching for one frame (KITTI ``compute_statistics_jit``).
+
+    ``candidates[i]`` lists, in index order, the detections overlapping GT ``i`` by
+    more than the class's minimum overlap. Returns ``(tp, fp, fn, tp_scores)``.
+    """
+    det_size = len(dt_scores)
+    assigned = np.zeros(det_size, dtype=bool)
+    below = (dt_scores < thresh) if compute_fp else np.zeros(det_size, dtype=bool)
+    tp = fn = 0
+    tp_scores = []
+    for i in range(len(ignored_gt)):
+        if ignored_gt[i] == -1:
+            continue
+        det_idx, valid, max_overlap, assigned_ignored = -1, _NO_DETECTION, 0.0, False
+        for j in candidates[i]:
+            if ignored_dt[j] == -1 or assigned[j] or below[j]:
+                continue
+            if not compute_fp:
+                if dt_scores[j] > valid:
+                    det_idx, valid = j, dt_scores[j]
+            elif (overlaps[j, i] > max_overlap or assigned_ignored) and ignored_dt[j] == 0:
+                max_overlap, det_idx, valid, assigned_ignored = overlaps[j, i], j, 1.0, False
+            elif valid == _NO_DETECTION and ignored_dt[j] == 1:
+                det_idx, valid, assigned_ignored = j, 1.0, True
+        if valid == _NO_DETECTION:
+            if ignored_gt[i] == 0:
+                fn += 1
+        elif ignored_gt[i] == 1 or ignored_dt[det_idx] == 1:
+            assigned[det_idx] = True
+        else:
+            tp += 1
+            tp_scores.append(dt_scores[det_idx])
+            assigned[det_idx] = True
+    fp = 0
+    if compute_fp:
+        unmatched = ~(assigned | (ignored_dt == -1) | (ignored_dt == 1) | below)
+        if dc_overlaps is not None and dc_overlaps.size:
+            # 2D metric only: detections mostly inside a DontCare region are not FPs
+            unmatched &= ~(dc_overlaps > min_overlap).any(axis=1)
+        fp = int(np.sum(unmatched))
+    return tp, fp, fn, tp_scores
+
+
+def _get_thresholds(scores: np.ndarray, num_gt: int, num_sample_pts: int = N_SAMPLE_PTS):
+    """Score thresholds at (roughly) evenly spaced recall positions (KITTI devkit)."""
+    scores = np.sort(np.asarray(scores, dtype=np.float64))[::-1]
+    current_recall = 0.0
+    thresholds = []
+    for i, score in enumerate(scores):
+        l_recall = (i + 1) / num_gt
+        r_recall = (i + 2) / num_gt if i < len(scores) - 1 else l_recall
+        if (r_recall - current_recall) < (current_recall - l_recall) and i < len(scores) - 1:
+            continue
+        thresholds.append(score)
+        current_recall += 1.0 / (num_sample_pts - 1.0)
+    return thresholds
+
+
+def _exact_precision_recall(frames, total_gt: int, tp_scores):
+    """PR points at every TP score (sweeping the score threshold down)."""
+    precisions, recalls = [], []
+    for t in sorted(set(tp_scores), reverse=True):
+        tp = fp = 0
+        for fr in frames:
+            a, b, _, _ = _compute_statistics(*fr[:6], min_overlap=fr[6], thresh=t, compute_fp=True)
+            tp, fp = tp + a, fp + b
+        precisions.append(tp / max(tp + fp, 1))
+        recalls.append(tp / total_gt)
+    return np.array(precisions), np.array(recalls)
+
+
+def _interpolated_ap(precisions: np.ndarray, recalls: np.ndarray, positions: np.ndarray) -> float:
+    """Mean over recall positions of the max precision at recall >= position."""
+    vals = [precisions[recalls >= r - 1e-9].max() if np.any(recalls >= r - 1e-9) else 0.0 for r in positions]
+    return float(np.mean(vals) * 100)
+
+
+def _dontcare_overlaps(dt_anno: dict, gt_anno: dict) -> np.ndarray:
+    """``(N_dt, N_dontcare)`` intersection over *detection* area (KITTI criterion 0)."""
+    dc = np.asarray(gt_anno["bbox"], dtype=np.float64).reshape(-1, 4)[np.asarray(gt_anno["name"]) == "DontCare"]
+    dt = np.asarray(dt_anno["bbox"], dtype=np.float64).reshape(-1, 4)
+    if len(dt) == 0 or len(dc) == 0:
+        return np.zeros((len(dt), len(dc)))
+    lt = np.maximum(dt[:, None, :2], dc[None, :, :2])
+    rb = np.minimum(dt[:, None, 2:], dc[None, :, 2:])
+    inter = np.prod(np.clip(rb - lt, 0, None), axis=2)
+    area = np.prod(np.clip(dt[:, 2:] - dt[:, :2], 0, None), axis=1)[:, None]
+    return np.where(area > 0, inter / np.maximum(area, 1e-9), 0.0)
+
+
+def _frame_overlaps(dt_anno: dict, gt_anno: dict, metric: str) -> np.ndarray:
+    if metric == "2d":
+        out = iou_2d(np.asarray(dt_anno["bbox"]).reshape(-1, 4), np.asarray(gt_anno["bbox"]).reshape(-1, 4))
+        out[:, np.asarray(gt_anno["name"]) == "DontCare"] = 0.0
+        return out
+    dt = np.asarray(dt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
+    gt = np.asarray(gt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
+    out = np.zeros((len(dt), len(gt)))
+    real = ~np.isnan(gt).any(axis=1)                     # DontCare rows have no box
+    if len(dt) and real.any():
+        iou_fn = iou_3d if metric == "3d" else iou_bev
+        out[:, real] = iou_fn(dt, gt[real])
+    return out
+
+
+def kitti_eval(
+    gt_annos: Sequence[dict],
+    dt_annos: Sequence[dict],
+    classes: Sequence[str] = ("Car", "Pedestrian", "Cyclist"),
+    metrics: Sequence[str] = ("bev", "3d"),
+    min_overlaps: Optional[Dict[str, float]] = None,
+    interpolation: str = "official",
+    warn_small: bool = True,
+) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
+    """KITTI 3D-detection AP with the official protocol.
+
+    Args:
+        gt_annos: per-frame dicts from :meth:`KITTIDataset.get_annotation` (keys
+            ``name, bbox, truncated, occluded, boxes_lidar``).
+        dt_annos: per-frame dicts with ``name (N,)``, ``bbox (N, 4)`` (the 3D box
+            projected into the image), ``score (N,)``, ``boxes_lidar (N, 7)``.
+        classes: class names.
+        metrics: any of ``"2d"`` (image boxes; needs only ``bbox`` in ``dt_annos``),
+            ``"bev"``, ``"3d"``.
+        min_overlaps: per-class IoU threshold (default Car 0.7, others 0.5).
+        interpolation: ``"official"`` samples precision at the devkit's 41 score
+            thresholds, chosen as recall advances in steps of 1/40 — which assumes
+            many GT boxes: with fewer than ~40 per class it under-reports badly (3
+            perfectly detected cars score 5 AP). ``"exact"`` interpolates the PR
+            curve at the true recall positions (the R11/R40 definitions), matching
+            the official numbers on full splits and staying correct on tiny ones
+            (unit tests, overfit checks). Report official numbers.
+
+    Returns:
+        ``results[metric][class][difficulty] = {"R11": ap, "R40": ap, "num_gt": n}``
+        with AP in percent.
+    """
+    if len(gt_annos) != len(dt_annos):
+        raise ValueError("gt_annos and dt_annos must have the same number of frames")
+    min_overlaps = {**DEFAULT_IOU_THRESHOLDS, **(min_overlaps or {})}
+
+    results: Dict = {}
+    for metric in metrics:
+        overlaps = [_frame_overlaps(dt, gt, metric) for dt, gt in zip(dt_annos, gt_annos)]
+        dc_overlaps = [_dontcare_overlaps(dt, gt) if metric == "2d" else None for dt, gt in zip(dt_annos, gt_annos)]
+        scores = [np.asarray(dt["score"], dtype=np.float64).reshape(-1) for dt in dt_annos]
+        results[metric] = {}
+        for cls in classes:
+            min_ov = min_overlaps.get(cls, 0.5)
+            cands = [[np.nonzero(ov[:, i] > min_ov)[0] for i in range(ov.shape[1])] for ov in overlaps]
+            results[metric][cls] = {}
+            for d, diff in enumerate(DIFFICULTIES):
+                frames, total_gt, tp_scores = [], 0, []
+                for f, (gt, dt) in enumerate(zip(gt_annos, dt_annos)):
+                    num_valid, ign_gt, ign_dt = _clean_data(gt, dt, cls, d)
+                    total_gt += num_valid
+                    if not ((ign_gt != -1).any() or (ign_dt == 0).any()):
+                        continue                      # frame cannot add a TP, FP or FN
+                    frames.append((overlaps[f], scores[f], ign_gt, ign_dt, cands[f], dc_overlaps[f], min_ov))
+                    tp_scores += _compute_statistics(*frames[-1][:6], min_overlap=min_ov)[3]
+                entry = {"R11": 0.0, "R40": 0.0, "num_gt": total_gt}
+                if interpolation == "exact" and total_gt > 0 and tp_scores:
+                    prec, rec = _exact_precision_recall(frames, total_gt, tp_scores)
+                    entry["R11"] = _interpolated_ap(prec, rec, np.linspace(0, 1, 11))
+                    entry["R40"] = _interpolated_ap(prec, rec, np.linspace(1 / 40, 1, 40))
+                elif total_gt > 0 and tp_scores:
+                    if warn_small and total_gt < N_SAMPLE_PTS - 1:
+                        print(f"[kitti_eval] {cls}/{diff}: only {total_gt} GT boxes; official sampling "
+                              f"under-reports below 40 - use interpolation='exact' for small sets")
+                    thresholds = _get_thresholds(np.array(tp_scores), total_gt)
+                    precision = np.zeros(N_SAMPLE_PTS)
+                    for k, t in enumerate(thresholds):
+                        tp = fp = 0
+                        for fr in frames:
+                            a, b, _, _ = _compute_statistics(*fr[:6], min_overlap=fr[6], thresh=t, compute_fp=True)
+                            tp, fp = tp + a, fp + b
+                        precision[k] = tp / max(tp + fp, 1)
+                    for k in range(len(thresholds)):
+                        precision[k] = precision[k:].max()
+                    entry["R11"] = float(precision[0::4].sum() / 11 * 100)
+                    entry["R40"] = float(precision[1:].sum() / 40 * 100)
+                results[metric][cls][diff] = entry
+    return results
+
+
+def format_kitti_results(results: dict, recall: str = "R40") -> str:
+    """Markdown table: one row per (metric, class), Easy / Moderate / Hard columns."""
+    lines = [f"| Metric | Class | Easy | Moderate | Hard |   ({recall})", "|---|---|---|---|---|"]
+    for metric, per_cls in results.items():
+        mod = []
+        for cls, per_diff in per_cls.items():
+            vals = [per_diff[d][recall] for d in DIFFICULTIES]
+            mod.append(per_diff["moderate"][recall])
+            lines.append(f"| {metric.upper()} | {cls} | " + " | ".join(f"{v:.2f}" for v in vals) + " |")
+        if mod:
+            lines.append(f"| {metric.upper()} | **mAP (Mod.)** | | **{np.mean(mod):.2f}** | |")
+    return "\n".join(lines)

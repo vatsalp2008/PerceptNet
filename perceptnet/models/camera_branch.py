@@ -30,11 +30,19 @@ class CameraBranch:
         capture_features: register the FPN hook (set False for detection-only use).
     """
 
-    def __init__(self, weights: str = "yolov8n.pt", device: Optional[str] = None, capture_features: bool = True):
+    def __init__(self, weights: str = "yolov8n.pt", device: Optional[str] = None, capture_features: bool = True,
+                 half: bool = False):
         from ultralytics import YOLO
 
         self.device = str(get_device(device or "auto"))
+        # FP16 inference on CUDA only. One setting for both paths: Ultralytics' predictor
+        # casts the (shared) network to its own precision, so detect() passes it too.
+        self.half = bool(half) and self.device.startswith("cuda")
         self.yolo = YOLO(weights)
+        # optional TensorRT engine of the backbone + neck (see use_tensorrt)
+        self.trt = None
+        self.trt_hw = None
+        self.trt_level = None
         self._features: Optional[List] = None
         self._hook_handle = None
         if capture_features:
@@ -57,12 +65,16 @@ class CameraBranch:
         return [f.shape[1] for f in self._features]
 
     # ------------------------------------------------------------------ #
-    def detect(self, image, conf: float = 0.25, iou: float = 0.45) -> Dict[str, np.ndarray]:
-        """Run detection on a single image (path / numpy HWC / torch CHW).
+    def detect(self, image, conf: float = 0.25, iou: float = 0.45, imgsz: Optional[int] = None) -> Dict[str, np.ndarray]:
+        """Run detection on a single image (path / numpy HWC BGR / torch CHW).
 
-        Returns ``{boxes (N,4) xyxy, scores (N,), labels (N,)}`` as NumPy arrays.
+        ``imgsz`` defaults to the weights' training size (Ultralytics keeps it in the
+        checkpoint: 1248 for the KITTI fine-tune). Returns ``{boxes (N,4) xyxy,
+        scores (N,), labels (N,)}`` as NumPy arrays.
         """
-        results = self.yolo.predict(image, conf=conf, iou=iou, device=self.device, verbose=False)
+        kw = {"imgsz": imgsz} if imgsz else {}
+        results = self.yolo.predict(image, conf=conf, iou=iou, device=self.device, verbose=False,
+                                    half=self.half, **kw)
         r = results[0]
         if r.boxes is None or len(r.boxes) == 0:
             return {"boxes": np.zeros((0, 4)), "scores": np.zeros((0,)), "labels": np.zeros((0,), dtype=int)}
@@ -86,6 +98,58 @@ class CameraBranch:
             raise RuntimeError("FPN features were not captured; check the Detect hook")
         feats = sorted(self._features, key=lambda f: f.shape[-1], reverse=True)
         return {name: f for name, f in zip(("p3", "p4", "p5"), feats)}
+
+    def use_tensorrt(self, engine_path, image_hw=(384, 1248), level: str = "p3") -> None:
+        """Serve ``level`` from a TensorRT engine built by
+        :func:`perceptnet.optimization.export_onnx.export_camera_neck` (+ ``build_engine``)
+        whenever the padded input is ``image_hw``; other sizes run in PyTorch."""
+        from perceptnet.optimization.trt_runtime import TRTBackboneHead
+
+        self.trt = TRTBackboneHead(engine_path, device=self.device)
+        self.trt_hw, self.trt_level = tuple(image_hw), level
+
+    def features_from_tensor(self, image) -> Dict[str, "torch.Tensor"]:
+        """Pixel-aligned FPN maps ``{p3, p4, p5}`` for an RGB image tensor in ``[0, 1]``.
+
+        ``predict()`` letterboxes (resizes + pads) the input, so its feature maps are
+        in letterboxed coordinates and an ROI projected into the *original* image
+        would pool the wrong place. Here the image is only padded at the bottom/right
+        to a multiple of 32 (gray, like Ultralytics' letterbox fill) and run through
+        the network directly: P3 cell ``(i, j)`` covers original pixels
+        ``[8i, 8i+8) x [8j, 8j+8)``, so ROIAlign with ``spatial_scale=1/8`` is exact.
+
+        Args:
+            image: ``(3, H, W)`` or ``(1, 3, H, W)`` float tensor, RGB, values in [0, 1]
+                (the KITTIDataset ``image`` format).
+        """
+        import torch
+        import torch.nn.functional as F
+
+        if self._hook_handle is None:
+            raise RuntimeError("CameraBranch was built with capture_features=False")
+        x = torch.as_tensor(image)
+        x = x[None] if x.dim() == 3 else x
+        net = self.yolo.model
+        dtype = torch.float16 if self.half else torch.float32
+        if not getattr(self, "_net_ready", False) or next(net.parameters()).dtype != dtype:
+            net.to(self.device, dtype).eval()
+            for p in net.parameters():
+                p.requires_grad_(False)
+            self._net_ready = True
+        x = x.to(dtype).to(self.device)            # cast first: FP16 halves the host -> GPU copy
+        h, w = x.shape[-2:]
+        pad_h, pad_w = (-h) % 32, (-w) % 32
+        if pad_h or pad_w:
+            x = F.pad(x, (0, pad_w, 0, pad_h), value=114.0 / 255.0)
+        if self.trt is not None and tuple(x.shape[-2:]) == self.trt_hw and x.shape[0] == 1:
+            return {self.trt_level: self.trt(x)[self.trt_level]}
+        self._features = None
+        with torch.no_grad():
+            net(x)
+        if not self._features:
+            raise RuntimeError("FPN features were not captured; check the Detect hook")
+        feats = sorted(self._features, key=lambda f: f.shape[-1], reverse=True)
+        return {name: f.float() for name, f in zip(("p3", "p4", "p5"), feats)}
 
     def __call__(self, image, conf: float = 0.25) -> Tuple[Dict, Dict]:
         """Return ``(detections, fpn_features)`` from a single forward pass."""

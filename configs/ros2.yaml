@@ -1,13 +1,23 @@
-# ROS 2 node parameters (Module 7). Loaded by perceptnet.launch.py.
+# ROS 2 node parameters (Module 7). Loaded by perceptnet/ros2/launch/perceptnet.launch.py.
+# Paths are relative to the repository root.
 /perceptnet_node:
   ros__parameters:
-    confidence_threshold: 0.5
-    nms_iou_threshold: 0.1
+    confidence_threshold: 0.5      # published detections
+    track_iou_threshold: 0.1       # AB3DMOT association gate (3D IoU)
     max_track_age: 3
-    use_tensorrt: true
-    modality: "fusion"          # fusion | camera_only | lidar_only
-    lidar_checkpoint: "checkpoints/pointpillars.pth"
-    fusion_checkpoint: "checkpoints/fusion.pth"
+    use_tensorrt: false            # CUDA + TensorRT: run the engines below (else PyTorch)
+    lidar_engine: ""               # e.g. <engine dir>/pointpillars_int8.trt   (scripts/benchmark.py builds both)
+    camera_engine: ""              # e.g. <engine dir>/yolo_neck_fp16.trt
+    modality: "fusion"             # fusion | lidar_only | camera_only (monocular fallback, driven by images)
+    lidar_config: "configs/kitti_pointpillars.yaml"
+    fusion_config: "configs/fusion.yaml"
+    lidar_checkpoint: "checkpoints/pointpillars/pointpillars.pth"
+    fusion_checkpoint: "checkpoints/fusion/fusion_head.pth"
+    camera_weights: ""             # default: fusion.yaml camera.weights
+    calib_file: "tests/fixtures/mini_kitti/training/calib/000000.txt"   # KITTI calib for projection
+    publish_debug_image: true
+    odom_topic: ""                 # nav_msgs/Odometry of the LiDAR for ego-motion compensation ("" = off);
+                                   # the launch file sets it when replaying a KITTI tracking sequence
     # topics
     camera_topic: "/sensor/camera/image_raw"
     lidar_topic: "/sensor/lidar/points"

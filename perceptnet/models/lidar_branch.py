@@ -17,6 +17,7 @@ Box code is the canonical ``[x, y, z, dx, dy, dz, heading]`` (LiDAR frame).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import List, Sequence
 
@@ -41,6 +42,12 @@ class PointPillarsConfig:
     )
     anchor_z: Sequence[float] = (-1.0, -0.6, -0.6)
     anchor_rotations: Sequence[float] = (0.0, 1.5707963)
+    # Direction classifier (SECOND/OpenPCDet): the box regressor's heading term is
+    # trained with a sin-difference loss, which is blind to a pi flip; a 2-bin
+    # classifier picks the half-turn. ``dir_offset`` rotates the bin boundary away
+    # from 0/pi, where KITTI headings cluster, so boxes rarely sit on the boundary.
+    dir_offset: float = 0.78539
+    num_dir_bins: int = 2
 
     @property
     def grid_size(self):
@@ -54,6 +61,18 @@ class PointPillarsConfig:
         return self.num_classes * self.num_rotations
 
 
+def feature_map_size(cfg: PointPillarsConfig):
+    """``(H, W)`` of the head's output maps for this config.
+
+    ``Backbone2D`` downsamples by 2 in its first block (3x3 conv, stride 2, padding 1
+    -> ``ceil(n / 2)``) and upsamples every branch back to that resolution, so the
+    head runs at half the pillar-grid resolution. Lets data workers build anchors and
+    targets without running the network.
+    """
+    nx, ny = cfg.grid_size
+    return (ny + 1) // 2, (nx + 1) // 2
+
+
 # --------------------------------------------------------------------------- #
 # 1. Pillarization (pure indexing — unit-tested)
 # --------------------------------------------------------------------------- #
@@ -65,10 +84,14 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
         coords: ``(P, 2)`` integer ``(iy, ix)`` BEV grid indices
         num_points: ``(P,)`` valid points per pillar (clamped to ``max_points``)
 
-    Runs on CPU (index-heavy ``unique``/scatter are unreliable on MPS); the model
-    moves the returned pillars to the compute device.
+    Runs where the points are on CUDA (so only the raw cloud crosses the bus, not the
+    much larger pillar tensor), otherwise on CPU: index-heavy ``unique``/scatter are
+    unreliable on MPS. The model moves the returned pillars to its device.
     """
-    points = torch.as_tensor(points, dtype=torch.float32).cpu()
+    points = torch.as_tensor(points, dtype=torch.float32)
+    if points.device.type != "cuda":
+        points = points.cpu()
+    dev = points.device
     x0, y0, z0, x1, y1, z1 = cfg.pc_range
     vx, vy = cfg.voxel_size[0], cfg.voxel_size[1]
     nx, ny = cfg.grid_size
@@ -79,9 +102,9 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
     pts = points[in_range]
     if len(pts) == 0:
         return (
-            torch.zeros((0, cfg.max_points_per_pillar, C)),
-            torch.zeros((0, 2), dtype=torch.long),
-            torch.zeros((0,), dtype=torch.long),
+            torch.zeros((0, cfg.max_points_per_pillar, C), device=dev),
+            torch.zeros((0, 2), dtype=torch.long, device=dev),
+            torch.zeros((0,), dtype=torch.long, device=dev),
         )
 
     ix = ((pts[:, 0] - x0) / vx).floor().long().clamp(0, nx - 1)
@@ -94,12 +117,12 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
     # within-pillar slot index for each point (stable sort by pillar)
     order = torch.argsort(inverse, stable=True)
     sorted_inv = inverse[order]
-    group_start = torch.zeros(P, dtype=torch.long)
+    group_start = torch.zeros(P, dtype=torch.long, device=dev)
     group_start[1:] = torch.cumsum(counts, 0)[:-1]
-    within = torch.arange(len(pts)) - group_start[sorted_inv]
+    within = torch.arange(len(pts), device=dev) - group_start[sorted_inv]
     keep = within < cfg.max_points_per_pillar
 
-    voxels = torch.zeros((P, cfg.max_points_per_pillar, C))
+    voxels = torch.zeros((P, cfg.max_points_per_pillar, C), device=dev)
     sel = order[keep]
     voxels[sorted_inv[keep], within[keep]] = pts[sel]
 
@@ -226,7 +249,18 @@ class AnchorHead(nn.Module):
         n_anchor = cfg.num_anchors_per_loc
         self.conv_cls = nn.Conv2d(in_channels, n_anchor * cfg.num_classes, 1)
         self.conv_box = nn.Conv2d(in_channels, n_anchor * 7, 1)
-        self.conv_dir = nn.Conv2d(in_channels, n_anchor * 2, 1)
+        self.conv_dir = nn.Conv2d(in_channels, n_anchor * cfg.num_dir_bins, 1)
+        self.init_weights()
+
+    def init_weights(self, prior_prob: float = 0.01) -> None:
+        """Focal-loss prior (RetinaNet): start every anchor at ~1% foreground.
+
+        Without it the ~300k anchors each start at p=0.5 and the background term of
+        the focal loss swamps the first updates (loss in the thousands).
+        """
+        nn.init.constant_(self.conv_cls.bias, -math.log((1 - prior_prob) / prior_prob))
+        nn.init.normal_(self.conv_box.weight, mean=0.0, std=0.001)
+        nn.init.zeros_(self.conv_box.bias)
 
     def forward(self, x: torch.Tensor) -> dict:
         return {
@@ -265,6 +299,46 @@ def generate_anchors(feature_h: int, feature_w: int, cfg: PointPillarsConfig) ->
     return torch.stack(anchors, dim=1).reshape(-1, 7)
 
 
+def anchor_class_ids(feature_h: int, feature_w: int, cfg: PointPillarsConfig) -> torch.Tensor:
+    """Class index of every anchor from :func:`generate_anchors` (same order).
+
+    Within a location anchors run class-major (class 0 at each rotation, then class 1,
+    ...), so the class of flat anchor ``i`` is ``(i % A) // num_rotations``.
+    """
+    per_loc = torch.arange(cfg.num_anchors_per_loc) // cfg.num_rotations
+    return per_loc.repeat(feature_h * feature_w)
+
+
+def limit_period(val, offset: float = 0.5, period: float = math.pi):
+    """Wrap ``val`` into ``[-offset * period, (1 - offset) * period)``."""
+    return val - torch.floor(val / period + offset) * period
+
+
+def direction_targets(headings: torch.Tensor, dir_offset: float = 0.78539, num_bins: int = 2) -> torch.Tensor:
+    """Direction-bin class for each heading (target of the direction classifier)."""
+    period = 2 * math.pi / num_bins
+    offset_rot = limit_period(headings - dir_offset, 0.0, 2 * math.pi)
+    return torch.floor(offset_rot / period).long().clamp(0, num_bins - 1)
+
+
+def apply_direction(boxes: torch.Tensor, dir_logits: torch.Tensor, dir_offset: float = 0.78539,
+                    num_bins: int = 2) -> torch.Tensor:
+    """Resolve the half-turn ambiguity of decoded headings with the direction classifier.
+
+    The heading is first folded into one bin-width ``[dir_offset, dir_offset + period)``
+    and then moved into the predicted bin; the result is wrapped to ``[-pi, pi)``.
+    """
+    if len(boxes) == 0:
+        return boxes
+    period = 2 * math.pi / num_bins
+    dir_labels = dir_logits.argmax(dim=-1).to(boxes.dtype)
+    rot = limit_period(boxes[:, 6] - dir_offset, 0.0, period)
+    heading = rot + dir_offset + period * dir_labels
+    boxes = boxes.clone()
+    boxes[:, 6] = limit_period(heading, 0.5, 2 * math.pi)
+    return boxes
+
+
 def decode_box_predictions(box_preds: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor:
     """Decode SECOND-style box residuals to absolute boxes.
 
@@ -297,33 +371,40 @@ class PointPillars(nn.Module):
         self.pfn = PillarFeatureNet(self.cfg)
         self.backbone = Backbone2D(self.cfg.pillar_feat_channels)
         self.head = AnchorHead(self.backbone.out_channels, self.cfg)
+        # Optional replacement for backbone + head (e.g. a TensorRT engine, ADR-004):
+        # a callable ``bev (B, C, ny, nx) -> {cls_preds, box_preds, dir_preds,
+        # bev_features}``. Pillarization and scatter always stay in PyTorch.
+        self.dense_backend = None
 
-    def forward(self, points_list: List[torch.Tensor]) -> dict:
-        """Args: list of ``(N_i, C)`` point clouds (one per batch element)."""
+    def pseudo_image(self, points_list: List[torch.Tensor]) -> torch.Tensor:
+        """Pillarize + PointNet + scatter: point clouds -> ``(B, C, ny, nx)`` BEV image."""
         cfg = self.cfg
         nx, ny = cfg.grid_size
         device = next(self.parameters()).device
-
         all_feats, all_coords, all_batch = [], [], []
         for b, points in enumerate(points_list):
-            voxels, coords, num_points = points_to_pillars(points, cfg)   # CPU
+            voxels, coords, num_points = points_to_pillars(points, cfg)   # on CUDA if the points are
             voxels = voxels.to(device)
             coords = coords.to(device)
             num_points = num_points.to(device)
-            feats = self.pfn(voxels, coords, num_points)
-            all_feats.append(feats)
+            all_feats.append(self.pfn(voxels, coords, num_points))
             all_coords.append(coords)
             all_batch.append(torch.full((len(coords),), b, dtype=torch.long, device=device))
+        return scatter_to_bev(torch.cat(all_feats, 0), torch.cat(all_coords, 0), torch.cat(all_batch, 0),
+                              len(points_list), nx, ny)
 
-        pillar_features = torch.cat(all_feats, 0)
-        coords = torch.cat(all_coords, 0)
-        batch_idx = torch.cat(all_batch, 0)
-
-        bev = scatter_to_bev(pillar_features, coords, batch_idx, len(points_list), nx, ny)
+    def dense(self, bev: torch.Tensor) -> dict:
+        """Backbone + head on a BEV pseudo-image (or the ``dense_backend`` stand-in)."""
+        if self.dense_backend is not None:
+            return self.dense_backend(bev)
         features = self.backbone(bev)
         out = self.head(features)
         out["bev_features"] = features            # exposed for the fusion head
         return out
+
+    def forward(self, points_list: List[torch.Tensor]) -> dict:
+        """Args: list of ``(N_i, C)`` point clouds (one per batch element)."""
+        return self.dense(self.pseudo_image(points_list))
 
     def get_anchors(self, feature_h: int, feature_w: int) -> torch.Tensor:
         return generate_anchors(feature_h, feature_w, self.cfg)

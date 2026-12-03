@@ -1,0 +1,132 @@
+"""KITTI tracking loader + detector->AB3DMOT->CLEAR-MOT plumbing on a synthetic sequence."""
+
+import importlib.util
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from perceptnet.data.kitti_tracking import KittiTrackingSequence, load_tracking_calib
+
+CALIB = (Path(__file__).parent / "fixtures" / "mini_kitti" / "training" / "calib" / "000000.txt").read_text()
+
+
+def make_sequence(root: Path, n_frames: int = 5) -> None:
+    tr = root / "training"
+    for d in ("velodyne/0000", "image_02/0000", "label_02", "calib"):
+        (tr / d).mkdir(parents=True, exist_ok=True)
+    # tracking calib format: "R_rect" / "Tr_velo_cam" keys, no colon on those lines
+    calib = CALIB.replace("R0_rect:", "R_rect").replace("Tr_velo_to_cam:", "Tr_velo_cam")
+    (tr / "calib" / "0000.txt").write_text(calib)
+    rows = []
+    rng = np.random.default_rng(0)
+    for f in range(n_frames):
+        cv2.imwrite(str(tr / "image_02" / "0000" / f"{f:06d}.png"), np.zeros((375, 1242, 3), np.uint8))
+        pts = [np.c_[rng.uniform(5, 40, (500, 1)), rng.uniform(-5, 5, (500, 1)), rng.uniform(-1.5, 0, (500, 1)),
+                     rng.random((500, 1))]]
+        for tid, (x_cam, z_cam) in enumerate([(-2.0, 15.0 + f), (3.0, 25.0 + f)]):
+            rows.append(f"{f} {tid} Car 0 0 -1.57 500 150 560 220 1.5 1.6 4.0 {x_cam} 1.65 {z_cam} -1.57")
+        rows.append(f"{f} -1 DontCare -1 -1 -10 0 0 10 10 -1 -1 -1 -1000 -1000 -1000 -10")
+        np.concatenate(pts).astype(np.float32).tofile(tr / "velodyne" / "0000" / f"{f:06d}.bin")
+    (tr / "label_02" / "0000.txt").write_text("\n".join(rows) + "\n")
+
+
+def test_tracking_calib_and_labels(tmp_path):
+    make_sequence(tmp_path)
+    seq = KittiTrackingSequence(tmp_path, "0")
+    assert seq.seq == "0000" and len(seq) == 5
+    calib = load_tracking_calib(tmp_path / "training" / "calib" / "0000.txt")
+    assert calib.P2.shape == (3, 4)
+    g = seq.gt(2)
+    assert g["ids"].tolist() == [0, 1] and list(g["names"]) == ["Car", "Car"]
+    assert np.allclose(g["boxes"][:, 0], [17.27, 27.27], atol=0.1)       # cam z + frame, in LiDAR x
+    assert len(seq.points(0)) > 0
+
+
+def test_oracle_tracking_is_perfect(tmp_path):
+    make_sequence(tmp_path)
+    spec = importlib.util.spec_from_file_location("track", Path(__file__).parents[1] / "scripts" / "track.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "mot.json"
+    mod.main(["--root", str(tmp_path), "--seqs", "0", "--oracle", "--classes", "Car", "--out", str(out)])
+    car = json.loads(out.read_text())["summary"]["Car"]
+    assert car["MOTA"] == 1.0 and car["IDS"] == 0 and car["FP"] == 0 and car["num_gt"] == 10
+
+
+def test_missing_scans_and_annotations(tmp_path):
+    make_sequence(tmp_path)
+    (tmp_path / "training" / "velodyne" / "0000" / "000003.bin").unlink()      # like sequence 0001
+    seq = KittiTrackingSequence(tmp_path, "0")
+    assert len(seq) == 5 and not seq.has_points(3) and seq.points(3).shape == (0, 4)
+    assert seq.poses is None and seq.ego_motion(0, 1) is None                  # no OXTS file
+    a = seq.annotations(2)
+    assert list(a["types"]) == ["car", "car", "dontcare"] and a["ids"].tolist() == [0, 1, -1]
+    assert np.isnan(a["boxes"][2]).all() and np.allclose(a["boxes"][:2], seq.gt(2)["boxes"])
+
+
+def test_ego_motion_from_oxts(tmp_path):
+    make_sequence(tmp_path, n_frames=3)
+    tr = tmp_path / "training"
+    calib = (tr / "calib" / "0000.txt").read_text()
+    (tr / "calib" / "0000.txt").write_text(calib + "Tr_imu_velo 1 0 0 0 0 1 0 0 0 0 1 0\n")
+    row = np.zeros(30)
+    row[:3] = 49.0, 8.4, 110.0                       # heading east (yaw 0), then 1e-4 deg further east
+    rows = np.stack([row, row, row])
+    rows[1:, 1] += 1e-4
+    (tr / "oxts").mkdir()
+    np.savetxt(tr / "oxts" / "0000.txt", rows)
+    seq = KittiTrackingSequence(tmp_path, "0")
+    T = seq.ego_motion(0, 1)
+    east = np.cos(np.radians(49.0)) * 1e-4 * np.pi * 6378137.0 / 180.0
+    # a static point 10 m ahead at frame 0 is (10 - east) m ahead at frame 1
+    assert np.allclose(T @ [10.0, 0.0, 0.0, 1.0], [10.0 - east, 0.0, 0.0, 1.0], atol=1e-6)
+    assert np.allclose(seq.ego_motion(1, 2), np.eye(4), atol=1e-9)
+
+
+def test_plot_tracks_from_saved_results(tmp_path):
+    make_sequence(tmp_path, n_frames=4)
+    tr = tmp_path / "training"
+    (tr / "calib" / "0000.txt").write_text((tr / "calib" / "0000.txt").read_text() + "Tr_imu_velo 1 0 0 0 0 1 0 0 0 0 1 0\n")
+    row = np.zeros(30)
+    row[:3] = 49.0, 8.4, 110.0
+    (tr / "oxts").mkdir()
+    np.savetxt(tr / "oxts" / "0000.txt", np.stack([row] * 4))
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "scripts" / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    load("track").main(["--root", str(tmp_path), "--seqs", "0", "--oracle", "--classes", "Car",
+                        "--out", str(tmp_path / "mot.json"), "--save-dir", str(tmp_path / "res")])
+    assert (tmp_path / "res" / "0000.txt").read_text().count("\n") == 8          # 2 cars x 4 frames
+    out = tmp_path / "tracks.png"
+    load("plot_tracks").main(["--root", str(tmp_path), "--seq", "0", "--results", str(tmp_path / "res"),
+                              "--classes", "car", "--out", str(out)])
+    assert out.stat().st_size > 10_000
+    both = tmp_path / "both.png"                                                  # one panel per run
+    load("plot_tracks").main(["--root", str(tmp_path), "--seq", "0", "--results", str(tmp_path / "res"),
+                              str(tmp_path / "res"), "--labels", "a", "b", "--summary", str(tmp_path / "mot.json"),
+                              "--classes", "car", "--out", str(both)])
+    assert both.stat().st_size > out.stat().st_size
+
+
+def test_plot_tracks_keeps_tracks_the_mot_metrics_count(tmp_path):
+    spec = importlib.util.spec_from_file_location("plot_tracks", Path(__file__).parents[1] / "scripts" / "plot_tracks.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    box = "-1.57 500 150 560 220 1.5 1.6 4.0 1.0 1.65 20.0 -1.57"
+    rows = [f"{f} 1 Car 0 0 {box} 0.9" for f in range(5)]                          # confident, long
+    rows += [f"{f} 2 Car 0 0 {box} 0.2" for f in range(5)]                          # low average score
+    rows += [f"{f} 3 Car 0 0 {box} 0.9" for f in range(2)]                          # too short
+    rows += [f"{f} 4 Pedestrian 0 0 {box} 0.3" for f in range(5)]                   # other class's threshold
+    (tmp_path / "0000.txt").write_text("\n".join(rows) + "\n")
+    summary = tmp_path / "mot.json"
+    summary.write_text(json.dumps({"summary": {"Car": {"best_threshold": 0.5}, "Pedestrian": {"best_threshold": 0.25}}}))
+    thr = mod.summary_thresholds(summary)
+    kept = mod.load_results(tmp_path / "0000.txt", {"car", "pedestrian"}, thr, min_frames=3)
+    assert sorted(kept) == [1, 4]
+    assert sorted(mod.load_results(tmp_path / "0000.txt", {"car"})) == [1, 2, 3]   # no filter by default

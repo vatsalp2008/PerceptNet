@@ -1,133 +1,311 @@
 #!/usr/bin/env python
 """Train the PointPillars LiDAR branch on KITTI.
 
-Real training runs on a CUDA box (``make train-lidar``). On a CPU-only machine use
-``--smoke`` to verify the whole pipeline is wired (data -> pillarize -> forward ->
-anchor assignment -> loss -> backward -> optimizer step) on the committed fixture.
+    python scripts/train_lidar.py                       # full run (train split, CUDA)
+    python scripts/train_lidar.py --resume auto         # continue after a time-limit kill
+    python scripts/train_lidar.py --smoke               # 1 step on the fixture (CPU OK)
+    python scripts/train_lidar.py --fixture --overfit 2 --epochs 150   # can it learn?
 
-The anchor assigner uses the exact AABB-prefiltered BEV-IoU
-(:mod:`perceptnet.geometry.iou`), which handles the full KITTI anchor grid (~330k
-anchors) in ~0.4s on CPU — so assignment is not the training bottleneck; the 2D-CNN
-backbone throughput is, which is why full runs want a GPU.
+Trains on the ``train`` split (3,712 frames) and validates on ``val`` (3,769) with the
+official KITTI protocol every ``train.eval_every`` epochs. Anchor targets are assigned
+inside the DataLoader workers (:class:`PointPillarsTargetCollator`), so the CPU-side
+IoU matching overlaps with the GPU step.
+
+Every epoch writes ``<checkpoint_dir>/last.pth`` (full state: model, optimizer,
+one-cycle scheduler, AMP scaler, epoch) and ``pointpillars.pth`` (weights only, what
+the fusion and evaluation scripts load). ``--resume auto`` picks up ``last.pth``.
+Per-step losses and per-eval APs are appended to ``metrics.jsonl`` for plotting.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from perceptnet.data.kitti_dataset import KITTIDataset, kitti_collate_fn
-from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig, generate_anchors
-from perceptnet.models.losses import PointPillarsLoss
-from perceptnet.models.target_assigner import AnchorTargetAssigner
-from perceptnet.utils import get_device, seed_everything
-
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from perceptnet.data.gt_sampling import GTSampler  # noqa: E402
+from perceptnet.data.kitti_dataset import KITTIDataset, read_split, worker_init_fn  # noqa: E402
+from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
+from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
+from perceptnet.models.lidar_branch import PointPillars  # noqa: E402
+from perceptnet.models.losses import PointPillarsLoss  # noqa: E402
+from perceptnet.models.perceptnet import PerceptNet  # noqa: E402
+from perceptnet.training import (  # noqa: E402
+    PointPillarsTargetCollator,
+    build_assigner,
+    build_pointpillars_config,
+    lidar_training_step,
+    load_checkpoint,
+    save_checkpoint,
+)
+from perceptnet.utils import get_device, seed_everything  # noqa: E402
+
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
+# Covers the fixture's objects (12-28 m ahead) on a small grid so CPU runs are quick.
+FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
 
 
-def build_config(model_cfg: dict) -> PointPillarsConfig:
-    tuples = {k: (tuple(v) if isinstance(v, list) else v) for k, v in model_cfg.items()}
-    return PointPillarsConfig(**tuples)
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Train PointPillars on KITTI")
+    p.add_argument("--config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
+    p.add_argument("--data-root", default=None, help="override dataset.root")
+    p.add_argument("--checkpoint-dir", default=None, help="override train.checkpoint_dir")
+    p.add_argument("--epochs", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--lr", type=float, default=None)
+    p.add_argument("--amp", action="store_true", help="mixed precision (CUDA)")
+    p.add_argument("--resume", default=None, help="checkpoint path, or 'auto' for <checkpoint_dir>/last.pth")
+    p.add_argument("--eval-every", type=int, default=None)
+    p.add_argument("--val-frames", type=int, default=None, help="evaluate on N evenly spaced val frames")
+    p.add_argument("--max-steps", type=int, default=None, help="stop each epoch after N steps (timing)")
+    p.add_argument("--time-budget-min", type=float, default=None,
+                   help="stop cleanly (after saving) before an epoch that would overrun this many minutes; "
+                        "rerun with --resume auto to continue. Writes DONE when all epochs finish.")
+    p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--pc-range", type=float, nargs=6, default=None,
+                   help="override model.pc_range (xmin ymin zmin xmax ymax zmax)")
+    p.add_argument("--fixture", action="store_true", help="use the committed mini-KITTI fixture")
+    p.add_argument("--overfit", type=int, default=None,
+                   help="train AND evaluate on the first N training frames, no augmentation")
+    p.add_argument("--smoke", action="store_true", help="1 step on the fixture (CPU OK)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="auto")
+    return p.parse_args(argv)
 
 
-def flatten_head(out: dict, num_classes: int):
-    """(1, A*c, H, W) head maps -> per-anchor (A_total, c) tensors aligned with anchors."""
-    H, W = out["cls_preds"].shape[-2:]
-
-    def flat(t, last):
-        return t.permute(0, 2, 3, 1).reshape(-1, last)
-
-    return flat(out["cls_preds"], num_classes), flat(out["box_preds"], 7), flat(out["dir_preds"], 2), H, W
+def evenly_spaced(ids, n):
+    if not n or n >= len(ids):
+        return list(ids)
+    idx = np.linspace(0, len(ids) - 1, n).round().astype(int)
+    return [ids[i] for i in idx]
 
 
-def run_epoch(model, loader, assigner, loss_fn, optimizer, cfg, device, max_steps=None):
-    model.train()
-    anchors_cache = {}
-    for step, batch in enumerate(loader):
-        if max_steps is not None and step >= max_steps:
-            break
-        clouds = [p.to(device) for p in batch["points"]]
-        out = model(clouds)
-        cls_p, box_p, dir_p, H, W = flatten_head(out, cfg.num_classes)
-        if (H, W) not in anchors_cache:
-            anchors_cache[(H, W)] = generate_anchors(H, W, cfg)
-        anchors = anchors_cache[(H, W)]
-
-        # per-sample anchor assignment (here batch is handled by averaging targets)
-        targets = assigner.assign(anchors, batch["boxes_3d"][0].cpu(), batch["labels"][0].cpu())
-        n_anchor = anchors.shape[0]
-        losses = loss_fn(
-            cls_p[:n_anchor].cpu(), box_p[:n_anchor].cpu(), dir_p[:n_anchor].cpu(),
-            targets["cls_targets"], targets["box_targets"], targets["dir_targets"],
-        )
-        optimizer.zero_grad()
-        losses["loss"].backward()
-        optimizer.step()
-        yield step, losses
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Train PointPillars on KITTI")
-    parser.add_argument("--config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
-    parser.add_argument("--smoke", action="store_true", help="1-step wiring test on the fixture (CPU OK)")
-    parser.add_argument("--epochs", type=int, default=None)
-    args = parser.parse_args()
-
-    seed_everything(0)
-    cfg_dict = yaml.safe_load(Path(args.config).read_text())
-    device = get_device()
-
-    if args.smoke:
-        print("[smoke] verifying the LiDAR training pipeline on the mini-KITTI fixture")
-        cfg = PointPillarsConfig(pc_range=(0.0, -8.0, -3.0, 11.2, 8.0, 1.0))   # tiny grid -> fast
-        dataset = KITTIDataset(FIXTURE, split="training", augment=False)
+def build_datasets(args, cfg_dict, pp_cfg):
+    ds = cfg_dict["dataset"]
+    root = args.data_root or (str(FIXTURE) if args.fixture or args.smoke else ds["root"])
+    classes = ds["classes"]
+    fov = ds.get("fov_only", True)
+    if args.fixture or args.smoke:
+        train_ids = val_ids = None                  # both fixture frames
     else:
-        cfg = build_config(cfg_dict["model"])
-        if device.type != "cuda":
-            print("[warn] no CUDA detected — full PointPillars training is impractical on CPU. "
-                  "Use --smoke here, and run real training in docker/Dockerfile.cuda.")
-        dataset = KITTIDataset(cfg_dict["dataset"]["root"], split="training",
-                               classes=cfg_dict["dataset"]["classes"], augment=cfg_dict["train"]["augment"])
+        train_ids, val_ids = read_split(ds["train_split"]), read_split(ds["val_split"])
+    augment = cfg_dict["train"].get("augment", True) and not args.no_augment and args.overfit is None
+    if args.overfit is not None:
+        all_ids = train_ids or sorted(p.stem for p in (Path(root) / "training" / "velodyne").glob("*.bin"))
+        train_ids = val_ids = all_ids[: args.overfit]
 
-    loader = DataLoader(dataset, batch_size=1, shuffle=not args.smoke, collate_fn=kitti_collate_fn)
-    model = PointPillars(cfg).to(device)
-    assigner = AnchorTargetAssigner(**cfg_dict.get("assigner", {}))
-    loss_fn = PointPillarsLoss(num_classes=cfg.num_classes, **cfg_dict.get("loss", {}))
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg_dict["train"]["lr"])
+    aug_cfg = dict(cfg_dict.get("augmentation") or {})
+    gts_cfg = aug_cfg.pop("gt_sampling", None) or {}
+    sampler = None
+    if augment and gts_cfg.get("enabled", False) and not (args.fixture or args.smoke):
+        info = Path(gts_cfg["db_info"])
+        info = info if info.is_absolute() else Path(root) / info
+        if not info.exists():
+            raise FileNotFoundError(f"GT database {info} missing - run scripts/create_gt_database.py "
+                                    f"(or set augmentation.gt_sampling.enabled: false)")
+        sampler = GTSampler(info, classes, gts_cfg["sample_groups"], gts_cfg.get("min_points"),
+                            gts_cfg.get("skip_difficulty", [-1]), seed=args.seed)
+        print(f"GT sampling: {len(sampler)} database objects, targets {gts_cfg['sample_groups']}")
+    train_set = KITTIDataset(root, "training", classes=classes, augment=augment, frame_ids=train_ids,
+                             fov_only=fov, pc_range=pp_cfg.pc_range, load_image=False,
+                             gt_sampler=sampler, augment_cfg=aug_cfg)
+    train_set.reseed(args.seed)
+    val_n = args.val_frames if args.val_frames is not None else cfg_dict["train"].get("val_frames", 0)
+    val_set = KITTIDataset(root, "training", classes=classes, augment=False,
+                           frame_ids=evenly_spaced(val_ids, val_n) if val_ids else None,
+                           fov_only=fov, load_image=False)
+    return train_set, val_set
+
+
+def run_validation(model, val_set, cfg_dict, device):
+    model.eval()
+    wrapper = PerceptNet.from_config(model, cfg_dict.get("postprocess"))
+    classes = tuple(cfg_dict["dataset"]["classes"])
+    results, timing = evaluate_model(
+        lambda s: wrapper.predict(s["points"].to(device), modality="lidar_only"),
+        val_set, classes, min_overlaps=cfg_dict.get("eval", {}).get("iou_thresholds"),
+        interpolation="exact" if len(val_set) < 100 else "official", log_every=1000,
+    )
+    model.train()
+    return results, timing
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    seed_everything(args.seed)
+    cfg_dict = yaml.safe_load(Path(args.config).read_text())
+    tcfg = cfg_dict["train"]
+    device = get_device(args.device)
+
+    overrides = {"pc_range": FIXTURE_PC_RANGE} if (args.fixture or args.smoke) else {}
+    if args.pc_range:
+        overrides["pc_range"] = tuple(args.pc_range)
+    pp_cfg = build_pointpillars_config(cfg_dict["model"], **overrides)
+    train_set, val_set = build_datasets(args, cfg_dict, pp_cfg)
+
+    batch_size = args.batch_size or tcfg["batch_size"]
+    if args.smoke or args.fixture:
+        batch_size = min(batch_size, len(train_set))
+    workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
+    collator = PointPillarsTargetCollator(pp_cfg, build_assigner(cfg_dict.get("assigner"), pp_cfg))
+    loader = DataLoader(
+        train_set, batch_size=batch_size, shuffle=not args.smoke, num_workers=workers,
+        collate_fn=collator, drop_last=len(train_set) > batch_size, pin_memory=device.type == "cuda",
+        persistent_workers=workers > 0, worker_init_fn=worker_init_fn,
+    )
+
+    model = PointPillars(pp_cfg).to(device)
+    loss_fn = PointPillarsLoss(num_classes=pp_cfg.num_classes, **cfg_dict.get("loss", {}))
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
 
     if args.smoke:
-        for step, losses in run_epoch(model, loader, assigner, loss_fn, optimizer, cfg, device, max_steps=1):
-            print(f"[smoke] step {step}: loss={losses['loss'].item():.4f} "
-                  f"(cls={losses['cls_loss'].item():.4f} box={losses['box_loss'].item():.4f} "
-                  f"dir={losses['dir_loss'].item():.4f})")
-        print("[smoke] OK — forward/backward/step wired correctly.")
+        print("[smoke] one LiDAR training step on the mini-KITTI fixture")
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        batch = next(iter(loader))
+        losses = lidar_training_step(model, batch, loss_fn, device)
+        opt.zero_grad()
+        losses["loss"].backward()
+        opt.step()
+        npos = int((batch["cls_targets"] >= 0).sum())
+        print(f"[smoke] loss={losses['loss'].item():.4f} (cls={losses['cls_loss'].item():.4f} "
+              f"box={losses['box_loss'].item():.4f} dir={losses['dir_loss'].item():.4f}); "
+              f"{npos} positive anchors")
+        print("[smoke] OK - data -> targets -> forward -> loss -> backward -> step")
         return
 
-    epochs = args.epochs or cfg_dict["train"]["epochs"]
-    ckpt_dir = Path(cfg_dict["train"]["checkpoint_dir"])
+    epochs = args.epochs or tcfg["epochs"]
+    lr = args.lr or tcfg["lr"]
+    steps_per_epoch = len(loader) if args.max_steps is None else min(len(loader), args.max_steps)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=tcfg.get("weight_decay", 0.01),
+                                  betas=(0.95, 0.99))
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=lr, total_steps=epochs * steps_per_epoch, pct_start=tcfg.get("pct_start", 0.4),
+        div_factor=tcfg.get("div_factor", 10), base_momentum=0.85, max_momentum=0.95,
+    )
+    amp = (args.amp or tcfg.get("amp", False)) and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+
+    ckpt_dir = Path(args.checkpoint_dir or tcfg["checkpoint_dir"])
+    if args.fixture and not args.checkpoint_dir:
+        ckpt_dir = REPO / "outputs" / "fixture_overfit"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
+    metrics_path = ckpt_dir / "metrics.jsonl"
+
+    start_epoch, step = 0, 0
+    if args.resume:
+        path = ckpt_dir / "last.pth" if args.resume == "auto" else Path(args.resume)
+        if path.exists():
+            ckpt = load_checkpoint(path, model, optimizer, scheduler, scaler, map_location=device)
+            start_epoch, step = ckpt["epoch"], ckpt["step"]
+            print(f"resumed from {path}: {start_epoch} epochs done, step {step}")
+        elif args.resume != "auto":
+            raise FileNotFoundError(path)
+        else:
+            print(f"no checkpoint at {path}; starting fresh")
+
+    mlflow = None
     try:
-        import mlflow
+        import mlflow as _mlflow
 
-        mlflow.set_experiment(cfg_dict["train"].get("mlflow_experiment", "perceptnet-lidar"))
-        mlflow.start_run()
-        mlflow.log_params({"lr": cfg_dict["train"]["lr"], "epochs": epochs})
-    except Exception:  # mlflow optional
-        mlflow = None
+        _mlflow.set_experiment(tcfg.get("mlflow_experiment", "perceptnet-lidar"))
+        _mlflow.start_run(run_name=ckpt_dir.name)
+        _mlflow.log_params({"lr": lr, "epochs": epochs, "batch_size": batch_size, "amp": amp,
+                            "train_frames": len(train_set), "val_frames": len(val_set)})
+        mlflow = _mlflow
+    except Exception as exc:  # mlflow is optional
+        print(f"[info] mlflow disabled ({exc.__class__.__name__})")
 
-    for epoch in range(epochs):
-        for step, losses in run_epoch(model, loader, assigner, loss_fn, optimizer, cfg, device):
-            if step % 50 == 0:
-                print(f"epoch {epoch} step {step}: loss={losses['loss'].item():.4f}")
+    def log(record):
+        with metrics_path.open("a") as f:
+            f.write(json.dumps(record) + "\n")
+
+    eval_every = args.eval_every if args.eval_every is not None else tcfg.get("eval_every", 10)
+    log_every = tcfg.get("log_every", 50)
+    print(f"training on {len(train_set)} frames ({steps_per_epoch} steps/epoch, batch {batch_size}) "
+          f"for epochs {start_epoch + 1}..{epochs} on {device}{' with AMP' if amp else ''}; "
+          f"validating on {len(val_set)} frames")
+
+    model.train()
+    t_job = time.time()
+    epoch_times = []
+    for epoch in range(start_epoch, epochs):
+        if args.time_budget_min and epoch_times:
+            needed = (max(epoch_times[-3:]) + (600 if eval_every and (epoch + 1) % eval_every == 0 else 0)) / 60
+            if (time.time() - t_job) / 60 + needed > args.time_budget_min:
+                print(f"time budget: stopping before epoch {epoch + 1} ({epoch} of {epochs} done); "
+                      f"resume with --resume auto", flush=True)
+                break
+        t_epoch = time.time()
+        t_last = time.time()
+        for i, batch in enumerate(loader):
+            if i >= steps_per_epoch:
+                break
+            with torch.autocast(device_type=device.type, enabled=amp):
+                losses = lidar_training_step(model, batch, loss_fn, device)
+            loss = losses["loss"]
+            if not math.isfinite(loss.item()):
+                raise FloatingPointError(f"non-finite loss at epoch {epoch} step {i}: {loss.item()}")
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.get("grad_clip", 10.0))
+            scaler.step(optimizer)
+            scaler.update()
+            scheduler.step()
+            step += 1
+            if step % log_every == 0 or i == 0:
+                rec = {"type": "train", "epoch": epoch + 1, "step": step,
+                       "lr": scheduler.get_last_lr()[0], "grad_norm": float(grad_norm),
+                       **{k: float(v.detach()) for k, v in losses.items()},
+                       "s_per_step": (time.time() - t_last) / (log_every if i else 1)}
+                t_last = time.time()
+                log(rec)
+                print(f"epoch {epoch + 1} step {step}: loss={rec['loss']:.4f} cls={rec['cls_loss']:.4f} "
+                      f"box={rec['box_loss']:.4f} dir={rec['dir_loss']:.4f} lr={rec['lr']:.2e} "
+                      f"{rec['s_per_step']:.3f}s/step", flush=True)
                 if mlflow:
-                    mlflow.log_metric("loss", losses["loss"].item())
+                    mlflow.log_metrics({k: rec[k] for k in ("loss", "cls_loss", "box_loss", "dir_loss", "lr")},
+                                       step=step)
+
+        save_checkpoint(ckpt_dir / "last.pth", model, optimizer, scheduler, scaler, epoch + 1, step)
         torch.save(model.state_dict(), ckpt_dir / "pointpillars.pth")
-    print(f"saved checkpoint to {ckpt_dir / 'pointpillars.pth'}")
+        epoch_times.append(time.time() - t_epoch)
+        print(f"epoch {epoch + 1}/{epochs} done in {epoch_times[-1]:.0f}s; saved {ckpt_dir / 'last.pth'}",
+              flush=True)
+
+        last = epoch + 1 == epochs
+        if (eval_every and (epoch + 1) % eval_every == 0) or last:
+            results, timing = run_validation(model, val_set, cfg_dict, device)
+            print(format_kitti_results(results))
+            rec = {"type": "eval", "epoch": epoch + 1, "step": step, "results": results,
+                   "mAP3d_mod_R40": moderate_map(results, "3d"), "mAPbev_mod_R40": moderate_map(results, "bev"),
+                   "ms_per_frame": timing["mean_ms"]}
+            log(rec)
+            print(f"val mAP (3D, Moderate, R40) = {rec['mAP3d_mod_R40']:.2f}  "
+                  f"(BEV {rec['mAPbev_mod_R40']:.2f}); {timing['mean_ms']:.0f} ms/frame", flush=True)
+            if mlflow:
+                mlflow.log_metrics({"val_mAP3d_mod": rec["mAP3d_mod_R40"],
+                                    "val_mAPbev_mod": rec["mAPbev_mod_R40"]}, step=step)
+            (ckpt_dir / "last_eval.json").write_text(json.dumps(rec, indent=2))
+        if last:
+            (ckpt_dir / "DONE").write_text(f"{epochs} epochs\n")
+
+    if mlflow:
+        mlflow.end_run()
 
 
 if __name__ == "__main__":

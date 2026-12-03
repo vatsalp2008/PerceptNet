@@ -54,3 +54,25 @@ def test_build_trt_raises_without_tensorrt():
         pytest.skip("TensorRT is installed; guard not exercised")
     with pytest.raises(RuntimeError, match="TensorRT is not installed"):
         build_engine("nonexistent.onnx", "out.trt")
+
+
+def test_build_trt_imports_with_strongly_typed_tensorrt(monkeypatch):
+    """TensorRT 11 has no IInt8EntropyCalibrator2 or FP16/INT8 builder flags; the module
+    must still import (regression: it subclassed the calibrator at import time)."""
+    import importlib
+    import sys
+    import types
+
+    fake = types.ModuleType("tensorrt")
+    fake.__version__ = "11.5.0"
+    fake.BuilderFlag = types.SimpleNamespace(TF32=1)                       # no FP16 / INT8
+    fake.NetworkDefinitionCreationFlag = types.SimpleNamespace(STRONGLY_TYPED=0)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake)
+    import perceptnet.optimization.build_trt as bt
+
+    mod = importlib.reload(bt)
+    try:
+        assert mod.tensorrt_available() and mod.strongly_typed() and mod.BEVEntropyCalibrator is None
+    finally:
+        monkeypatch.delitem(sys.modules, "tensorrt")
+        importlib.reload(bt)

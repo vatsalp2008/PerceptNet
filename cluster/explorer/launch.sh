@@ -1,0 +1,74 @@
+#!/bin/bash
+# Submit a PerceptNet job on the fastest GPU that is free *and* not needed by other work.
+#
+#   cluster/explorer/launch.sh <job.sbatch> -A <account> [more sbatch args]
+#   DRY_RUN=1 cluster/explorer/launch.sh ...     # print the decision only
+#
+# Policy (the general `gpu` partitions belong to higher-priority projects first):
+#   1. H200, then A100 on `gpu` -- only if none of this user's other jobs are pending on
+#      gpu/gpu-short (they keep priority) and a per-user slot is free. Such segments are
+#      short (3 h) and --nice'd, so any job submitted later waits at most one segment.
+#   2. otherwise V100, then P100 on `courses-gpu` (8 h segments).
+#   3. nothing free: queue on `courses-gpu`, any GPU.
+# "Free" means Slurm itself expects the job to start within START_SLACK_MIN minutes
+# (`sbatch --test-only`): an idle GPU is not enough, since a nice'd job on a busy
+# partition can sit behind a long queue of higher-priority jobs.
+# Training jobs stop cleanly at an epoch boundary within TIME_BUDGET_MIN and call this
+# script again for their next segment, so placement is re-decided every few hours.
+set -euo pipefail
+JOB=$1; shift
+cd "$(dirname "$0")/../.."
+GPU_SLOTS=${GPU_SLOTS:-4}            # per-user running-job limit on `gpu` (QOS)
+START_SLACK_MIN=${START_SLACK_MIN:-20}
+TEST_ARGS=()                         # the caller's sbatch args minus any dependency
+for a in "$@"; do [[ $a == --dependency* ]] || TEST_ARGS+=("$a"); done
+
+free_gpus() {  # <partition> <gpu type>: idle GPUs of that type on usable nodes
+  sinfo -p "$1" -h -N -O "NodeHost:24,Gres:48,GresUsed:72,StateCompact:16" | awk -v t="$2" '
+    $4 ~ /(drain|down|resv|maint|fail|comp)/ { next }
+    { if (!match($2, "gpu:" t ":[0-9]+")) next
+      split(substr($2, RSTART, RLENGTH), a, ":"); total = a[3]; used = 0
+      if (match($3, "gpu:" t ":[0-9]+")) { split(substr($3, RSTART, RLENGTH), b, ":"); used = b[3] }
+      if (total > used) free += total - used }
+    END { print free + 0 }'
+}
+
+starts_soon() {  # <placement args...>: does Slurm expect this job to start within the slack?
+  local est
+  est=$(sbatch --test-only "$@" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} "$JOB" 2>&1 \
+        | sed -n 's/.* to start at \([0-9T:-]*\).*/\1/p' | head -n 1 || true)
+  [ -n "$est" ] || return 1
+  echo "  $* -> Slurm estimate $est" >&2
+  [ $(( $(date -d "$est" +%s) - $(date +%s) )) -le $(( START_SLACK_MIN * 60 )) ]
+}
+
+others_waiting=$(squeue -u "$USER" -h -t PD -o "%P %j" | awk '$1 ~ /^gpu(-short)?$/ && $2 !~ /^pn_/' | wc -l)
+gpu_running=$(squeue -u "$USER" -h -t R -p gpu -o "%i" | wc -l)
+
+choice=()
+if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
+  for t in h200 a100; do
+    try=(-p gpu --gres=gpu:$t:1 --time=03:10:00 --nice=1000 --export=ALL,TIME_BUDGET_MIN=180)
+    if [ "$(free_gpus gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+      choice=("${try[@]}")
+      break
+    fi
+  done
+fi
+if [ ${#choice[@]} -eq 0 ]; then
+  for t in v100-sxm2 p100; do
+    try=(-p courses-gpu --gres=gpu:$t:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
+    if [ "$(free_gpus courses-gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+      choice=("${try[@]}")
+      break
+    fi
+  done
+fi
+[ ${#choice[@]} -eq 0 ] && choice=(-p courses-gpu --gres=gpu:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
+
+echo "placement: others_waiting=$others_waiting gpu_running=$gpu_running -> ${choice[*]}"
+if [ -n "${DRY_RUN:-}" ]; then
+  echo sbatch "${choice[@]}" "$@" "$JOB"
+else
+  sbatch "${choice[@]}" "$@" "$JOB"
+fi

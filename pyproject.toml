@@ -42,12 +42,16 @@ Homepage = "https://github.com/vatsalp2008/PerceptNet"
 where = ["."]
 include = ["perceptnet*"]
 
+[tool.setuptools.package-data]
+"perceptnet.data" = ["splits/*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
     "gpu: requires an NVIDIA GPU / CUDA (skipped on CPU-only machines)",
     "ros: requires a ROS 2 (Humble) environment",
     "network: downloads weights/data over the network (run with -m network)",
+    "slow: end-to-end training checks (~1 min on CPU; deselect with -m 'not slow')",
 ]
 # Default local run excludes gpu/ros/network; CI on the cloud box drops the filter.
 addopts = "-m 'not gpu and not ros and not network'"

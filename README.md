@@ -14,16 +14,16 @@ across time with a 3D Kalman filter + Hungarian association (AB3DMOT).
 
 > ### ⚠️ Status & Reproducibility — read this first
 >
-> This repository is a **breadth-first scaffold**: the full architecture is in place and the
-> CPU-runnable components (calibration, tracking, evaluation, fusion geometry, pretrained-YOLO
-> inference) are **implemented and unit-tested**. The components that require an NVIDIA GPU
-> (PointPillars/fusion **training**, **TensorRT** optimization) or **Linux + ROS 2** (the node) are
-> implemented to run on that hardware but have **not been trained/benchmarked yet**.
+> **The full pipeline is implemented and verified end to end on CPU, but it has not been trained
+> on KITTI yet, so every number in the results tables below is a TARGET, not a measured result.**
 >
-> **Every number in the results tables below is a TARGET, not a measured result.** Targets come from
-> the project specification and published PointPillars/AB3DMOT baselines. Cells are filled in only
-> after a real run on the documented hardware. See [Component status](#component-status) for exactly
-> what runs where.
+> What "verified" means here: on the committed 2-frame fixture, LiDAR training, decoding, the
+> direction classifier, rotated NMS and the official-protocol evaluator take an untrained
+> PointPillars to ~100 AP (`make overfit`, also a CI test), and the fusion head does the same
+> with real YOLO features. That proves the pieces fit together and can learn. It says nothing
+> about KITTI accuracy, which needs the dataset (free account, manual download) and a GPU run
+> (`cluster/explorer/`). Cells are filled in only after such a run; see
+> [Component status](#component-status).
 
 ---
 
@@ -112,24 +112,52 @@ Full specification: [`Project_Perception_MultiModal_Fusion.md`](Project_Percepti
 ```bash
 # 1. Environment (macOS arm64 / Linux, Python 3.10–3.12; CPU is fine for the core)
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"          # or: pip install -r requirements.txt
+pip install -e ".[dev]"
 
-# 2. Sanity-check the install
-python -c "import perceptnet; print(perceptnet.__version__)"
-
-# 3. Run the CPU test suite (calibration, tracking, fusion geometry, eval)
+# 2. Tests (fast suite ~5 s; `-m slow` adds the end-to-end overfit check, ~1 min)
 make test
 
-# 4. Dataset (manual — KITTI requires a free account; see Dataset setup)
-make data        # verifies layout if present; prints download steps if absent
+# 3. Pipeline checks on the committed fixture, no download needed
+make overfit            # LiDAR train -> decode -> NMS -> official eval: ~100 AP on 2 frames
+make train-fusion-smoke evaluate-smoke
 
-# 5. Train on a CUDA box (see Component status)
-make train-lidar
-make train-fusion
-make evaluate
+# 4. KITTI (manual download, see Dataset setup), then on a CUDA machine:
+make gt-database        # GT-sampling database from the train split
+make train-lidar        # PointPillars, 80 epochs, validates on val every 10
+make train-camera       # optional: YOLO v8m fine-tuned on KITTI 2D boxes
+make train-fusion       # ROI fusion head on the frozen LiDAR + camera branches
+make evaluate robustness
+make track              # needs the KITTI tracking download
 ```
 
-See the [Makefile](Makefile) for the full command list (`make help`).
+All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/metrics.jsonl`
+(training curves) plus MLflow. Slurm scripts for a GPU cluster are in
+[`cluster/explorer/`](cluster/explorer/README.md). `make help` lists every target.
+
+---
+
+## Evaluation protocol
+
+* **Splits.** Train on the standard 3,712-frame `train` split, report on the 3,769-frame `val`
+  split (Chen et al., 3DOP), both shipped in `perceptnet/data/splits/`. The GT-sampling
+  database and the YOLO fine-tune use `train` only.
+* **Metric.** `perceptnet/evaluation/kitti_eval.py` ports the KITTI devkit logic: Easy /
+  Moderate / Hard difficulty filters, Van and Person_sitting ignored for Car and Pedestrian,
+  too-small detections ignored, DontCare regions for the 2D metric, IoU 0.7 / 0.5 / 0.5, and
+  AP at 40 recall points (R40, current leaderboard) and 11 (R11, older papers). The headline
+  number is Moderate 3D AP (R40). `scripts/evaluate.py --save-dir` also writes KITTI-format
+  result files for an independent check with the official C++ devkit.
+* **Field of view.** KITTI labels cover only the front camera's view, so LiDAR points and
+  detections outside the image are dropped in training and evaluation.
+* **Tracking.** `scripts/track.py` runs on AB3DMOT's 11 validation sequences of the KITTI
+  tracking benchmark and scores them with a port of AB3DMOT's KITTI 3D MOT evaluation
+  (`perceptnet/evaluation/kitti_mot.py`): 3D IoU >= 0.25 to match, KITTI's ignore rules
+  (truncated / unknown-occlusion objects, Van for Car, DontCare regions, boxes under 25 px),
+  sAMOTA / AMOTA / AMOTP over 40 recall levels, and MOTA, MOTP, ID switches and
+  fragmentations at the best track-score threshold. Tracks are ego-motion compensated with
+  the OXTS poses. `--save-dir` writes KITTI tracking-format results for AB3DMOT's own script.
+  Caveat: the tracking sequences come from the same drives as some object-benchmark
+  training frames, so detector-based tracking numbers are optimistic.
 
 ---
 
@@ -137,14 +165,15 @@ See the [Makefile](Makefile) for the full command list (`make help`).
 
 | Component | Runs on | Status |
 |---|---|---|
-| Data loader + **calibration** (Module 1) | macOS/Linux CPU | ✅ implemented + tested |
-| Camera branch — YOLO v8 inference (Module 2) | CPU/MPS/GPU | ✅ pretrained inference works; KITTI fine-tune → GPU |
-| LiDAR branch — PointPillars (Module 3) | CPU shape-test / GPU train | ✅ forward pass tested; ⏳ training needs GPU |
-| Fusion — ROI late fusion (Module 4) | CPU geometry / GPU train | ✅ projection + dropout tested; ⏳ MLP training needs GPU |
-| Tracker — AB3DMOT (Module 5) | CPU | ✅ implemented + tested |
-| TensorRT / ONNX (Module 6) | ONNX on CPU / TRT on GPU | ✅ ONNX export; ⏳ TensorRT engine needs NVIDIA GPU |
-| ROS 2 node (Module 7) | Linux + ROS 2 Humble | 🔧 implemented; runs only under ROS 2 |
-| Evaluation — mAP / MOTA (Module —) | CPU | ✅ implemented + tested |
+| Data loader, calibration, splits, FOV filter, GT sampling (Module 1) | CPU | ✅ implemented + tested |
+| Camera branch — YOLO v8 pixel-aligned FPN features (Module 2) | CPU/MPS/GPU | ✅ tested; ⏳ KITTI fine-tune (`train_camera.py`) not run |
+| LiDAR branch — PointPillars, direction classifier, rotated NMS (Module 3) | CPU test / GPU train | ✅ overfits the fixture to ~100 AP; ⏳ KITTI training not run |
+| Fusion — ROI fusion head + training loop (Module 4) | CPU test / GPU train | ✅ overfits the fixture; second stage re-scores the LiDAR proposals (geometric mean) and starts as an identity refinement (ADR-001); ⏳ KITTI training |
+| Camera-only fallback — monocular geometric lifting of YOLO boxes (Module 4) | CPU/GPU | ✅ tested; used when LiDAR is missing (`camera_only`, or automatically by `fusion` on an empty cloud); a simple baseline, low 3D AP by design |
+| Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ tested; oracle run on the 11 KITTI val sequences (GT boxes as detections): MOTA 99.9 / 99.9 / 100 (Car / Ped / Cyc), 0 / 7 / 0 ID switches; ⏳ with detector output |
+| ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ LiDAR engines FP32 / FP16 / INT8 (ModelOpt Q/DQ, head kept FP16) and a YOLO backbone + neck FP16 engine, built and benchmarked on an RTX A5000 (TensorRT 11.5); full pipeline within the spec's per-stage budget (ADR-004) |
+| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86): player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking (checked on real frames of sequence 0001); `camera_only` mode runs on camera frames alone |
+| Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol) | CPU | ✅ implemented + tested |
 
 Legend: ✅ runs & tested here · ⏳ needs cloud NVIDIA GPU · 🔧 needs Linux + ROS 2.
 
@@ -154,10 +183,12 @@ Legend: ✅ runs & tested here · ⏳ needs cloud NVIDIA GPU · 🔧 needs Linux
 
 ```
 perceptnet/        data · models · tracking · fusion · evaluation · optimization · visualization · ros2
-scripts/           train_lidar · train_fusion · evaluate · infer_ros
+scripts/           train_lidar · train_fusion · train_camera · create_gt_database · evaluate · robustness · track
+                   benchmark · export_onnx · visualize · plot_training · plot_tracks · report · infer_ros
+cluster/explorer/  Slurm jobs: env setup, GPU smoke test, training, evaluation
 configs/           kitti_pointpillars.yaml · fusion.yaml · ros2.yaml
 tests/             unit tests + tests/fixtures/mini_kitti (committed, runs with zero download)
-docs/              ADR-001 … ADR-007, architecture
+docs/              ADR-001 … ADR-008, architecture
 docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node)
 ```
 
@@ -172,6 +203,7 @@ docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node)
 5. [ADR-005 — Temporal synchronization](docs/ADR-005-temporal-sync.md)
 6. [ADR-006 — Modality dropout design](docs/ADR-006-modality-dropout.md)
 7. [ADR-007 — ROS 2 over ROS 1](docs/ADR-007-ros2.md)
+8. [ADR-008 — Evaluation protocol: splits, camera FOV, official KITTI AP](docs/ADR-008-evaluation-protocol.md)
 
 ---
 
@@ -189,6 +221,9 @@ data cannot be auto-downloaded.
    data/kitti/testing/{image_2, velodyne, calib}
    ```
 4. Run `make data` to verify the layout and frame counts.
+5. For tracking, also download the *tracking* benchmark
+   (`data_tracking_{velodyne,image_2,label_2,calib,oxts}`) into `data/kitti_tracking/training/`;
+   `oxts` (GPS/IMU) gives the ego poses used for ego-motion compensation.
 
 The committed `tests/fixtures/mini_kitti/` lets the test suite and demos run **without** downloading
 anything.

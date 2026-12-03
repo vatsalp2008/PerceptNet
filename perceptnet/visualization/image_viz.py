@@ -71,8 +71,13 @@ def draw_2d_boxes(image, boxes_xyxy, labels=None, scores=None, class_names=None)
     return img
 
 
-def draw_projected_boxes_3d(image, boxes_3d, calib: Calibration, labels=None) -> np.ndarray:
-    """Project 3D LiDAR boxes onto the image and draw their wireframes."""
+def draw_projected_boxes_3d(image, boxes_3d, calib: Calibration, labels=None, color=None,
+                            thickness: int = 1) -> np.ndarray:
+    """Project 3D LiDAR boxes onto the image and draw their wireframes.
+
+    Boxes are colored by class unless ``color`` (BGR) is given — e.g. to tell ground
+    truth from predictions.
+    """
     import cv2
 
     img = _to_bgr_uint8(image)
@@ -85,10 +90,10 @@ def draw_projected_boxes_3d(image, boxes_3d, calib: Calibration, labels=None) ->
         uv, depth = calib.velo_to_image(corners[i])
         if np.any(depth <= 1e-3):                          # box crosses the image plane
             continue
-        color = _CLASS_COLORS[int(labels[i]) % len(_CLASS_COLORS)] if labels is not None else (0, 255, 255)
+        c = color or (_CLASS_COLORS[int(labels[i]) % len(_CLASS_COLORS)] if labels is not None else (0, 255, 255))
         pts = uv.astype(int)
         for a, b in _BOX_EDGES:
-            cv2.line(img, tuple(pts[a]), tuple(pts[b]), color, 1, cv2.LINE_AA)
+            cv2.line(img, tuple(pts[a]), tuple(pts[b]), c, thickness, cv2.LINE_AA)
     return img
 
 

@@ -50,6 +50,19 @@ class KalmanFilter3D:
         self.x = np.zeros(self.dim_x)
         self.x[:7] = measurement
 
+    def transform(self, T: np.ndarray) -> None:
+        """Re-express the state in another frame: ``p' = R p + t``, ``v' = R v``,
+        heading rotated by the transform's yaw (ego-motion compensation)."""
+        T = np.asarray(T, dtype=np.float64)
+        R, t = T[:3, :3], T[:3, 3]
+        self.x[0:3] = R @ self.x[0:3] + t
+        self.x[7:10] = R @ self.x[7:10]
+        self.x[ANGLE_IDX] = normalize_angle(self.x[ANGLE_IDX] + np.arctan2(R[1, 0], R[0, 0]))
+        J = np.eye(self.dim_x)
+        J[0:3, 0:3] = R
+        J[7:10, 7:10] = R
+        self.P = J @ self.P @ J.T
+
     def predict(self) -> np.ndarray:
         """Advance the state one step; returns the predicted box ``(7,)``."""
         self.x = self.F @ self.x

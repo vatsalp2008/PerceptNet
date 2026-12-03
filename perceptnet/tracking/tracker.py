@@ -1,6 +1,12 @@
 """AB3DMOT-style 3D multi-object tracker.
 
 Per frame:
+  0. **Ego-motion compensation** (optional): move every track into the current sensor
+     frame with the ego transform since the previous frame, so the Kalman filters
+     model motion relative to the world (AB3DMOT v2 does the same with KITTI's OXTS).
+     Without it a static object seen from a moving car appears to move, and a track
+     only one frame old (zero velocity) can lose it: a small object at 10 m/s ego
+     speed shifts ~1 m per frame, past the 3D-IoU gate.
   1. **Predict** every active track forward with its constant-velocity Kalman filter.
   2. **Associate** detections to predicted tracks with the Hungarian algorithm on a
      3D-IoU cost matrix (gated by ``iou_threshold``).
@@ -13,7 +19,7 @@ Box format everywhere is the canonical ``[x, y, z, dx, dy, dz, heading]``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 import numpy as np
 
@@ -87,14 +93,18 @@ class Tracker:
         max_age: a track is deleted once ``time_since_update`` exceeds this.
         min_hits: a track is only *reported* once it has this many hits (it still
             exists and is matched before then). Set 0 to report immediately.
+        id_source: optional iterator of track ids, shared by several trackers (one per
+            class) so ids stay unique across them.
     """
 
-    def __init__(self, iou_threshold: float = 0.1, max_age: int = 3, min_hits: int = 1):
+    def __init__(self, iou_threshold: float = 0.1, max_age: int = 3, min_hits: int = 1,
+                 id_source: Optional[Iterator[int]] = None):
         self.iou_threshold = iou_threshold
         self.max_age = max_age
         self.min_hits = min_hits
         self.tracks: List[Track] = []
         self._next_id = 0
+        self._id_source = id_source          # e.g. one itertools.count() shared by per-class trackers
         self.frame_count = 0
 
     def reset(self) -> None:
@@ -103,6 +113,8 @@ class Tracker:
         self.frame_count = 0
 
     def _new_id(self) -> int:
+        if self._id_source is not None:
+            return int(next(self._id_source))
         tid = self._next_id
         self._next_id += 1
         return tid
@@ -112,6 +124,7 @@ class Tracker:
         boxes: np.ndarray,
         scores: Optional[np.ndarray] = None,
         labels: Optional[np.ndarray] = None,
+        ego_transform: Optional[np.ndarray] = None,
     ) -> List[TrackState]:
         """Advance the tracker one frame with the current detections.
 
@@ -119,6 +132,8 @@ class Tracker:
             boxes: ``(N, 7)`` canonical boxes (may be empty).
             scores: ``(N,)`` confidences (defaults to ones).
             labels: ``(N,)`` integer class ids (defaults to zeros).
+            ego_transform: optional 4x4 transform from the previous frame's sensor
+                coordinates to the current one's; tracks are moved by it first.
 
         Returns:
             Reported tracks for this frame (those with ``hits >= min_hits`` and a
@@ -130,7 +145,10 @@ class Tracker:
         scores = np.ones(n) if scores is None else np.asarray(scores, dtype=np.float64).reshape(n)
         labels = np.zeros(n, dtype=int) if labels is None else np.asarray(labels).reshape(n).astype(int)
 
-        # 1. predict
+        # 0. ego-motion compensation, 1. predict
+        if ego_transform is not None:
+            for t in self.tracks:
+                t.kf.transform(ego_transform)
         predicted = np.array([t.predict() for t in self.tracks]).reshape(-1, 7)
 
         # 2. associate

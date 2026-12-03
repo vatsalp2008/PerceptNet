@@ -1,0 +1,104 @@
+"""Reporting tools: training-curve plots, BEV plots, benchmark table."""
+
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).parents[1]
+
+
+def load_script(name):
+    spec = importlib.util.spec_from_file_location(name, REPO / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def fake_results(ap):
+    return {"3d": {c: {"moderate": {"R40": ap}} for c in ("Car", "Pedestrian", "Cyclist")}}
+
+
+def test_plot_training_writes_png(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
+    recs = [{"type": "train", "epoch": 1, "step": s, "loss": 1.0 / s, "cls_loss": 0.5 / s, "box_loss": 0.3 / s,
+             "dir_loss": 0.2 / s} for s in range(1, 60)]
+    recs += [{"type": "eval", "epoch": e, "results": fake_results(10.0 * e)} for e in (1, 2)]
+    (run / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in recs))
+    out = tmp_path / "curves.png"
+    load_script("plot_training").main([str(run / "metrics.jsonl"), "--out", str(out)])
+    assert out.stat().st_size > 10_000
+
+
+def test_bev_plot_draws_boxes(tmp_path):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from perceptnet.visualization.bev_viz import plot_bev
+
+    fig, ax = plt.subplots()
+    box = np.array([[10.0, 2.0, -1.0, 3.9, 1.6, 1.5, 0.3]])
+    plot_bev(ax, np.random.default_rng(0).random((100, 4)) * 20, box, box, [0], [0.9])
+    assert len(ax.lines) == 4                     # GT + pred outline, each with a heading tick
+    fig.savefig(tmp_path / "bev.png")
+
+
+def test_benchmark_table_reports_drop_vs_fp32():
+    fmt = load_script("benchmark").format_table
+    lat = {"p50_ms": 10.0, "p99_ms": 12.0, "fps": 100.0}
+    rows = {
+        "torch-gpu": {"end_to_end": lat, "dense": lat, "ap3d_moderate_R40": {"Car": 80.0}, "map3d_moderate_R40": 60.0},
+        "trt-int8": {"end_to_end": lat, "dense": lat, "ap3d_moderate_R40": {"Car": 79.0}, "map3d_moderate_R40": 58.5},
+    }
+    table = fmt(rows, ("Car",))
+    assert "| Car AP drop vs FP32 | +0.00 | -1.00 |" in table
+    assert "| mAP drop vs FP32 | +0.00 | -1.50 |" in table
+
+
+def test_pipeline_ships_fastest_backend_within_the_accuracy_budget():
+    pick = load_script("benchmark").deployable_backend
+
+    def row(p50, car=None):
+        r = {"end_to_end": {"p50_ms": p50}}
+        if car is not None:
+            r["ap3d_moderate_R40"] = {"Car": car}
+        return r
+
+    rows = {"torch-cpu": row(600.0), "torch-gpu": row(12.0, 73.1), "trt-fp16": row(9.3, 73.1),
+            "trt-int8": row(9.1, 72.1)}
+    assert pick(rows) == "trt-fp16"                          # INT8 is faster but loses 1.0 Car AP (ADR-004)
+    rows["trt-int8"] = row(9.1, 72.5)
+    assert pick(rows) == "trt-int8"
+    assert pick({k: row(v["end_to_end"]["p50_ms"]) for k, v in rows.items()}) == "trt-int8"   # AP not measured
+
+
+def test_report_collects_result_files(tmp_path):
+    def kitti(ap):
+        return {m: {c: {d: {"R40": ap, "R11": ap} for d in ("easy", "moderate", "hard")}
+                    for c in ("Car", "Pedestrian", "Cyclist")} for m in ("3d", "bev", "2d")}
+
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "eval" / "val.json").write_text(json.dumps({
+        "frames": 3769, "interpolation": "official",
+        "summary": {"lidar_only": {"ms_per_frame": 50.0}, "fusion": {"ms_per_frame": 90.0}},
+        "results": {"lidar_only": kitti(60.0), "fusion": kitti(63.0)}}))
+    (tmp_path / "eval" / "camera_2d.json").write_text(json.dumps({"weights": "/x/best.pt", "frames": 3769,
+                                                                  "results": kitti(80.0)}))
+    (tmp_path / "eval" / "val_score_first_stage.json").write_text(json.dumps({"results": {"fusion": kitti(61.0)}}))
+    (tmp_path / "tracking").mkdir()
+    mot = {k: 0.5 for k in ("sAMOTA", "AMOTA", "AMOTP", "MOTA", "MOTP", "MT", "ML", "recall", "precision")}
+    mot.update(IDS=3, FRAG=4)
+    (tmp_path / "tracking" / "lidar.json").write_text(json.dumps({"protocol": "p", "summary": {"Car": mot}}))
+    out = tmp_path / "RESULTS.md"
+    load_script("report").main(["--outputs", str(tmp_path), "--out", str(out)])
+    text = out.read_text()
+    assert "| LiDAR only (3D AP) | 60.00 | 60.00 | 60.00 | 60.00 |" in text
+    assert "| Δ fusion − LiDAR | +3.00 | +3.00 | +3.00 | +3.00 |" in text
+    assert "Camera only (2D AP" in text and "| Car | 50.00 |" in text
+    assert "Inference benchmark" not in text            # no benchmark file: section skipped
+    assert "| LiDAR scores, refined boxes | 61.00 | 61.00 | 61.00 | 61.00 |" in text
+    assert "fusion-head scores" not in text              # that ablation file is missing: row skipped
