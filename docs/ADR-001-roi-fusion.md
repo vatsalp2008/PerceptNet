@@ -36,3 +36,29 @@ image ROI, so throwing away the first stage's strong per-anchor classification i
 Same checkpoint after 400 steps, 300 val frames, Moderate 3D mAP: geometric 50.88 (LiDAR-only
 49.24; Car +3.5, Pedestrian +3.5, Cyclist −2.1), head-only scores 44.00, first-stage scores
 with refined boxes 48.05. `scripts/evaluate.py --score-fusion` reproduces the comparison.
+
+## Update: KITTI results (December 2026)
+Full val split (3,769 frames), Moderate 3D AP R40. The second stage trained for 20 epochs on
+the frozen branches (PointPillars, 80 epochs; YOLO v8m fine-tuned on KITTI 2D boxes):
+
+| Second stage | Car | Pedestrian | Cyclist | mAP |
+|---|---|---|---|---|
+| none (LiDAR only) | 73.12 | 44.45 | 58.10 | 58.56 |
+| trained without images | 73.20 | 45.81 | 58.89 | 59.30 |
+| **with images, geometric score fusion (default)** | **81.00** | **50.87** | 55.36 | **62.41** |
+| with images, first-stage scores (box refinement only) | 79.84 | 44.65 | 56.30 | 60.26 |
+| with images, head scores only | 78.12 | 48.60 | 51.34 | 59.35 |
+
+- **The image is what helps.** Without it the second stage adds 0.7 mAP; with it, 3.9. Against
+  the image-free head the camera is worth Car +7.8, Pedestrian +5.1, Cyclist −3.5.
+- **Refinement and re-scoring do different jobs.** Box refinement with image features carries
+  the Car gain (73.1 → 79.8 with the LiDAR scores kept), which suits Car's strict 0.7 IoU.
+  Re-scoring carries the Pedestrian gain (44.7 → 50.9); in tracking, fused pedestrian
+  detections are far more precise (94.0% vs 80.9%, ADR-003). The geometric mean, fixed before
+  any val run, beats either score alone, as it did on the 300-frame check.
+- **Cyclists lose on both counts.** Refined boxes alone cost 1.8 AP and re-scoring another 0.9.
+  Fusion also drops cyclists that LiDAR-only finds: at IoU 0.25, where box accuracy barely
+  matters, it trails by 9.9 AP, and in tracking it finds 65% of cyclists against 95%. The camera
+  is weakest on this class (2D AP 52.9, vs 95.8 for cars), and the train split holds only 734
+  cyclists (2,207 pedestrians, 14,351 cars). Keeping the first stage's output for cyclists would recover the loss on val, but a
+  per-class choice made on val would be fit to val; it needs a held-out split first.

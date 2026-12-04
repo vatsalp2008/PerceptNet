@@ -87,6 +87,9 @@ track-plot: ## world-frame trajectories of one tracking drive (SEQ=0001): ground
 report: ## collect every results JSON under outputs/ into outputs/RESULTS.md
 	$(PY) scripts/report.py
 
+results: ## copy the final result JSONs from outputs/ to results/ (kept in git) and write results/RESULTS.md
+	$(PY) scripts/collect_results.py
+
 visualize: ## camera + BEV renders: GT vs predictions on val frames (fixture GT if no checkpoint)
 	$(PY) scripts/visualize.py $(if $(wildcard $(LIDAR_CKPT)),--data-root data/kitti --split val --frames 0 100 200 300 --lidar-checkpoint $(LIDAR_CKPT))
 
@@ -119,5 +122,5 @@ clean: ## remove caches / build artifacts
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
 .PHONY: help setup data test test-all test-network gt-database train-lidar train-lidar-smoke overfit \
-	train-camera train-fusion train-fusion-smoke evaluate evaluate-smoke benchmark robustness track track-plot report \
+	train-camera train-fusion train-fusion-smoke evaluate evaluate-smoke benchmark robustness track track-plot report results \
 	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track docker-train clean

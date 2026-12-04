@@ -15,7 +15,7 @@ Naive PyTorch inference is too slow for the 10 Hz real-time target. NVIDIA Tenso
 - **+** Robust, debuggable export; the brittle scatter ops never reach TensorRT.
 - **+** CPU ORT parity check is runnable in CI without a GPU.
 - **−** Pre/post-processing (pillarization, NMS, decode) is not TensorRT-accelerated — acceptable since the dense backbone dominates latency.
-- **−** INT8 calibration data must be curated and stored; the accuracy/speed trade-off is measured per-release (numbers are TARGETS until the GPU run).
+- **−** INT8 calibration data must be curated and stored, and the accuracy/speed trade-off has to be re-measured on the full val split for every new set of weights (last update below).
 
 ## Update (2026-12): TensorRT 11 is strongly typed and needs compute capability ≥ 7.5
 Installing the current wheel (`tensorrt-cu12` 11.5) surfaced two breaking changes, checked on the
@@ -71,3 +71,28 @@ has the final numbers): camera 3.2 ms (budget < 5), LiDAR with INT8 11.0 ms (< 1
 tracking 3.0 ms (< 5), end-to-end 17.4 ms sequential, 57 FPS (< 25 ms, > 40 FPS). Camera and
 LiDAR are independent until fusion, so running them on separate streams or threads would bring
 end-to-end close to max(camera, LiDAR) + fusion.
+
+## Update: full val split, final weights (December 2026)
+PointPillars after 80 epochs on an RTX A5000; latency over 500 timed runs, AP on all 3,769 val
+frames (Moderate 3D AP R40):
+
+| Backend | p50 (ms) | Backbone + head p50 (ms) | Car | mAP |
+|---|---|---|---|---|
+| PyTorch FP32 | 12.6 | 4.65 | 73.12 | 58.46 |
+| TensorRT FP32 | 10.9 | 3.01 | 73.12 | 58.47 |
+| **TensorRT FP16** | **9.4** | **1.50** | **73.13** | **58.45** |
+| TensorRT INT8 | 9.2 | 1.15 | 72.11 | 57.99 |
+
+**INT8 is not shipped.** It loses 1.004 Car AP, just over rule 4's limit (read as 1 AP point;
+read as 1% of Car AP, 0.73 points, it fails by more). `benchmark.deployable_backend` applies the
+rule and the pipeline runs the FP16 engine. INT8 would only have saved 0.2 ms a frame anyway:
+the network takes 1.5 ms of FP16's 9.4, and the rest is pillarization, decoding and NMS.
+
+The 300-frame check above (epoch 44: INT8 Car 70.2 vs FP32 65.4) made INT8 look free; on the
+full split with the final weights it is not. A 300-frame subset cannot resolve a 1-point
+difference, so precision decisions use the full split.
+
+Final pipeline per frame (FP16 camera and LiDAR engines, stages run one after another):
+camera 3.16 ms, LiDAR 11.12, fusion head 1.54, tracking 1.32; end to end 17.40 ms p50,
+18.89 p99, 57.7 FPS. With the PyTorch camera it is 25.9 ms p50, just over the 25 ms budget.
+The FP16 camera engine leaves fusion AP unchanged on the full split (mAP 62.42 with either camera).

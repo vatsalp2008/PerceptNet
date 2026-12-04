@@ -36,7 +36,8 @@ def main(argv=None):
     import matplotlib.pyplot as plt
 
     fig, (ax_loss, ax_ap) = plt.subplots(2, 1, figsize=(9, 8))
-    for path in args.metrics:
+    for k_run, path in enumerate(args.metrics):
+        ls = ("-", "--", ":", "-.")[k_run % 4]                # one line style per run
         recs = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
         run = Path(path).parent.name
         train = [r for r in recs if r["type"] == "train"]
@@ -46,22 +47,24 @@ def main(argv=None):
                            ("dir_loss", "tab:green")):
             if train and key in train[0]:
                 y = [r[key] for r in train]
-                ax_loss.plot(steps, y, color=color, alpha=0.15, lw=0.6)
+                ax_loss.plot(steps, y, color=color, alpha=0.15, lw=0.6, ls=ls)
                 ys = smooth(y)
-                ax_loss.plot(steps[len(steps) - len(ys):], ys, color=color, lw=1.4, label=f"{run}: {key}")
+                ax_loss.plot(steps[len(steps) - len(ys):], ys, color=color, lw=1.4, ls=ls, label=f"{run}: {key}")
         for e in evals:
-            if "results" not in e:                         # fusion logs one block per modality
-                e["results"] = e.get("rows", {}).get("fusion", e.get("rows", {}).get("lidar_only", {})).get("results")
+            if "results" not in e:                         # fusion logs one block per modality: plot the head's
+                rows = e.get("rows", {})
+                row = next((rows[m] for m in ("fusion", "fusion_no_camera", "lidar_only") if m in rows), {})
+                e["results"] = row.get("results")
         evals = [e for e in evals if e.get("results")]
         if evals:
             classes = list(evals[0]["results"][args.metric])
             for c, color in zip(classes, ("tab:green", "tab:orange", "tab:blue")):
                 ax_ap.plot([e["epoch"] for e in evals],
                            [e["results"][args.metric][c]["moderate"]["R40"] for e in evals],
-                           "o-", color=color, label=f"{run}: {c}")
+                           marker="o", ls=ls, color=color, label=f"{run}: {c}")
             ax_ap.plot([e["epoch"] for e in evals],
                        [np.mean([e["results"][args.metric][c]["moderate"]["R40"] for c in classes]) for e in evals],
-                       "s-", color="black", label=f"{run}: mAP")
+                       marker="s", ls=ls, color="black", label=f"{run}: mAP")
     ax_loss.set_xlabel("step")
     ax_loss.set_ylabel("loss")
     ax_loss.set_yscale("log")

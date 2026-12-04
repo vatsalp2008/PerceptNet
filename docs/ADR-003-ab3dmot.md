@@ -31,6 +31,32 @@ ego_transform=T)`), from KITTI's OXTS GPS/IMU poses (`KittiTrackingSequence.ego_
 AB3DMOT's later release does. The filters then model motion relative to the world, so static
 objects predict perfectly from the first frame. The oracle run then has 0 / 7 / 0 ID switches
 and MOTA 99.95 / 99.93 / 100. The spec's association rule (3D IoU > 0.1) is unchanged. The ROS 2
-node does not use odometry yet (`ego_transform=None`); with a live vehicle it should pass the
-odometry delta between frames.
+node takes the same transform from a `nav_msgs/Odometry` topic (`odom_topic`, matched to each
+cloud by timestamp); the KITTI player publishes the OXTS poses on it (`make ros2-track`).
 
+
+## Update: tracking real detections (December 2026)
+The 11 KITTI tracking val sequences with detections from the trained models (score threshold
+picked per class by the protocol; ego-motion compensation on unless noted):
+
+| Detections | Car MOTA / IDS | Pedestrian MOTA / IDS | Cyclist MOTA / IDS |
+|---|---|---|---|
+| Fusion | 87.22 / 0 | 74.47 / 3 | 61.80 / 0 |
+| LiDAR only | 86.26 / 3 | 64.43 / 4 | 75.52 / 0 |
+| LiDAR only, no ego-motion compensation | 84.52 / 103 | 61.45 / 167 | 63.58 / 86 |
+| Ground-truth boxes | 99.95 / 0 | 99.93 / 7 | 100.00 / 0 |
+
+- With real detections the tracker still holds identities: 0–4 ID switches per class against
+  86–167 without ego-motion compensation.
+- The detector decides the rest. Fused detections are more precise on pedestrians (precision
+  94.0% vs 80.9%, MOTA +10.0) and miss cyclists (recall 65.3% vs 94.9%, MOTA −13.7), the
+  same pattern as in detection (ADR-001). They also fragment tracks more (FRAG 86 / 326 / 14
+  vs 42 / 242 / 24).
+- Caveat: the tracking sequences come from drives that also appear among the object
+  benchmark's training frames, so detector-based numbers are optimistic.
+- Cross-check: AB3DMOT's own `evaluate.py`, run unmodified on the same result files, matches our
+  port (`perceptnet/evaluation/kitti_mot.py`) within 0.03 sAMOTA / AMOTA points and 0.15 MOTA
+  points on Python 3.12+. On Python 3.11 it reports up to 6.4 sAMOTA points less. It re-averages
+  already-averaged track scores in every pass; without compensated summation the track that
+  defines a threshold can land a hair below it and be dropped
+  (`results/tracking/AB3DMOT_CROSSCHECK.md`).

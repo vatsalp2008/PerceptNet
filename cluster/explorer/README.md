@@ -38,6 +38,7 @@ sbatch -A <account> -p sharing --gres=gpu:a5000:1 --time=00:58:00 cluster/explor
 
 # 6. from the laptop: result JSONs and figures -> ./outputs, then the Markdown report
 cluster/explorer/fetch.sh && python scripts/report.py
+make results            # final numbers: copy them into results/ (kept in git), cluster paths removed
 ```
 
 **Placement.** `launch.sh` puts each training segment on the fastest GPU that is free and not

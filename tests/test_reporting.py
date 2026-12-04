@@ -102,3 +102,21 @@ def test_report_collects_result_files(tmp_path):
     assert "Inference benchmark" not in text            # no benchmark file: section skipped
     assert "| LiDAR scores, refined boxes | 61.00 | 61.00 | 61.00 | 61.00 |" in text
     assert "fusion-head scores" not in text              # that ablation file is missing: row skipped
+
+
+def test_collect_results_copies_result_files_without_machine_paths(tmp_path):
+    collect = load_script("collect_results")
+    src, dst = tmp_path / "outputs", tmp_path / "results"
+    (src / "eval").mkdir(parents=True)
+    (src / "eval" / "val.json").write_text(json.dumps({"checkpoints": {
+        "lidar": "/scratch/someone/perceptnet_runs/pointpillars/pointpillars.pth",
+        "data": "/scratch/someone/kitti/training",
+        "local": str(collect.REPO / "checkpoints" / "fusion_head.pth"),
+        "other": "/home/someone/elsewhere/best.pt",
+        "relative": "checkpoints/x.pth"}, "frames": 3769}))
+    (src / "eval" / "preview.json").write_text("{}")       # not a final result file: left behind
+    copied = collect.collect(src, dst)
+    assert [c.relative_to(dst).as_posix() for c in copied] == ["eval/val.json"]
+    ck = json.loads((dst / "eval" / "val.json").read_text())["checkpoints"]
+    assert ck == {"lidar": "$RUNS/pointpillars/pointpillars.pth", "data": "$DATA_ROOT/training",
+                  "local": "checkpoints/fusion_head.pth", "other": "best.pt", "relative": "checkpoints/x.pth"}

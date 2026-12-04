@@ -13,4 +13,4 @@ Fusion assumes the camera frame and LiDAR sweep describe the same instant. KITTI
 - **+** Clean separation: the model is sync-agnostic; only the ROS node owns timing.
 - **+** Explicit max-skew gate prevents silently fusing stale frames.
 - **−** Approximate sync adds latency (waiting for the matching image) and drops frames under large skew.
-- **−** Full per-point motion compensation needs an ego-motion source (IMU/odometry) not present in the basic KITTI object benchmark; deferred until the tracking/odometry input exists.
+- **−** Per-point motion compensation (de-skewing each sweep) is not implemented: the KITTI object benchmark has no ego-motion source. The tracking path now has one (OXTS poses offline, `nav_msgs/Odometry` in ROS 2) and uses it for track-level compensation (ADR-003); de-skewing would use the same input.
