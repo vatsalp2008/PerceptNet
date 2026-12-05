@@ -35,7 +35,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.gt_sampling import GTSampler  # noqa: E402
-from perceptnet.data.kitti_dataset import KITTIDataset, read_split, worker_init_fn  # noqa: E402
+from perceptnet.data.kitti_dataset import EpochSampler, KITTIDataset, read_split, worker_init_fn  # noqa: E402
+from perceptnet.data.road_plane import load_road_planes  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
 from perceptnet.models.lidar_branch import PointPillars  # noqa: E402
@@ -45,11 +46,15 @@ from perceptnet.training import (  # noqa: E402
     PointPillarsTargetCollator,
     build_assigner,
     build_pointpillars_config,
+    file_sha256,
     lidar_training_step,
     load_checkpoint,
+    restore_rng_state,
+    rng_state,
+    run_manifest,
     save_checkpoint,
 )
-from perceptnet.utils import get_device, seed_everything  # noqa: E402
+from perceptnet.utils import apply_overrides, get_device, seed_everything  # noqa: E402
 
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
 # Covers the fixture's objects (12-28 m ahead) on a small grid so CPU runs are quick.
@@ -85,6 +90,8 @@ def parse_args(argv=None):
                    help="train AND evaluate on the first N training frames, no augmentation")
     p.add_argument("--smoke", action="store_true", help="1 step on the fixture (CPU OK)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="config overrides, e.g. dataset.train_split=train_core (recorded in config.yaml)")
     p.add_argument("--device", default="auto")
     return p.parse_args(argv)
 
@@ -112,7 +119,14 @@ def build_datasets(args, cfg_dict, pp_cfg):
 
     aug_cfg = dict(cfg_dict.get("augmentation") or {})
     gts_cfg = aug_cfg.pop("gt_sampling", None) or {}
-    sampler = None
+    # "PD-safe" point dropout (ADR-006): objects thinned below the database's minimum points stop
+    # being targets and become ignore regions
+    pd_safe = aug_cfg.pop("point_dropout_safe", False)
+    # beam simulation (plan A5): training scans thinned to fewer laser rings, like a 32-beam sensor
+    beam_sim = aug_cfg.pop("beam_sim", None)
+    beam_sim = beam_sim if beam_sim and float(beam_sim.get("prob", 0)) > 0 else None
+    ignore_thinned = dict(gts_cfg.get("min_points") or {c: 5 for c in classes}) if pd_safe else None
+    sampler, road_planes = None, None
     if augment and gts_cfg.get("enabled", False) and not (args.fixture or args.smoke):
         info = Path(gts_cfg["db_info"])
         info = info if info.is_absolute() else Path(root) / info
@@ -120,12 +134,22 @@ def build_datasets(args, cfg_dict, pp_cfg):
             raise FileNotFoundError(f"GT database {info} missing - run scripts/create_gt_database.py "
                                     f"(or set augmentation.gt_sampling.enabled: false)")
         sampler = GTSampler(info, classes, gts_cfg["sample_groups"], gts_cfg.get("min_points"),
-                            gts_cfg.get("skip_difficulty", [-1]), seed=args.seed)
+                            gts_cfg.get("skip_difficulty", [-1]), seed=args.seed,
+                            limit_whole_scene=gts_cfg.get("limit_whole_scene", True),
+                            collision=gts_cfg.get("collision", "keep_first"),
+                            use_road_plane=gts_cfg.get("use_road_plane", False), rings=beam_sim is not None)
+        if gts_cfg.get("use_road_plane", False):
+            planes_path = Path(gts_cfg.get("road_planes", "road_planes_lidar.npz"))
+            planes_path = planes_path if planes_path.is_absolute() else Path(root) / planes_path
+            if not planes_path.exists():
+                raise FileNotFoundError(f"road planes {planes_path} missing - run scripts/estimate_road_planes.py")
+            road_planes = load_road_planes(planes_path)
+            print(f"road planes: {len(road_planes)} frames")
         print(f"GT sampling: {len(sampler)} database objects, targets {gts_cfg['sample_groups']}")
     train_set = KITTIDataset(root, "training", classes=classes, augment=augment, frame_ids=train_ids,
                              fov_only=fov, pc_range=pp_cfg.pc_range, load_image=False,
-                             gt_sampler=sampler, augment_cfg=aug_cfg)
-    train_set.reseed(args.seed)
+                             gt_sampler=sampler, augment_cfg=aug_cfg, seed=args.seed, road_planes=road_planes,
+                             ignore_thinned=ignore_thinned, beam_sim=beam_sim)
     val_n = args.val_frames if args.val_frames is not None else cfg_dict["train"].get("val_frames", 0)
     val_set = KITTIDataset(root, "training", classes=classes, augment=False,
                            frame_ids=evenly_spaced(val_ids, val_n) if val_ids else None,
@@ -150,7 +174,7 @@ def run_validation(model, val_set, cfg_dict, device, num_workers: int = 0):
 def main(argv=None):
     args = parse_args(argv)
     seed_everything(args.seed)
-    cfg_dict = yaml.safe_load(Path(args.config).read_text())
+    cfg_dict = apply_overrides(yaml.safe_load(Path(args.config).read_text()), args.set)
     if args.point_dropout is not None:     # recorded in the run's config.yaml with everything else
         aug = cfg_dict.setdefault("augmentation", {})
         aug["point_dropout_prob"], aug["point_dropout_max"] = args.point_dropout
@@ -170,8 +194,10 @@ def main(argv=None):
         batch_size = min(batch_size, len(train_set))
     workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
     collator = PointPillarsTargetCollator(pp_cfg, build_assigner(cfg_dict.get("assigner"), pp_cfg))
+    # (epoch, index) keys: the data each epoch sees depends only on the seed (ADR-009)
     loader = DataLoader(
-        train_set, batch_size=batch_size, shuffle=not args.smoke, num_workers=workers,
+        train_set, batch_size=batch_size, sampler=EpochSampler(len(train_set), args.seed, shuffle=not args.smoke),
+        num_workers=workers,
         collate_fn=collator, drop_last=len(train_set) > batch_size, pin_memory=device.type == "cuda",
         persistent_workers=workers > 0, worker_init_fn=worker_init_fn,
     )
@@ -218,6 +244,15 @@ def main(argv=None):
         ckpt_dir = REPO / "outputs" / "fixture_overfit"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     (ckpt_dir / "config.yaml").write_text(yaml.safe_dump(cfg_dict))
+    gts = (cfg_dict.get("augmentation") or {}).get("gt_sampling") or {}
+    db_info = Path(gts["db_info"]) if gts.get("enabled") and gts.get("db_info") else None
+    if db_info is not None and not db_info.is_absolute():
+        db_info = Path(train_set.root.parent) / db_info
+    manifest = run_manifest(REPO, cfg_dict, args.seed,
+                            {"train": cfg_dict["dataset"]["train_split"], "val": cfg_dict["dataset"]["val_split"]},
+                            extra={"gt_database_sha256": file_sha256(db_info) if db_info else None,
+                                   "train_frames": len(train_set), "val_frames": len(val_set)})
+    (ckpt_dir / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
     metrics_path = ckpt_dir / "metrics.jsonl"
 
     start_epoch, step = 0, 0
@@ -226,6 +261,7 @@ def main(argv=None):
         if path.exists():
             ckpt = load_checkpoint(path, model, optimizer, scheduler, scaler, map_location=device)
             start_epoch, step = ckpt["epoch"], ckpt["step"]
+            restore_rng_state(ckpt.get("extra", {}).get("rng"))
             print(f"resumed from {path}: {start_epoch} epochs done, step {step}")
         elif args.resume != "auto":
             raise FileNotFoundError(path)
@@ -269,6 +305,7 @@ def main(argv=None):
         t_last = time.time()
         window = {}                                          # losses of the batches since the last optimizer step
         optimizer.zero_grad(set_to_none=True)
+        loader.sampler.set_epoch(epoch)
         for i, batch in enumerate(loader):
             if i >= steps_per_epoch:
                 break
@@ -304,7 +341,8 @@ def main(argv=None):
                     mlflow.log_metrics({k: rec[k] for k in ("loss", "cls_loss", "box_loss", "dir_loss", "lr")},
                                        step=step)
 
-        save_checkpoint(ckpt_dir / "last.pth", model, optimizer, scheduler, scaler, epoch + 1, step)
+        save_checkpoint(ckpt_dir / "last.pth", model, optimizer, scheduler, scaler, epoch + 1, step,
+                        extra={"run": manifest, "rng": rng_state()})
         torch.save(model.state_dict(), ckpt_dir / "pointpillars.pth")
         epoch_times.append(time.time() - t_epoch)
         print(f"epoch {epoch + 1}/{epochs} done in {epoch_times[-1]:.0f}s; saved {ckpt_dir / 'last.pth'}",

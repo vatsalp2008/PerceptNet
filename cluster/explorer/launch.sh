@@ -8,8 +8,11 @@
 #   1. H200, then A100 on `gpu` -- only if none of this user's other jobs are pending on
 #      gpu/gpu-short (they keep priority) and a per-user slot is free. Such segments are
 #      short (3 h) and --nice'd, so any job submitted later waits at most one segment.
-#   2. otherwise V100, then P100 on `courses-gpu` (8 h segments).
-#   3. nothing free: queue on `courses-gpu`, any GPU.
+#   2. otherwise the fastest free GPU on `sharing` faster than a V100 (A100, L40S, L40, A6000), in
+#      1 h segments; training may hold at most SHARING_TRAIN_SLOTS of the partition's two
+#      per-user slots, so profiling jobs on its A5000s are never locked out.
+#   3. otherwise V100, then P100 on `courses-gpu` (8 h segments).
+#   4. nothing free: queue on `courses-gpu`, any GPU.
 # "Free" means Slurm itself expects the job to start within START_SLACK_MIN minutes
 # (`sbatch --test-only`): an idle GPU is not enough, since a nice'd job on a busy
 # partition can sit behind a long queue of higher-priority jobs.
@@ -19,6 +22,7 @@ set -euo pipefail
 JOB=$1; shift
 cd "$(dirname "$0")/../.."
 GPU_SLOTS=${GPU_SLOTS:-4}            # per-user running-job limit on `gpu` (QOS)
+SHARING_TRAIN_SLOTS=${SHARING_TRAIN_SLOTS:-1}   # of `sharing`'s 2 per-user slots (QOS), for training
 START_SLACK_MIN=${START_SLACK_MIN:-20}
 TEST_ARGS=()                         # the caller's sbatch args minus any dependency
 for a in "$@"; do [[ $a == --dependency* ]] || TEST_ARGS+=("$a"); done
@@ -44,12 +48,27 @@ starts_soon() {  # <placement args...>: does Slurm expect this job to start with
 
 others_waiting=$(squeue -u "$USER" -h -t PD -o "%P %j" | awk '$1 ~ /^gpu(-short)?$/ && $2 !~ /^pn_/' | wc -l)
 gpu_running=$(squeue -u "$USER" -h -t R -p gpu -o "%i" | wc -l)
+# this user's training segments on `sharing` (running or queued), and all of its jobs there; a
+# segment submitting its successor does not count itself (its slot is free once it ends)
+self_job=${SLURM_JOB_ID:-none}
+sharing_jobs=$(squeue -u "$USER" -h -p sharing -o "%i %j" | awk -v me="$self_job" '$1 != me')
+sharing_train=$(printf '%s\n' "$sharing_jobs" | grep -c -E ' pn_(lidar|p[0-9]|b[0-9]|fus)' || true)
+sharing_all=$(printf '%s\n' "$sharing_jobs" | grep -c . || true)
 
 choice=()
 if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
   for t in h200 a100; do
     try=(-p gpu --gres=gpu:$t:1 --time=03:10:00 --nice=1000 --export=ALL,TIME_BUDGET_MIN=180)
     if [ "$(free_gpus gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+      choice=("${try[@]}")
+      break
+    fi
+  done
+fi
+if [ ${#choice[@]} -eq 0 ] && [ "$sharing_train" -lt "$SHARING_TRAIN_SLOTS" ] && [ "$sharing_all" -lt 2 ]; then
+  for t in a100 l40s l40 a6000; do
+    try=(-p sharing --gres=gpu:$t:1 --time=00:59:00 --export=ALL,TIME_BUDGET_MIN=52)
+    if [ "$(free_gpus sharing $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")
       break
     fi
@@ -66,7 +85,7 @@ if [ ${#choice[@]} -eq 0 ]; then
 fi
 [ ${#choice[@]} -eq 0 ] && choice=(-p courses-gpu --gres=gpu:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
 
-echo "placement: others_waiting=$others_waiting gpu_running=$gpu_running -> ${choice[*]}"
+echo "placement: others_waiting=$others_waiting gpu_running=$gpu_running sharing_train=$sharing_train -> ${choice[*]}"
 if [ -n "${DRY_RUN:-}" ]; then
   echo sbatch "${choice[@]}" "$@" "$JOB"
 else

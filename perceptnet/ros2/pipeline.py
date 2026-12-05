@@ -1,0 +1,188 @@
+"""What perceptnet_node does with each scan, without ROS: decode, pair, crop, detect, track, draw.
+
+The node (:mod:`perceptnet.ros2.perceptnet_node`) receives messages and publishes results;
+everything in between is :class:`ScanProcessor`, so the same code can be timed and tested
+offline (``scripts/benchmark.py --node``, ``tests/test_ros_pipeline.py``). Messages are
+duck-typed: anything with a ROS message's attributes works.
+
+* scan: ``fields``, ``point_step``, ``data``, ``is_bigendian``, ``header.stamp.sec`` / ``.nanosec``;
+* image: ``encoding``, ``height``, ``width``, ``step``, ``data``, ``header.frame_id``.
+
+Each processed message reports the host time of its stages (:data:`STAGES`), and, with
+:mod:`perceptnet.profiling` on, the model's own stages (host and GPU).
+"""
+
+from __future__ import annotations
+
+import itertools
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+
+from perceptnet import profiling
+from perceptnet.ros2.conversions import (EgoMotion, StampBuffer, image_msg_to_rgb, pointcloud2_to_xyzi,
+                                         rgb_to_tensor, tracks_to_dicts)
+from perceptnet.tracking.tracker import Tracker
+
+CLASS_NAMES = ("Car", "Pedestrian", "Cyclist")
+# host stages of one scan, in order; the node's four log stages group them (NODE_GROUPS)
+STAGES = ("decode", "pair", "image_decode", "fov_crop", "upload", "model", "d2h", "tracking", "objects", "debug")
+NODE_GROUPS = {"input": ("decode", "pair", "image_decode", "fov_crop", "upload"), "model": ("model",),
+               "tracking + objects": ("d2h", "tracking", "objects", "publish"), "debug image": ("debug",)}
+
+
+def stamp_ns(stamp) -> int:
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+@dataclass
+class ScanResult:
+    """One processed message: the tracks to publish and how long each stage took."""
+
+    tracks: List[dict]
+    n_points: int
+    stages_ms: Dict[str, float]
+    skew_ms: Optional[float] = None             # paired image stamp - scan stamp (nan: no image buffered)
+    image_frame: Optional[str] = None
+    debug_bgr: Optional[np.ndarray] = None      # annotated camera image, when drawing is on
+    model_ms: Dict[str, float] = field(default_factory=dict)       # profiling: model stages, host
+    model_gpu_ms: Dict[str, float] = field(default_factory=dict)   # profiling: model stages, GPU
+
+    def node_stages_ms(self) -> tuple:
+        """The node's four log stages (input, model, tracking + objects, debug image)."""
+        return tuple(sum(self.stages_ms.get(s, 0.0) for s in group) for group in NODE_GROUPS.values())
+
+
+class ScanProcessor:
+    """Detection and tracking for a stream of scans (or images, in ``camera_only``).
+
+    Args:
+        model: :class:`~perceptnet.models.perceptnet.PerceptNet`.
+        calib: :class:`~perceptnet.data.calibration.Calibration`, or None (no camera fusion,
+            no camera-view crop, no debug image).
+        modality: ``fusion``, ``lidar_only`` or ``camera_only``.
+        conf: score a detection needs to reach the tracker.
+        images: :class:`StampBuffer` of camera image messages (the node fills it), or None.
+        ego: :class:`EgoMotion` fed with odometry, or None (no ego-motion compensation).
+        sync_wait_s: how long a scan waits for its image or pose when it arrives first.
+        draw_debug: draw the tracks into the paired camera image.
+    """
+
+    def __init__(self, model, calib=None, modality: str = "fusion", conf: float = 0.5,
+                 track_iou_threshold: float = 0.1, max_track_age: int = 3,
+                 images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
+                 sync_wait_s: float = 0.02, draw_debug: bool = True, device=None):
+        self.model, self.calib, self.conf = model, calib, float(conf)
+        self.use_fusion = modality == "fusion" and model.fusion is not None
+        self.camera_only = modality == "camera_only"
+        self.images, self.ego, self.sync_wait_s = images, ego, float(sync_wait_s)
+        self.draw_debug = bool(draw_debug)
+        self.device = torch.device(device) if device is not None else model.device
+        ids = itertools.count()
+        self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
+                                 id_source=ids) for _ in CLASS_NAMES]
+        self.image_shape = None                  # (height, width) of the camera images seen
+
+    # ------------------------------------------------------------------ #
+    def process_scan(self, msg) -> Optional[ScanResult]:
+        """Detect and track in one PointCloud2-like scan; None for an empty scan."""
+        st = {}
+        with profiling.frame() as rec:
+            t = time.perf_counter()
+            pts = pointcloud2_to_xyzi(msg.fields, msg.point_step, msg.data, msg.is_bigendian)
+            t = _lap(st, "decode", t)
+            if len(pts) == 0:
+                return None
+            stamp = stamp_ns(msg.header.stamp)
+            rgb = image_frame = None
+            skew = None
+            if self.calib is not None and self.images is not None and (self.use_fusion or self.draw_debug):
+                img, skew_ns = self.images.nearest(stamp, self.sync_wait_s)
+                skew = np.nan if skew_ns is None else skew_ns / 1e6
+                t = _lap(st, "pair", t)
+                if img is not None:
+                    rgb = image_msg_to_rgb(img.encoding, img.height, img.width, img.step, img.data)
+                    image_frame = img.header.frame_id
+                    self.image_shape = rgb.shape[:2]
+                t = _lap(st, "image_decode", t)
+            shape = rgb.shape[:2] if rgb is not None else self.image_shape
+            if self.calib is not None and shape is not None:
+                # restrict to the camera FOV, as in training (KITTI labels only cover it)
+                _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], shape)
+                pts = pts[mask]
+            t = _lap(st, "fov_crop", t)
+            points = torch.from_numpy(pts).to(self.device)
+            t = _lap(st, "upload", t)
+            if self.use_fusion and rgb is not None:
+                with profiling.stage("image_tensor"):
+                    image = rgb_to_tensor(rgb)
+                out = self.model.predict(points, image, self.calib, modality="fusion", image_shape=rgb.shape[:2])
+            else:                                  # no image within the skew gate: as a camera dropout
+                out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only")
+            if self.device.type == "cuda":
+                with profiling.stage("sync"):
+                    torch.cuda.synchronize()       # GPU time counts as the model's, not the first copy's
+            _lap(st, "model", t)
+            tracks = self._track(out, stamp, st)
+            debug = self._draw(rgb, tracks, st)
+        result = ScanResult(tracks, len(pts), st, skew, image_frame, debug)
+        if rec is not None:
+            result.model_ms, result.model_gpu_ms = rec.host_ms(), rec.gpu_ms()
+        return result
+
+    def process_image(self, msg) -> Optional[ScanResult]:
+        """``camera_only``: detect (monocular fallback) and track in one image message."""
+        if self.calib is None:
+            return None
+        st = {}
+        t = time.perf_counter()
+        rgb = image_msg_to_rgb(msg.encoding, msg.height, msg.width, msg.step, msg.data)
+        t = _lap(st, "image_decode", t)
+        out = self.model.predict(None, rgb_to_tensor(rgb), self.calib, modality="camera_only")
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        _lap(st, "model", t)
+        tracks = self._track(out, stamp_ns(msg.header.stamp), st)
+        return ScanResult(tracks, 0, st, None, msg.header.frame_id, self._draw(rgb, tracks, st))
+
+    # ------------------------------------------------------------------ #
+    def _track(self, out: dict, stamp: int, st: dict) -> List[dict]:
+        t = time.perf_counter()
+        keep = out["scores"] >= self.conf
+        boxes = out["boxes"][keep].detach().cpu().numpy()
+        scores = out["scores"][keep].detach().cpu().numpy()
+        labels = out["labels"][keep].detach().cpu().numpy()
+        t = _lap(st, "d2h", t)
+        ego_T = self.ego.step(stamp, self.sync_wait_s) if self.ego is not None else None
+        tracks = []
+        for k, tracker in enumerate(self.trackers):         # a car track never takes a pedestrian
+            m = labels == k
+            tracks += tracker.update(boxes[m], scores[m], labels[m], ego_transform=ego_T)
+        t = _lap(st, "tracking", t)
+        dicts = tracks_to_dicts(tracks)
+        _lap(st, "objects", t)
+        return dicts
+
+    def _draw(self, rgb, tracks: List[dict], st: dict):
+        if not (self.draw_debug and rgb is not None and self.calib is not None):
+            return None
+        from perceptnet.visualization.image_viz import draw_projected_boxes_3d
+
+        t = time.perf_counter()
+        boxes = np.array([d["center"] + d["size"] + [_yaw(d["orientation"])] for d in tracks]).reshape(-1, 7)
+        bgr = draw_projected_boxes_3d(rgb[..., ::-1].copy(), boxes, self.calib, labels=[d["label"] for d in tracks])
+        _lap(st, "debug", t)
+        return bgr
+
+
+def _lap(stages: dict, name: str, t0: float) -> float:
+    t1 = time.perf_counter()
+    stages[name] = stages.get(name, 0.0) + 1000.0 * (t1 - t0)
+    return t1
+
+
+def _yaw(q: dict) -> float:
+    return float(2.0 * np.arctan2(q["z"], q["w"]))

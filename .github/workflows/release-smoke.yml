@@ -1,0 +1,44 @@
+name: Release smoke test
+
+# The published weights still download, verify and reproduce their recorded outputs with the
+# current code (tests/test_release.py): on every release, weekly, and on demand.
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  release-weights:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install system libs for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+
+      - name: Install package (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+
+      - name: Cache released weights
+        uses: actions/cache@v6
+        with:
+          path: checkpoints
+          key: weights-${{ hashFiles('perceptnet/weights_manifest.json') }}
+
+      - name: Download and verify weights
+        # SHA-256 checked; files already cached with the right hash are not downloaded again
+        run: python scripts/download_weights.py
+
+      - name: Released models reproduce their recorded outputs
+        run: pytest -m release -ra -p no:cacheprovider tests/test_release.py

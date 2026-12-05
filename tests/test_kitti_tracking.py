@@ -162,3 +162,64 @@ def test_render_tracks_video_frames(tmp_path):
     for tid in ids:                                           # every track drawn in its colour, on both panels
         mask = np.all(img == np.array(video.track_color(tid), np.uint8), axis=2)
         assert mask[:, :1242].any() and mask[:, 1242:].any()
+
+
+def test_detection_cache_round_trip(tmp_path):
+    import importlib.util
+
+    make_sequence(tmp_path)
+    spec = importlib.util.spec_from_file_location("track", Path(__file__).resolve().parent.parent / "scripts" / "track.py")
+    track = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(track)
+    seq = KittiTrackingSequence(tmp_path, "0")
+    calls = []
+
+    def detect(seq_, frame):
+        calls.append(frame)
+        g = seq_.gt(frame)
+        return {"boxes": g["boxes"], "scores": np.full(len(g["ids"]), 0.7), "names": g["names"]}
+
+    cache = tmp_path / "det" / "0000.npz"
+    first = track.cached_detections(cache, seq, detect, ("Car",))
+    n = len(calls)
+    again = track.cached_detections(cache, seq, None, ("Car",))          # no detector needed now
+    assert len(calls) == n and cache.exists()
+    for f in seq.frames:
+        a, b = first(seq, f), again(seq, f)
+        assert np.allclose(a["boxes"], b["boxes"]) and list(a["names"]) == list(b["names"])
+        assert np.allclose(a["boxes"], seq.gt(f)["boxes"])
+    assert track.expand_seqs(["tune", "0001"])[-1] == "0001" and len(track.expand_seqs(["val"])) == 11
+
+
+def test_tracker_tuning_runs_on_cached_detections(tmp_path):
+    import importlib.util
+
+    from perceptnet.tracking.tracker import load_tracking_profile
+
+    make_sequence(tmp_path, n_frames=6)
+    repo = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("track", repo / "scripts" / "track.py")
+    track = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(track)
+    seq = KittiTrackingSequence(tmp_path, "0")
+    rng = np.random.default_rng(0)
+
+    def noisy(seq_, frame):                                           # GT with jitter and misses
+        g = seq_.gt(frame)
+        keep = rng.random(len(g["ids"])) > 0.2
+        return {"boxes": g["boxes"][keep] + rng.normal(0, 0.05, (keep.sum(), 7)) * [1, 1, 1, 0, 0, 0, 0],
+                "scores": rng.uniform(0.3, 0.9, keep.sum()), "names": g["names"][keep]}
+
+    track.cached_detections(tmp_path / "det" / "0000.npz", seq, noisy, ("Car",))
+    cfg = tmp_path / "tracking.yaml"
+    cfg.write_text((repo / "configs" / "tracking.yaml").read_text())
+    spec = importlib.util.spec_from_file_location("tune_tracker", repo / "scripts" / "tune_tracker.py")
+    tune = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tune)
+    tune.main(["--root", str(tmp_path), "--det-cache", str(tmp_path / "det"), "--seqs", "0", "--classes", "Car",
+               "--tracking-config", str(cfg), "--out", str(tmp_path / "tune.json"), "--write"])
+    report = json.loads((tmp_path / "tune.json").read_text())["classes"]["Car"]
+    assert report["mota"] >= report["spec_mota"] - 0.005 and report["tried"] > 20
+    tuned = load_tracking_profile(cfg, "tuned", ("Car",))["Car"]
+    assert tuned.iou_threshold == 0.1 and tuned.max_age == 3               # the spec's gate and age stay
+    assert load_tracking_profile(cfg, "spec", ("Car",))["Car"].coast_frames == 0

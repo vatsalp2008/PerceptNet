@@ -14,7 +14,8 @@ LIDAR=$RUNS/${LIDAR_RUN:-pointpillars}/pointpillars.pth
 FUSION=$RUNS/${FUSION_RUN:-fusion}/fusion_head.pth
 # finished runs only: fusion_head.pth is rewritten every epoch while training
 [ -f "$RUNS/${LIDAR_RUN:-pointpillars}/DONE" ] || echo "[warn] LiDAR run not finished: evaluating its latest epoch"
-ARGS=(--data-root "$DATA_ROOT" --lidar-checkpoint "$LIDAR")
+# val is scored once per final model and logged (ADR-009): REASON says which model and why
+ARGS=(--data-root "$DATA_ROOT" --lidar-checkpoint "$LIDAR" --final --reason "${REASON:?set REASON (ADR-009)}")
 if [ -f "$RUNS/${FUSION_RUN:-fusion}/DONE" ]; then ARGS+=(--fusion-checkpoint "$FUSION")
 else echo "[warn] fusion run not finished: LiDAR-only evaluation"; fi
 python scripts/evaluate.py "${ARGS[@]}" --save-dir "$RUNS/kitti_results" --out outputs/eval/val.json
@@ -22,6 +23,7 @@ python scripts/evaluate.py "${ARGS[@]}" --save-dir "$RUNS/kitti_results" --out o
 NOCAM=$RUNS/${FUSION_RUN:-fusion}_no_camera/fusion_head.pth
 if [ -f "$RUNS/${FUSION_RUN:-fusion}_no_camera/DONE" ]; then
   python scripts/evaluate.py --data-root "$DATA_ROOT" --lidar-checkpoint "$LIDAR" --fusion-checkpoint "$NOCAM" \
+      --final --reason "$REASON" \
       --modalities fusion_no_camera --out outputs/eval/val_no_camera_head.json
 fi
 # where the fusion gain comes from: the same head and refined boxes, scored by the head alone

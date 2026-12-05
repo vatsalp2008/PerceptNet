@@ -9,6 +9,8 @@ study and the ROS node all get the same model:
 
 from __future__ import annotations
 
+import os
+import re
 import warnings
 from pathlib import Path
 from typing import Optional
@@ -41,21 +43,88 @@ def build_camera(fusion_cfg: dict, device="cpu", weights: Optional[str] = None):
                         half=cam_cfg.get("half", False))
 
 
-def resolve_camera_weights(requested: Optional[str], recorded: Optional[str]) -> Optional[str]:
-    """Camera weights to use with a fusion head trained on ``recorded`` (see build_perceptnet)."""
-    if not recorded:
+CAMERA_WEIGHTS_ENV = "PERCEPTNET_CAMERA_WEIGHTS"
+_ULTRALYTICS_NAME = re.compile(r"^yolo(v\d+|\d+)[nslmx]\.pt$")    # fetched by Ultralytics by name
+
+
+class CameraWeightsError(FileNotFoundError):
+    """The camera weights a fusion head was trained with cannot be found (``make weights``)."""
+
+
+def resolve_camera_weights(requested: Optional[str], meta: Optional[dict] = None,
+                           fusion_checkpoint=None) -> Optional[str]:
+    """Camera weights for a fusion head whose checkpoint metadata is ``meta`` (ADR-011).
+
+    The head works only with the image features it was trained on. Its checkpoint records the
+    camera weights' file name (``camera_weights``), their SHA-256 (``camera_weights_sha256``)
+    and, from training, where they were (``camera_weights_path``; the released heads have no
+    path). Weights given explicitly (``requested`` or ``$PERCEPTNET_CAMERA_WEIGHTS``) are used
+    as they are, with a warning if they are not the recorded ones. Otherwise the recorded file
+    is looked up at that path, next to the fusion checkpoint, in ``checkpoints/camera/`` and
+    where ``make weights`` puts the released file with that SHA-256; a file counts only if its
+    SHA-256 matches. Without a recorded SHA-256 (heads trained before v1.0.0) only the recorded
+    path itself is used. An Ultralytics model name (``yolov8m.pt``) that is not found locally
+    is returned as is, for Ultralytics to download. Anything else is an error: silently using
+    other weights would feed the head features it never saw.
+    """
+    from perceptnet import weights as released
+
+    meta = meta or {}
+    recorded = meta.get("camera_weights")
+    sha = meta.get("camera_weights_sha256")
+    requested = requested or os.environ.get(CAMERA_WEIGHTS_ENV) or None
+    if requested is not None:
+        req, rec = Path(requested), Path(recorded or "")
+        if sha and req.is_file():
+            differs = released.file_sha256(req) != sha
+        else:
+            differs = bool(recorded) and (req.name != rec.name or (req.exists() and rec.exists()
+                                                                   and req.resolve() != rec.resolve()))
+        if differs:
+            warnings.warn(f"camera weights {requested} are not the ones the fusion head was trained with "
+                          f"({recorded}); its image features will not match training")
         return requested
-    if requested is None:
-        # a bare model name ("yolov8m.pt") is fetched by ultralytics; a path must exist here
-        if Path(recorded).parent == Path(".") or Path(recorded).exists():
-            return recorded
-        warnings.warn(f"the fusion head was trained with camera weights {recorded}, which are not found here; "
-                      "using the config's weights, so image features will not match training")
+    if not recorded:
         return None
-    if Path(requested).name != Path(recorded).name or (Path(requested).exists() and Path(recorded).exists()
-                                                       and Path(requested).resolve() != Path(recorded).resolve()):
-        warnings.warn(f"camera weights {requested} differ from the ones the fusion head was trained with ({recorded})")
-    return requested
+    hint = meta.get("camera_weights_path") or (recorded if Path(recorded).parent != Path(".") else None)
+    if sha is None:
+        if hint and Path(hint).exists():
+            return hint
+        if _ULTRALYTICS_NAME.match(recorded):
+            return recorded
+        raise CameraWeightsError(f"the fusion head was trained with camera weights {recorded}, which are not "
+                                 f"found here; pass them with --camera-weights (or ${CAMERA_WEIGHTS_ENV})")
+    name = Path(recorded).name
+    candidates = [Path(hint)] if hint else []
+    if fusion_checkpoint is not None:
+        candidates.append(Path(fusion_checkpoint).parent / name)
+    candidates += [Path("checkpoints/camera") / name, released.REPO / "checkpoints" / "camera" / name]
+    candidates.append(released.released_path(sha))
+    mismatched = []
+    for c in dict.fromkeys(c for c in candidates if c is not None):
+        if c.is_file():
+            if released.file_sha256(c) == sha:
+                return str(c)
+            mismatched.append(str(c))
+    if _ULTRALYTICS_NAME.match(name) and not mismatched:
+        return name
+    found = f" ({', '.join(mismatched)} exist but differ)" if mismatched else ""
+    raise CameraWeightsError(f"the camera weights the fusion head was trained with ({name}, SHA-256 {sha[:12]}...) "
+                             f"were not found{found}: run `make weights` for the released models, or pass "
+                             f"--camera-weights (or ${CAMERA_WEIGHTS_ENV})")
+
+
+def state_dict_digest(state_dict) -> str:
+    """SHA-256 over a state dict's names, shapes, dtypes and values: identifies weights however
+    the file holding them was packaged (the release adds metadata, so file hashes change)."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for key in sorted(state_dict):
+        t = state_dict[key].detach().cpu().contiguous()
+        h.update(f"{key}:{tuple(t.shape)}:{t.dtype};".encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
 
 
 def probe_image_channels(camera, level: str = "p3") -> int:
@@ -86,11 +155,12 @@ def build_perceptnet(
     """Full model. ``fusion_cfg=None`` gives the LiDAR-only detector.
 
     The fusion checkpoint records the image-channel count and the camera weights it
-    was trained with. A head trained with the camera can still be evaluated without it
-    (zero-filled image features) and vice versa; and with ``camera_weights=None`` the
-    camera is built from the recorded weights, so evaluation always feeds the head
-    the features it was trained on (it warns if they cannot be found or if explicit
-    ``camera_weights`` differ).
+    was trained with. A head trained with the camera can still run without it
+    (zero-filled image features); a head trained without the camera never gets one.
+    With ``camera_weights=None`` the camera is built from the recorded weights
+    (:func:`resolve_camera_weights`; an error if they are not found), so the head
+    always sees the features it was trained on. A warning says if the LiDAR weights
+    are not the ones the head was trained on top of.
     """
     lidar = build_lidar(lidar_cfg, lidar_checkpoint, device, **(lidar_overrides or {}))
     post = lidar_cfg.get("postprocess", {})
@@ -103,9 +173,14 @@ def build_perceptnet(
         ckpt = torch.load(fusion_checkpoint, map_location="cpu", weights_only=False)
         state = ckpt["model"] if "model" in ckpt else ckpt
         meta = ckpt.get("extra", {}) if isinstance(ckpt, dict) else {}
+    if meta.get("lidar_weights_digest") and meta["lidar_weights_digest"] != state_dict_digest(lidar.state_dict()):
+        warnings.warn("the LiDAR weights are not the ones this fusion head was trained on top of "
+                      f"({meta.get('lidar_checkpoint')}); its refinements may not fit their proposals")
     camera = None
-    if use_camera:
-        camera = build_camera(fusion_cfg, device, resolve_camera_weights(camera_weights, meta.get("camera_weights")))
+    if use_camera and meta.get("camera", True):
+        camera = build_camera(fusion_cfg, device, resolve_camera_weights(camera_weights, meta, fusion_checkpoint))
+    elif use_camera:
+        warnings.warn("this fusion head was trained without images: running it without the camera")
     cam_level = fusion_cfg.get("camera", {}).get("fpn_level", "p3")
     image_channels = meta.get("image_channels")
     if image_channels is None:

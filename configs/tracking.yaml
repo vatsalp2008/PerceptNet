@@ -1,0 +1,9 @@
+# AB3DMOT tracker settings per class (perceptnet/tracking/tracker.py, TrackerConfig; plan A4).
+# A profile has `default` settings and optional per-class overrides under `classes`.
+#   python scripts/track.py --profile spec ...        # the spec's tracker (every published number)
+#   python scripts/tune_tracker.py ...                # fills `tuned` from the tuning sequences
+profiles:
+  spec:                       # spec: association 3D IoU 0.1, max age 3; tracks reported only when updated
+    default: {iou_threshold: 0.1, max_age: 3, min_hits: 1}
+  tuned:                      # chosen on the ten tuning sequences (scripts/tune_tracker.py), within the spec's
+    default: {iou_threshold: 0.1, max_age: 3, min_hits: 1}   # gate and max age; filled in by the tuner

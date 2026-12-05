@@ -1,0 +1,31 @@
+{
+  "format": 1,
+  "release": "v1.0.0",
+  "base_url": "https://github.com/vatsalp2008/PerceptNet/releases/download/v1.0.0",
+  "weights": {
+    "pointpillars": {
+      "file": "pointpillars_v1.0.0.pth",
+      "path": "checkpoints/pointpillars/pointpillars.pth",
+      "size": 19409267,
+      "sha256": "c6a03e08db77c22a3f23439338726677eedf879f86cab0d372adb3b2521df0e9",
+      "license": "CC BY-NC-SA 3.0 (trained on KITTI; non-commercial)",
+      "description": "PointPillars LiDAR detector (KITTI train split, spec settings)"
+    },
+    "fusion_head": {
+      "file": "fusion_head_v1.0.0.pth",
+      "path": "checkpoints/fusion/fusion_head.pth",
+      "size": 2747013,
+      "sha256": "805d095e6e0592bf1acfda91868633c036b4072eb0def98c55cc9ba5b35f13d7",
+      "license": "CC BY-NC-SA 3.0 (trained on KITTI; non-commercial)",
+      "description": "ROI fusion head (camera + LiDAR second stage)"
+    },
+    "camera": {
+      "file": "yolov8m_kitti_v1.0.0.pt",
+      "path": "checkpoints/camera/yolov8m_kitti.pt",
+      "size": 52078626,
+      "sha256": "fd571955d6f259e6ab6ee8ea9c14327bbc6104af00dfdc8f5c62e6198a37f233",
+      "license": "AGPL-3.0 (fine-tuned from Ultralytics YOLOv8m) and CC BY-NC-SA 3.0 (KITTI); non-commercial",
+      "description": "YOLOv8m fine-tuned on KITTI (camera branch of the fusion model)"
+    }
+  }
+}

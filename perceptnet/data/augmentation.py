@@ -100,6 +100,7 @@ class AugmentationPipeline:
         scale_range: Tuple[float, float] = (0.95, 1.05),
         point_dropout_prob: float = 0.0,
         point_dropout_max: float = 0.0,
+        shuffle_points: bool = False,
         seed: Optional[int] = None,
     ):
         self.flip_prob = flip_prob
@@ -107,14 +108,23 @@ class AugmentationPipeline:
         self.scale_range = tuple(scale_range)
         self.point_dropout_prob = point_dropout_prob
         self.point_dropout_max = point_dropout_max
+        # Shuffle the cloud last (OpenPCDet): which points fill a crowded pillar's slots, and which
+        # pillars win ties at the cap, then vary between epochs instead of following file order.
+        self.shuffle_points = shuffle_points
         self.rng = np.random.default_rng(seed)
 
     def reseed(self, seed: int) -> None:
         self.rng = np.random.default_rng(seed)
 
-    def __call__(self, points: np.ndarray, boxes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        points = drop_points_random(points, self.rng, self.point_dropout_prob, self.point_dropout_max)
-        points, boxes = flip_along_x_random(points, boxes, self.rng, self.flip_prob)
-        points, boxes = rotate_about_z_random(points, boxes, self.rng, self.rot_range)
-        points, boxes = scale_scene_random(points, boxes, self.rng, self.scale_range)
+    def __call__(self, points: np.ndarray, boxes: np.ndarray,
+                 rng: Optional[np.random.Generator] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """Augment one scene, drawing from ``rng`` (a per-sample generator, ADR-009) or, without
+        one, from this pipeline's own stream."""
+        rng = self.rng if rng is None else rng
+        points = drop_points_random(points, rng, self.point_dropout_prob, self.point_dropout_max)
+        points, boxes = flip_along_x_random(points, boxes, rng, self.flip_prob)
+        points, boxes = rotate_about_z_random(points, boxes, rng, self.rot_range)
+        points, boxes = scale_scene_random(points, boxes, rng, self.scale_range)
+        if self.shuffle_points:
+            points = points[rng.permutation(len(points))]
         return points, boxes

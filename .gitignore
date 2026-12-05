@@ -59,3 +59,6 @@ ros2/log/
 
 # Saved reference pages / papers (not part of the repo)
 *.pdf
+
+# written by cluster/explorer/sync.sh for the synced copy
+.sync_info.json

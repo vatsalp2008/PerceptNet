@@ -26,9 +26,11 @@ services:
       dockerfile: docker/Dockerfile.ros2
     image: perceptnet:ros2
     network_mode: host
+    # the node resolves its config paths against the repository copy in the image
     volumes:
-      - ./data:/workspace/data
-      - ./checkpoints:/workspace/checkpoints
+      - ./data:/workspace/perceptnet_src/data
+      - ./checkpoints:/workspace/perceptnet_src/checkpoints
+      - ./outputs/trt:/workspace/perceptnet_src/outputs/trt
     deploy:
       resources:
         reservations:

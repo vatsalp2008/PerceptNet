@@ -143,8 +143,27 @@ def main(argv=None):
     p.add_argument("--fusion-config", default=str(REPO / "configs" / "fusion.yaml"))
     p.add_argument("--fusion-checkpoint", default=None, help="for --pipeline (untrained head if omitted)")
     p.add_argument("--camera-weights", default=None, help="for --pipeline (default: the head's own)")
-    p.add_argument("--out", default=str(REPO / "outputs" / "benchmark" / "benchmark.json"))
+    p.add_argument("--out", default=None, help="default: outputs/benchmark/benchmark.json "
+                                               "(--node: outputs/benchmark/node_<drive>_<modality>.json)")
+    node = p.add_argument_group("--node: the ROS node's per-scan work, offline on a KITTI tracking drive (no ROS)")
+    node.add_argument("--node", action="store_true")
+    node.add_argument("--tracking-root", default=str(REPO / "data" / "kitti_tracking"))
+    node.add_argument("--seq", default="0015", help="tracking drive (the ROS replay's is 0015)")
+    node.add_argument("--modality", choices=["fusion", "lidar_only"], default=None,
+                      help="default: fusion with --fusion-checkpoint, else lidar_only")
+    node.add_argument("--lidar-engine", default=None, help="TensorRT engine for the LiDAR network, as the node's")
+    node.add_argument("--camera-engine", default=None, help="TensorRT engine for the camera network")
+    node.add_argument("--passes", type=int, default=3, help="passes over the drive (blocks; stalls are flagged)")
+    node.add_argument("--max-frames", type=int, default=0)
+    node.add_argument("--node-warmup", type=int, default=20, help="first scans left out of the timing")
+    node.add_argument("--no-debug-image", action="store_true", help="skip drawing the debug image")
+    node.add_argument("--profile", action="store_true", help="also time the model's own stages (host + GPU)")
+    node.add_argument("--threads-as-is", action="store_true",
+                      help="keep the default thread pools (the node caps BLAS at one thread; this measures without)")
     args = p.parse_args(argv)
+    if args.node:
+        return node_mode(args)
+    args.out = args.out or str(REPO / "outputs" / "benchmark" / "benchmark.json")
 
     seed_everything(0)
     lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
@@ -291,6 +310,54 @@ def main(argv=None):
 
 
 SPEC_BUDGET_MS = {"camera": 5.0, "lidar": 15.0, "fusion+tracking": 5.0, "end_to_end": 25.0}
+
+
+def node_mode(args) -> dict:
+    """``--node``: perceptnet/optimization/node_benchmark.py on one tracking drive."""
+    from perceptnet import profiling
+    from perceptnet.data.kitti_tracking import KittiTrackingSequence
+    from perceptnet.models.builder import build_perceptnet
+    from perceptnet.optimization.node_benchmark import describe_model_stages, format_node_table, run_node_benchmark
+    from perceptnet.utils import get_device
+
+    if args.profile:
+        profiling.enable(True)
+    if not args.threads_as_is:                 # as the node does (perceptnet/ros2/perceptnet_node.py)
+        from perceptnet.utils import limit_cpu_threads
+
+        limit_cpu_threads()
+    lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
+    modality = args.modality or ("fusion" if args.fusion_checkpoint else "lidar_only")
+    fusion = modality == "fusion"
+    fcfg = yaml.safe_load(Path(args.fusion_config).read_text()) if fusion else None
+    device = get_device()
+    model = build_perceptnet(lcfg, fcfg, args.lidar_checkpoint, args.fusion_checkpoint if fusion else None,
+                             use_camera=fusion, camera_weights=args.camera_weights, device=device)
+    engines = []
+    if args.lidar_engine:
+        from perceptnet.optimization.trt_runtime import TRTBackboneHead
+
+        model.lidar.dense_backend = TRTBackboneHead(args.lidar_engine)
+        engines.append(args.lidar_engine)
+    if args.camera_engine and model.camera is not None:
+        model.camera.use_tensorrt(args.camera_engine)
+        engines.append(args.camera_engine)
+    seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=False)
+    result = run_node_benchmark(model, seq, modality, passes=args.passes, warmup=args.node_warmup,
+                                draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines)
+    result.update({"lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
+                   "fusion_checkpoint": args.fusion_checkpoint and Path(args.fusion_checkpoint).name,
+                   "lidar_engine": args.lidar_engine and Path(args.lidar_engine).name,
+                   "camera_engine": args.camera_engine and Path(args.camera_engine).name})
+    print(format_node_table(result))
+    detail = describe_model_stages(result)
+    if detail:
+        print("\n" + detail)
+    out = Path(args.out or REPO / "outputs" / "benchmark" / f"node_{seq.seq}_{modality}.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2) + "\n")
+    print(f"wrote {out}")
+    return result
 
 
 def build_camera_engine(camera, engine_dir: Path, half: bool = True, image_hw=(384, 1248)) -> Path:

@@ -25,6 +25,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from perceptnet.profiling import stage
+
 
 @dataclass
 class PointPillarsConfig:
@@ -61,6 +63,11 @@ class PointPillarsConfig:
     pfn_mask_after_relu: bool = True   # zero padded slots after the ReLU (False: as OpenPCDet)
     norm_eps: float = 1e-5             # BatchNorm eps / momentum (OpenPCDet: 1e-3 / 0.01)
     norm_momentum: float = 0.1
+    # Run the PFN once over every frame's pillars ("batch", as OpenPCDet), so its BatchNorm
+    # statistics in training come from the whole batch; "frame" (the first models) runs it per
+    # frame, where with 100 mostly empty slots per pillar BatchNorm acts like instance
+    # normalization. Evaluation (running statistics) gives the same output either way.
+    pfn_batch_norm: str = "frame"
 
     @property
     def grid_size(self):
@@ -416,26 +423,39 @@ class PointPillars(nn.Module):
         cfg = self.cfg
         nx, ny = cfg.grid_size
         device = next(self.parameters()).device
-        all_feats, all_coords, all_batch = [], [], []
+        all_vox, all_num, all_feats, all_coords, all_batch = [], [], [], [], []
         for b, points in enumerate(points_list):
-            voxels, coords, num_points = points_to_pillars(points, cfg)   # on CUDA if the points are
-            voxels = voxels.to(device)
-            coords = coords.to(device)
-            num_points = num_points.to(device)
-            all_feats.append(self.pfn(voxels, coords, num_points))
+            with stage("pillarize"):
+                voxels, coords, num_points = points_to_pillars(points, cfg)   # on CUDA if the points are
+                voxels = voxels.to(device)
+                coords = coords.to(device)
+                num_points = num_points.to(device)
+            if cfg.pfn_batch_norm == "batch":
+                all_vox.append(voxels)
+                all_num.append(num_points)
+            else:
+                with stage("pfn"):
+                    all_feats.append(self.pfn(voxels, coords, num_points))
             all_coords.append(coords)
             all_batch.append(torch.full((len(coords),), b, dtype=torch.long, device=device))
-        return scatter_to_bev(torch.cat(all_feats, 0), torch.cat(all_coords, 0), torch.cat(all_batch, 0),
-                              len(points_list), nx, ny)
+        coords = torch.cat(all_coords, 0)
+        if cfg.pfn_batch_norm == "batch":                 # one PFN pass: BatchNorm over the whole batch
+            with stage("pfn"):
+                feats = self.pfn(torch.cat(all_vox, 0), coords, torch.cat(all_num, 0))
+        else:
+            feats = torch.cat(all_feats, 0)
+        with stage("scatter"):
+            return scatter_to_bev(feats, coords, torch.cat(all_batch, 0), len(points_list), nx, ny)
 
     def dense(self, bev: torch.Tensor) -> dict:
         """Backbone + head on a BEV pseudo-image (or the ``dense_backend`` stand-in)."""
-        if self.dense_backend is not None:
-            return self.dense_backend(bev)
-        features = self.backbone(bev)
-        out = self.head(features)
-        out["bev_features"] = features            # exposed for the fusion head
-        return out
+        with stage("dense"):
+            if self.dense_backend is not None:
+                return self.dense_backend(bev)
+            features = self.backbone(bev)
+            out = self.head(features)
+            out["bev_features"] = features            # exposed for the fusion head
+            return out
 
     def forward(self, points_list: List[torch.Tensor]) -> dict:
         """Args: list of ``(N_i, C)`` point clouds (one per batch element)."""

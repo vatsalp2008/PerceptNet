@@ -41,6 +41,8 @@ odometry. Final models, fusion, ego-motion compensation and the debug image on:
 | RTX A5000, TensorRT FP16 (LiDAR and camera) | 1x | 352 / 24 | 46 / 76 ms | 16 / 19 / 5 / 6 ms | every scan |
 | RTX A5000, TensorRT FP16 | 2x | 331 / 41 | 51 / 78 ms | 16 / 20 / 5 / 7 ms | every scan |
 
+(Before the thread-pool fix below; the current numbers follow it.)
+
 - At the sensor's 10 Hz both keep up: the skips come at the start, while the first scans run
   slower (all of them before the 50th processed scan). At 2x, a scan every 50 ms, they process
   76–88% of the scans.
@@ -75,6 +77,39 @@ Getting a trustworthy number took four fixes, none of them in the model:
   50). Now the subscription callbacks only store messages, a worker thread takes the newest
   scan and pairs it with the image nearest its stamp (ADR-005), and the warm-up runs every
   stage on that thread.
+
+## Update: where the remaining time went (December 2026)
+
+`perceptnet/ros2/pipeline.py` now holds everything the node does with a scan except building
+messages. `scripts/benchmark.py --node` runs that code offline on the same drive, with stage
+clocks (`perceptnet/profiling.py`: host time, CUDA events, NVTX ranges). On the A5000 the model
+stage took 56 ms per scan offline, yet the model's own stages added up to 18. An Nsight Systems
+timeline placed the missing time before the first stage, in a region with no CUDA or OS calls,
+where the worker thread was on a CPU for 1–5 ms of 28–35. The job has 6 CPUs, and two thread
+pools were each sized to all of them: NumPy's OpenBLAS (used by the camera-view crop's matrix
+products) and PyTorch's. After each NumPy product, OpenBLAS's workers keep spinning for a
+while, so PyTorch's next parallel region, converting the camera image, waited for cores it
+could not get.
+
+- **CPU thread pools.** The node now gives BLAS one thread and PyTorch the rest
+  (`perceptnet.utils.limit_cpu_threads`; `OPENBLAS_NUM_THREADS=1` in the images and cluster
+  jobs). Offline on the A5000 a scan went from 81 to 33 ms (model stage 56 → 17 ms, now equal
+  to the sum of its parts).
+- **Decoding in place.** For the player's layout (x, y, z, intensity as float32) the scan is
+  read as one view of the message's buffer instead of a structured parse with a copy per field:
+  2.7 → 0.1 ms on a laptop for a full 120k-point scan.
+
+With both, the bag replay:
+
+| GPU, backend | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image | Image paired |
+|---|---|---|---|---|---|
+| RTX A5000, TensorRT FP16 | 1x | 366 / 10 | 30 / 41 ms | 7 / 16 / 3 / 4 ms | every scan |
+| RTX A5000, TensorRT FP16 | 2x | 355 / 21 | 32 / 40 ms | 8 / 16 / 3 / 4 ms | every scan |
+| V100, PyTorch | 1x | 357 / 19 | 48 / 52 ms | 8 / 32 / 3 / 4 ms | every scan |
+| V100, PyTorch | 2x | 354 / 22 | 46 / 54 ms | 8 / 30 / 3 / 4 ms | every scan |
+
+Both GPUs now keep up at 2x, and the p99 is within 11 ms of the median: the tail came from the
+same contention. The skipped scans fall among the first, while the node warms up.
 
 **On a CPU-only Docker host** (Apple Silicon, the final LiDAR-only model, the 60 local frames
 of tracking sequence 0001): about 425–460 ms per scan, so the node keeps up with about 2 Hz.

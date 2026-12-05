@@ -1,6 +1,7 @@
 """Unit tests for the AB3DMOT tracker: Kalman filter, association, ID lifecycle."""
 
 import numpy as np
+import pytest
 
 from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
@@ -118,3 +119,59 @@ def test_count_id_switches():
     # gt object 0 assigned track 5 then 5 then 7 (one switch); object 1 stable.
     frames = [{0: 5, 1: 9}, {0: 5, 1: 9}, {0: 7, 1: 9}]
     assert count_id_switches(frames) == 1
+
+
+# --------------------------------------------------------------------------- #
+# TrackerConfig options (plan A4); defaults are the spec's tracker
+# --------------------------------------------------------------------------- #
+def test_spec_config_is_the_default_tracker():
+    from perceptnet.tracking.tracker import TrackerConfig
+
+    rng = np.random.default_rng(0)
+    plain, configured = Tracker(), Tracker(config=TrackerConfig())
+    for step in range(12):
+        boxes = np.stack([make_box(step * 0.5 + rng.normal(0, 0.05)), make_box(30 + step * 0.3)])
+        keep = rng.random(2) > 0.3                                       # objects missed at random
+        a = plain.update(boxes[keep], scores=rng.random(keep.sum()))
+        b = configured.update(boxes[keep], scores=rng.random(keep.sum()))
+        assert [(t.id, t.time_since_update) for t in a] == [(t.id, t.time_since_update) for t in b]
+        assert all(np.allclose(x.box, y.box) for x, y in zip(a, b))
+
+
+def test_coasting_reports_missed_tracks_with_decayed_scores():
+    from perceptnet.tracking.tracker import TrackerConfig
+
+    tracker = Tracker(config=TrackerConfig(coast_frames=2, coast_decay=0.5))
+    for step in range(3):
+        tracker.update(make_box(step * 0.5)[None, :], scores=np.array([0.8]))
+    out = [tracker.update(np.zeros((0, 7))) for _ in range(3)]
+    assert [len(o) for o in out] == [1, 1, 0]                            # coasts two frames, then hides
+    assert out[0][0].score == pytest.approx(0.4) and out[1][0].score == pytest.approx(0.2)
+    assert out[0][0].box[0] > 1.0                                        # at its predicted position
+    assert len(Tracker().update(np.zeros((0, 7)))) == 0
+
+
+def test_two_stage_association_lets_weak_detections_extend_but_not_start_tracks():
+    from perceptnet.tracking.tracker import TrackerConfig
+
+    tracker = Tracker(config=TrackerConfig(score_high=0.5))
+    first = tracker.update(make_box(0.0)[None, :], scores=np.array([0.9]))
+    # a weak detection of the same object extends its track; a weak one elsewhere starts none
+    out = tracker.update(np.stack([make_box(0.4), make_box(40.0)]), scores=np.array([0.2, 0.2]))
+    assert [t.id for t in out] == [first[0].id]
+    assert len(tracker.tracks) == 1
+
+
+def test_profiles_load_with_per_class_overrides(tmp_path):
+    from perceptnet.tracking.tracker import TrackerConfig, load_tracking_profile
+
+    (tmp_path / "t.yaml").write_text(
+        "profiles:\n  a:\n    default: {max_age: 2}\n    classes: {Pedestrian: {coast_frames: 1}}\n")
+    cfg = load_tracking_profile(tmp_path / "t.yaml", "a", ("Car", "Pedestrian"))
+    assert cfg["Car"] == TrackerConfig(max_age=2) and cfg["Pedestrian"].coast_frames == 1
+    with pytest.raises(KeyError):
+        load_tracking_profile(tmp_path / "t.yaml", "b", ("Car",))
+    with pytest.raises(KeyError):
+        TrackerConfig.from_dict({"gate": 0.2})
+    spec = load_tracking_profile("configs/tracking.yaml", "spec", ("Car",))["Car"]
+    assert spec == TrackerConfig()                                        # the committed spec profile

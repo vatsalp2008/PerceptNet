@@ -30,6 +30,7 @@ from perceptnet.data.calibration import Calibration
 from perceptnet.models.fusion import ROIFusionHead, boxes_lidar_to_image_rois, roi_align_features
 from perceptnet.models.lidar_branch import PointPillars, decode_box_predictions, generate_anchors
 from perceptnet.models.postprocess import decode_detections
+from perceptnet.profiling import stage
 
 MODALITIES = ("fusion", "lidar_only", "camera_only")
 
@@ -158,8 +159,9 @@ class PerceptNet:
             num_dir_bins=self.cfg.num_dir_bins, rotated_nms=self.rotated_nms,
             class_agnostic=self.class_agnostic_nms,
         )
-        det["class_probs"] = torch.sigmoid(cls[det["anchor_idx"]])
-        det["features"] = gather_bev_features(out["bev_features"], det["boxes"], self.cfg)
+        with stage("gather"):
+            det["class_probs"] = torch.sigmoid(cls[det["anchor_idx"]])
+            det["features"] = gather_bev_features(out["bev_features"], det["boxes"], self.cfg)
         det["bev_features"] = out["bev_features"]       # for extra boxes (training jitter)
         return det
 
@@ -174,19 +176,22 @@ class PerceptNet:
         """
         if image_shape is None:
             image_shape = tuple(torch.as_tensor(image).shape[-2:])
-        fpn = self.camera.features_from_tensor(image)
+        with stage("camera"):
+            fpn = self.camera.features_from_tensor(image)
         fmap = fpn[self.fpn_level]
-        rois, valid = boxes_lidar_to_image_rois(boxes.detach().cpu().numpy(), calib, image_shape)
-        roi_size = self.fusion.roi_size if self.fusion is not None else 7
-        feats = roi_align_features(fmap, torch.as_tensor(rois), output_size=roi_size,
-                                   spatial_scale=1.0 / self.fpn_stride)
-        return feats, torch.as_tensor(valid, device=feats.device)
+        with stage("roi"):
+            rois, valid = boxes_lidar_to_image_rois(boxes.detach().cpu().numpy(), calib, image_shape)
+            roi_size = self.fusion.roi_size if self.fusion is not None else 7
+            feats = roi_align_features(fmap, torch.as_tensor(rois), output_size=roi_size,
+                                       spatial_scale=1.0 / self.fpn_stride)
+            return feats, torch.as_tensor(valid, device=feats.device)
 
     def refine(self, proposals: dict, roi_feats=None, image_valid=None) -> dict:
         """Run the fusion head (with gradients if enabled by the caller)."""
         camera_available = roi_feats is not None
-        return self.fusion(proposals["features"], roi_feats, camera_available=camera_available,
-                           image_valid=image_valid)
+        with stage("head"):
+            return self.fusion(proposals["features"], roi_feats, camera_available=camera_available,
+                               image_valid=image_valid)
 
     def decode_refined(self, proposals: dict, fused: dict, score_fusion: Optional[str] = None) -> dict:
         """Apply the head's re-scoring (see ``score_fusion``) and box residuals."""
@@ -253,9 +258,11 @@ class PerceptNet:
         camera_ready = self.camera is not None and image is not None and calib is not None
         no_lidar = points is None or len(points) == 0
         if modality == "camera_only" or (modality == "fusion" and no_lidar and camera_ready):
-            return self.camera_only(image, calib)
+            with stage("camera_only"):
+                return self.camera_only(image, calib)
 
-        proposals = self.propose(points)
+        with stage("propose"):
+            proposals = self.propose(points)
         if modality == "lidar_only" or self.fusion is None:
             return {"boxes": proposals["boxes"], "scores": proposals["scores"],
                     "labels": proposals["labels"], "modality": "lidar_only",
@@ -263,10 +270,12 @@ class PerceptNet:
 
         camera_used = self.camera is not None and image is not None and calib is not None
         roi_feats = valid = None
-        if camera_used and len(proposals["boxes"]) > 0:
-            roi_feats, valid = self.image_features(image, calib, proposals["boxes"], image_shape)
-        fused = self.refine(proposals, roi_feats, valid)
-        out = self.decode_refined(proposals, fused)
+        with stage("fusion"):
+            if camera_used and len(proposals["boxes"]) > 0:
+                roi_feats, valid = self.image_features(image, calib, proposals["boxes"], image_shape)
+            fused = self.refine(proposals, roi_feats, valid)
+            with stage("refine_decode"):
+                out = self.decode_refined(proposals, fused)
         out.update({"modality": "fusion", "camera_used": camera_used, "proposals": proposals,
                     "cls_logits": fused["cls_logits"], "box_refine": fused["box_refine"]})
         return out

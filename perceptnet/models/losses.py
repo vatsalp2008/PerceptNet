@@ -69,32 +69,58 @@ class PointPillarsLoss(torch.nn.Module):
     """
 
     def __init__(self, num_classes: int = 3, cls_weight: float = 1.0,
-                 box_weight: float = 2.0, dir_weight: float = 0.2, sin_difference: bool = True):
+                 box_weight: float = 2.0, dir_weight: float = 0.2, sin_difference: bool = True,
+                 normalize: str = "batch"):
         super().__init__()
+        if normalize not in ("batch", "frame"):
+            raise ValueError(f"normalize must be 'batch' or 'frame', got {normalize!r}")
         self.num_classes = num_classes
         self.cls_weight = cls_weight
         self.box_weight = box_weight
         self.dir_weight = dir_weight
         self.sin_difference = sin_difference
+        # "batch": sums divided by the positives of the whole batch (the first models).
+        # "frame": each frame's sums divided by its own positives, then averaged over frames
+        # (OpenPCDet), so a frame with few objects weighs as much as a crowded one.
+        self.normalize = normalize
 
-    def forward(self, cls_preds, box_preds, dir_preds, cls_targets, box_targets, dir_targets) -> dict:
+    def forward(self, cls_preds, box_preds, dir_preds, cls_targets, box_targets, dir_targets,
+                batch_size: int = 1) -> dict:
         positives = cls_targets >= 0
         valid = cls_targets > -2          # -2 reserved for "ignore"
-        num_pos = positives.sum().clamp(min=1).float()
+        if self.normalize == "frame":
+            # anchors are flattened frame by frame: weight each anchor by 1 / its frame's positives
+            per_frame = positives.reshape(batch_size, -1)
+            norm = per_frame.sum(1, keepdim=True).clamp(min=1).float()
+            weight = (1.0 / norm).expand_as(per_frame).reshape(-1)
+            scale = 1.0 / batch_size
+        else:
+            weight = None
+            scale = 1.0 / positives.sum().clamp(min=1).float()
 
         # classification: one-hot over valid anchors (background = all-zero row)
         cls_onehot = torch.zeros_like(cls_preds)
         pos_idx = positives.nonzero(as_tuple=True)[0]
         cls_onehot[pos_idx, cls_targets[pos_idx]] = 1.0
-        cls_loss = sigmoid_focal_loss(cls_preds[valid], cls_onehot[valid], reduction="sum") / num_pos
+        if weight is None:
+            cls_loss = sigmoid_focal_loss(cls_preds[valid], cls_onehot[valid], reduction="sum") * scale
+        else:
+            per_anchor = sigmoid_focal_loss(cls_preds[valid], cls_onehot[valid], reduction="none").sum(1)
+            cls_loss = (per_anchor * weight[valid]).sum() * scale
 
         # box + direction only on positives
         if positives.any():
             bp, bt = box_preds[positives], box_targets[positives]
             if self.sin_difference:
                 bp, bt = add_sin_difference(bp, bt)
-            box_loss = smooth_l1_loss(bp, bt, reduction="sum") / num_pos
-            dir_loss = F.cross_entropy(dir_preds[positives], dir_targets[positives])
+            if weight is None:
+                box_loss = smooth_l1_loss(bp, bt, reduction="sum") * scale
+                dir_loss = F.cross_entropy(dir_preds[positives], dir_targets[positives])
+            else:
+                w = weight[positives]
+                box_loss = (smooth_l1_loss(bp, bt, reduction="none").sum(1) * w).sum() * scale
+                dir_loss = (F.cross_entropy(dir_preds[positives], dir_targets[positives], reduction="none")
+                            * w).sum() * scale
         else:
             box_loss = box_preds.sum() * 0.0
             dir_loss = dir_preds.sum() * 0.0

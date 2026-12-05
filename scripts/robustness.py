@@ -28,7 +28,8 @@ sys.path.insert(0, str(REPO))
 from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
 from perceptnet.evaluation.robustness_study import default_scenarios, format_robustness_table, run_robustness_study  # noqa: E402
 from perceptnet.models.builder import build_perceptnet  # noqa: E402
-from perceptnet.utils import get_device  # noqa: E402
+from perceptnet.evaluation.protocol import check_val_use  # noqa: E402
+from perceptnet.utils import apply_overrides, get_device  # noqa: E402
 
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
 FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
@@ -47,10 +48,16 @@ def main(argv=None):
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
+    p.add_argument("--split", default=None, help="split name/file (default: dataset.val_split)")
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="LiDAR config overrides")
+    p.add_argument("--set-fusion", nargs="*", default=[], metavar="KEY=VALUE", help="fusion config overrides")
+    p.add_argument("--final", action="store_true",
+                   help="allow scoring val frames: a final model's one evaluation, logged (ADR-009)")
+    p.add_argument("--reason", default=None, help="with --final: why val is used (goes into the val ledger)")
     args = p.parse_args(argv)
 
-    lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
-    fcfg = yaml.safe_load(Path(args.fusion_config).read_text())
+    lcfg = apply_overrides(yaml.safe_load(Path(args.lidar_config).read_text()), args.set)
+    fcfg = apply_overrides(yaml.safe_load(Path(args.fusion_config).read_text()), args.set_fusion)
     device = get_device(args.device)
     classes = tuple(lcfg["dataset"]["classes"])
     seed = fcfg.get("robustness", {}).get("seed", 0)
@@ -60,9 +67,13 @@ def main(argv=None):
     if args.smoke:
         root, ids, overrides = str(FIXTURE), None, {"pc_range": FIXTURE_PC_RANGE}
     else:
-        root, ids, overrides = args.data_root or lcfg["dataset"]["root"], read_split(lcfg["dataset"]["val_split"]), {}
+        split = args.split or lcfg["dataset"]["val_split"]
+        root, ids, overrides = args.data_root or lcfg["dataset"]["root"], read_split(split), {}
         if args.max_frames and args.max_frames < len(ids):
             ids = [ids[i] for i in np.linspace(0, len(ids) - 1, args.max_frames).round().astype(int)]
+        check_val_use(ids, args.final, args.reason, "robustness", REPO,
+                      {"split": split, "lidar_checkpoint": args.lidar_checkpoint,
+                       "fusion_checkpoint": args.fusion_checkpoint, "overrides": args.set + args.set_fusion})
     if args.lidar_checkpoint is None:
         print("[warn] no LiDAR checkpoint - untrained model, numbers are ~0 (harness check only)")
 

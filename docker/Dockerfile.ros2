@@ -6,8 +6,9 @@
 # host), headless OpenCV, ultralytics. open3d (desktop visualization) is left out.
 # Build from the repo root:
 #   docker build -f docker/Dockerfile.ros2 -t perceptnet:ros2 .
-# Run node + KITTI player on the fixture:
-#   docker run --rm perceptnet:ros2 bash -lc \
+# Run node + KITTI player on the fixture, with the released weights (`make weights`) mounted
+# where configs/ros2.yaml expects them (`make ros2-run` does this):
+#   docker run --rm -v $PWD/checkpoints:/workspace/perceptnet_src/checkpoints:ro perceptnet:ros2 bash -lc \
 #     "ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
 FROM ros:humble-perception
 
@@ -21,11 +22,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir --index-url ${TORCH_INDEX} torch torchvision && \
     pip install --no-cache-dir "numpy>=1.24,<2.0" "scipy>=1.11,<1.13" "opencv-python-headless>=4.8,<4.11" \
-        "ultralytics>=8.1,<8.3" "pyyaml>=6.0" pillow transforms3d
+        "ultralytics>=8.1,<8.3" "pyyaml>=6.0" pillow transforms3d "threadpoolctl>=3.1"
 
 COPY . /workspace/perceptnet_src
 RUN pip install --no-cache-dir --no-deps -e /workspace/perceptnet_src
 
 RUN echo "source /opt/ros/humble/setup.bash" >> /root/.bashrc
 ENV PYTHONUNBUFFERED=1
+# one BLAS thread: a full-size OpenBLAS pool starves PyTorch's on the same cores (plan P1)
+ENV OPENBLAS_NUM_THREADS=1
 CMD ["bash", "-lc", "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py"]

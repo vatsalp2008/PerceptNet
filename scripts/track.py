@@ -14,6 +14,12 @@ sAMOTA / AMOTA / AMOTP plus MOTA, MOTP, IDS, FRAG at the best track-score thresh
 Every image frame is evaluated; frames without a Velodyne scan get no detections.
 ``--save-dir`` writes KITTI tracking-format results (``<seq>.txt``) for AB3DMOT's
 own ``evaluate.py``.
+
+``--profile`` takes per-class tracker settings from ``configs/tracking.yaml`` (default: the
+spec's, also given by ``--track-iou`` / ``--max-age`` / ``--min-hits``). ``--det-cache DIR``
+stores each sequence's detections the first time and reuses them afterwards, so tracker
+settings can be compared without the GPU (``scripts/tune_tracker.py``). ``--seqs`` takes
+sequence ids, ``val`` (AB3DMOT's, the default) or ``tune`` (the other ten, ADR-009).
 """
 
 from __future__ import annotations
@@ -29,19 +35,32 @@ import yaml
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from perceptnet.data.kitti_tracking import AB3DMOT_VAL_SEQS, KittiTrackingSequence  # noqa: E402
+from perceptnet.data.kitti_tracking import AB3DMOT_VAL_SEQS, TUNING_SEQS, KittiTrackingSequence  # noqa: E402
 from perceptnet.evaluation.kitti_mot import eval_kitti_mot, format_mot_table, write_kitti_tracking_file  # noqa: E402
 from perceptnet.models.fusion import boxes_lidar_to_image_rois  # noqa: E402
-from perceptnet.tracking.tracker import Tracker  # noqa: E402
+from perceptnet.tracking.tracker import Tracker, TrackerConfig, load_tracking_profile  # noqa: E402
 
 CLASSES = ("Car", "Pedestrian", "Cyclist")
 ID_STRIDE = 100000          # track ids are per class; offset them to keep them unique per frame
 
 
+SEQ_SETS = {"val": AB3DMOT_VAL_SEQS, "tune": TUNING_SEQS}
+
+
+def expand_seqs(names) -> list:
+    """Sequence ids from ids and set names (``val``, ``tune``)."""
+    out = []
+    for n in names:
+        out += list(SEQ_SETS.get(n, [n]))
+    return out
+
+
 def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, ego_motion: bool = True) -> list:
     """Track one sequence; returns per-frame tracker output (all classes) in the
-    format :func:`eval_kitti_mot` takes: ``ids, types, bbox, boxes, scores``."""
-    trackers = {c: Tracker(**tracker_kwargs) for c in classes}
+    format :func:`eval_kitti_mot` takes: ``ids, types, bbox, boxes, scores``. ``tracker_kwargs``:
+    :class:`Tracker` arguments for every class, or ``{class: TrackerConfig}``."""
+    trackers = {c: Tracker(config=tracker_kwargs[c]) if isinstance(tracker_kwargs.get(c), TrackerConfig)
+                else Tracker(**tracker_kwargs) for c in classes}
     shape = seq.image_shape()
     frames, prev = [], None
     for frame in seq.frames:
@@ -68,7 +87,7 @@ def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, eg
 def main(argv=None):
     p = argparse.ArgumentParser(description="KITTI tracking with AB3DMOT")
     p.add_argument("--root", default="data/kitti_tracking")
-    p.add_argument("--seqs", nargs="+", default=list(AB3DMOT_VAL_SEQS))
+    p.add_argument("--seqs", nargs="+", default=["val"], help="sequence ids, 'val' or 'tune'")
     p.add_argument("--classes", nargs="+", default=list(CLASSES))
     p.add_argument("--lidar-config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
     p.add_argument("--fusion-config", default=str(REPO / "configs" / "fusion.yaml"))
@@ -79,6 +98,10 @@ def main(argv=None):
     p.add_argument("--track-iou", type=float, default=0.1, help="tracker association gate (3D IoU)")
     p.add_argument("--max-age", type=int, default=3)
     p.add_argument("--min-hits", type=int, default=1)
+    p.add_argument("--profile", default=None, help="per-class settings from --tracking-config (e.g. spec, tuned)")
+    p.add_argument("--tracking-config", default=str(REPO / "configs" / "tracking.yaml"))
+    p.add_argument("--det-cache", default=None,
+                   help="directory of cached detections per sequence: written when missing, read otherwise")
     p.add_argument("--eval-iou", type=float, default=0.25, help="3D IoU for a GT-track match (AB3DMOT: 0.25)")
     p.add_argument("--no-ego-motion", action="store_true", help="track in the sensor frame (no OXTS compensation)")
     p.add_argument("--oracle", action="store_true", help="use GT boxes as detections")
@@ -87,6 +110,8 @@ def main(argv=None):
     p.add_argument("--device", default="auto")
     args = p.parse_args(argv)
     classes = tuple(args.classes)
+    args.seqs = expand_seqs(args.seqs)
+    model_detect = None
 
     if args.oracle:
         def detect(seq, frame):
@@ -121,12 +146,20 @@ def main(argv=None):
             return {"boxes": out["boxes"].cpu().numpy()[keep], "scores": out["scores"].cpu().numpy()[keep],
                     "names": names[out["labels"].cpu().numpy()[keep]]}
 
-    tracker_kwargs = {"iou_threshold": args.track_iou, "max_age": args.max_age, "min_hits": args.min_hits}
+        model_detect = detect
+
+    if args.profile:
+        tracker_kwargs = load_tracking_profile(args.tracking_config, args.profile, classes)
+    else:
+        tracker_kwargs = {"iou_threshold": args.track_iou, "max_age": args.max_age, "min_hits": args.min_hits}
     gt_seqs, trk_seqs, ego_used = [], [], []
     for s in args.seqs:
         seq = KittiTrackingSequence(args.root, s)
         ego = not args.no_ego_motion and seq.poses is not None
-        frames = run_sequence(seq, detect, classes, tracker_kwargs, ego_motion=ego)
+        seq_detect = detect
+        if args.det_cache and not args.oracle:
+            seq_detect = cached_detections(Path(args.det_cache) / f"{seq.seq}.npz", seq, model_detect, classes)
+        frames = run_sequence(seq, seq_detect, classes, tracker_kwargs, ego_motion=ego)
         gt_seqs.append([seq.annotations(f) for f in seq.frames])
         trk_seqs.append(frames)
         ego_used.append(ego)
@@ -145,8 +178,35 @@ def main(argv=None):
         "detector": None if args.oracle else {"lidar_checkpoint": args.lidar_checkpoint,
                                               "fusion_checkpoint": args.fusion_checkpoint,
                                               "score_threshold": args.score_threshold},
-        "tracker": tracker_kwargs, "summary": summary}, indent=2))
+        "tracker": ({c: cfg.to_dict() for c, cfg in tracker_kwargs.items()} if args.profile else tracker_kwargs),
+        "tracking_profile": args.profile, "summary": summary}, indent=2))
     print(f"wrote {out}")
+
+
+def cached_detections(path: Path, seq: KittiTrackingSequence, detect, classes):
+    """A ``detect(seq, frame)`` that reads ``path`` (one sequence's detections: boxes, scores,
+    class names and frame per detection), running ``detect`` once to write it when missing."""
+    if not path.exists():
+        if detect is None:
+            raise FileNotFoundError(f"{path} missing and no detector to fill it")
+        rows = [(f, detect(seq, f)) for f in seq.frames if seq.has_points(f)]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            path, frame=np.concatenate([np.full(len(d["scores"]), f) for f, d in rows] or [np.zeros(0, int)]),
+            boxes=np.concatenate([d["boxes"] for _, d in rows] or [np.zeros((0, 7))]).reshape(-1, 7),
+            scores=np.concatenate([d["scores"] for _, d in rows] or [np.zeros(0)]),
+            names=np.concatenate([np.asarray(d["names"], dtype="U16") for _, d in rows] or [np.zeros(0, "U16")]))
+    data = np.load(path)
+    by_frame = {}
+    for i, f in enumerate(data["frame"]):
+        by_frame.setdefault(int(f), []).append(i)
+
+    def detect_cached(seq_, frame):
+        idx = np.asarray(by_frame.get(int(frame), []), dtype=int)
+        return {"boxes": data["boxes"][idx].reshape(-1, 7), "scores": data["scores"][idx],
+                "names": data["names"][idx].astype(object)}
+
+    return detect_cached
 
 
 if __name__ == "__main__":

@@ -13,19 +13,71 @@ Per frame:
   3. **Update** matched tracks; spawn new tracks for unmatched detections; age
      unmatched tracks and delete them once ``time_since_update`` exceeds ``max_age``.
 
+:class:`TrackerConfig` holds the settings, one per class. Its defaults are the spec's tracker
+(``configs/tracking.yaml``, profile ``spec``). Four options exist for tuning (plan A4), and
+each is off by default:
+
+* **coasting:** report a track for ``coast_frames`` frames after a miss, at its predicted box
+  and with its score decayed by ``coast_decay`` per missed frame. AB3DMOT reports such tracks
+  too; the spec's tracker reports only tracks updated in the current frame.
+* **two-stage association** (``score_high``): detections scoring at least ``score_high`` are
+  matched first; the rest can only extend tracks left unmatched and never start new ones.
+* **Kalman noise** from the config (``p0``, ``q``, ``r``).
+* **min_hits:** a track is reported only once it has this many hits.
+
 Box format everywhere is the canonical ``[x, y, z, dx, dy, dz, heading]``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Sequence
 
 import numpy as np
 
 from perceptnet.geometry.iou import iou_3d
 from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
+
+
+@dataclass
+class TrackerConfig:
+    """Settings of one class's tracker (see the module docstring); the defaults are the spec's."""
+
+    iou_threshold: float = 0.1          # minimum 3D IoU of a detection-track match
+    max_age: int = 3                    # delete a track once time_since_update exceeds this
+    min_hits: int = 1                   # report a track once it has this many hits
+    coast_frames: int = 0               # report unmatched tracks for this many frames (0 = never)
+    coast_decay: float = 0.5            # score multiplier per missed frame while coasting
+    score_high: Optional[float] = None  # two-stage association threshold (None = one stage)
+    p0: Optional[Sequence[float]] = None   # initial state variance, 10 values (None = spec's)
+    q: Optional[Sequence[float]] = None    # process noise variance, 10 values
+    r: Optional[Sequence[float]] = None    # measurement noise variance, 7 values
+
+    @classmethod
+    def from_dict(cls, d: Optional[dict]) -> "TrackerConfig":
+        known = {f.name for f in fields(cls)}
+        unknown = set(d or {}) - known
+        if unknown:
+            raise KeyError(f"unknown tracker settings {sorted(unknown)}")
+        return cls(**(d or {}))
+
+    def to_dict(self) -> dict:
+        return {k: (list(v) if isinstance(v, (tuple, np.ndarray)) else v) for k, v in asdict(self).items()}
+
+
+def load_tracking_profile(path, profile: str, classes: Sequence[str]) -> Dict[str, TrackerConfig]:
+    """``{class: TrackerConfig}`` of ``profile`` in a ``configs/tracking.yaml``-style file: its
+    ``default`` settings, overridden per class."""
+    import yaml
+
+    profiles = yaml.safe_load(Path(path).read_text())["profiles"]
+    if profile not in profiles:
+        raise KeyError(f"no tracking profile {profile!r} in {path} (have {sorted(profiles)})")
+    prof = profiles[profile] or {}
+    base = prof.get("default") or {}
+    return {c: TrackerConfig.from_dict({**base, **((prof.get("classes") or {}).get(c) or {})}) for c in classes}
 
 
 @dataclass
@@ -56,8 +108,17 @@ class Track:
     _last_prediction: Optional[np.ndarray] = field(default=None, repr=False)
 
     @classmethod
-    def from_detection(cls, box: np.ndarray, score: float, label: int, track_id: int) -> "Track":
-        return cls(kf=KalmanFilter3D(box), id=track_id, label=int(label), score=float(score))
+    def from_detection(cls, box: np.ndarray, score: float, label: int, track_id: int,
+                       config: Optional[TrackerConfig] = None) -> "Track":
+        kf = KalmanFilter3D(box)
+        if config is not None:
+            if config.p0 is not None:
+                kf.P = np.diag(np.asarray(config.p0, dtype=np.float64))
+            if config.q is not None:
+                kf.Q = np.diag(np.asarray(config.q, dtype=np.float64))
+            if config.r is not None:
+                kf.R = np.diag(np.asarray(config.r, dtype=np.float64))
+        return cls(kf=kf, id=track_id, label=int(label), score=float(score))
 
     def predict(self) -> np.ndarray:
         self._last_prediction = self.kf.predict()
@@ -72,12 +133,12 @@ class Track:
         self.score = float(score)
         self.label = int(label)
 
-    def to_state(self) -> TrackState:
+    def to_state(self, score: Optional[float] = None) -> TrackState:
         return TrackState(
             id=self.id,
             box=self.kf.box,
             velocity=self.kf.velocity,
-            score=self.score,
+            score=self.score if score is None else float(score),
             label=self.label,
             age=self.age,
             hits=self.hits,
@@ -95,13 +156,15 @@ class Tracker:
             exists and is matched before then). Set 0 to report immediately.
         id_source: optional iterator of track ids, shared by several trackers (one per
             class) so ids stay unique across them.
+        config: a :class:`TrackerConfig`; when given it replaces the three settings above.
     """
 
     def __init__(self, iou_threshold: float = 0.1, max_age: int = 3, min_hits: int = 1,
-                 id_source: Optional[Iterator[int]] = None):
-        self.iou_threshold = iou_threshold
-        self.max_age = max_age
-        self.min_hits = min_hits
+                 id_source: Optional[Iterator[int]] = None, config: Optional[TrackerConfig] = None):
+        self.config = config or TrackerConfig(iou_threshold=iou_threshold, max_age=max_age, min_hits=min_hits)
+        self.iou_threshold = self.config.iou_threshold
+        self.max_age = self.config.max_age
+        self.min_hits = self.config.min_hits
         self.tracks: List[Track] = []
         self._next_id = 0
         self._id_source = id_source          # e.g. one itertools.count() shared by per-class trackers
@@ -151,12 +214,23 @@ class Tracker:
                 t.kf.transform(ego_transform)
         predicted = np.array([t.predict() for t in self.tracks]).reshape(-1, 7)
 
-        # 2. associate
+        # 2. associate: all detections at once, or high-score detections first and the rest
+        # only to the tracks left over (they never start a track)
+        cfg = self.config
         if n and len(self.tracks):
             iou = iou_3d(boxes, predicted)
         else:
             iou = np.zeros((n, len(self.tracks)))
-        matches, unmatched_det, unmatched_trk = associate(iou, self.iou_threshold)
+        if cfg.score_high is None:
+            matches, unmatched_det, _ = associate(iou, self.iou_threshold)
+        else:
+            high = np.nonzero(scores >= cfg.score_high)[0]
+            low = np.nonzero(scores < cfg.score_high)[0]
+            m1, u1, ut = associate(iou[high], self.iou_threshold)
+            matches = [(int(high[d]), t) for d, t in m1]
+            m2, _, _ = associate(iou[low][:, ut], self.iou_threshold)
+            matches += [(int(low[d]), ut[t]) for d, t in m2]
+            unmatched_det = [int(high[d]) for d in u1]
 
         # 3a. update matched
         for d, t in matches:
@@ -165,19 +239,22 @@ class Tracker:
         # 3b. spawn tracks for unmatched detections
         for d in unmatched_det:
             self.tracks.append(
-                Track.from_detection(boxes[d], scores[d], labels[d], self._new_id())
+                Track.from_detection(boxes[d], scores[d], labels[d], self._new_id(), cfg)
             )
 
         # 3c. cull stale tracks
         self.tracks = [t for t in self.tracks if t.time_since_update <= self.max_age]
 
-        # 4. report
+        # 4. report: tracks updated now, and with coasting those missed for up to coast_frames
         reported: List[TrackState] = []
+        warming = self.frame_count <= self.min_hits
         for t in self.tracks:
-            fresh = t.time_since_update == 0
-            warming = self.frame_count <= self.min_hits
-            if fresh and (t.hits >= self.min_hits or warming):
+            if not (t.hits >= self.min_hits or warming):
+                continue
+            if t.time_since_update == 0:
                 reported.append(t.to_state())
+            elif t.time_since_update <= cfg.coast_frames:
+                reported.append(t.to_state(t.score * cfg.coast_decay ** t.time_since_update))
         return reported
 
     @property

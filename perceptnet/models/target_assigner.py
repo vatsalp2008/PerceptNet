@@ -147,6 +147,8 @@ class AnchorTargetAssigner:
         gt_boxes: torch.Tensor,
         gt_labels: torch.Tensor,
         anchor_classes: Optional[torch.Tensor] = None,
+        ignore_boxes: Optional[torch.Tensor] = None,
+        ignore_labels: Optional[torch.Tensor] = None,
     ) -> dict:
         """Args:
             anchors: ``(A, 7)``.
@@ -155,6 +157,10 @@ class AnchorTargetAssigner:
             anchor_classes: optional ``(A,)`` class id of each anchor. When given,
                 anchors are matched only to GT boxes of their own class, with that
                 class's thresholds.
+            ignore_boxes / ignore_labels: objects that are there but should not be learned
+                from (e.g. thinned below their minimum points by point dropout): background
+                anchors overlapping one (IoU at least the class's negative threshold) are
+                ignored instead of trained as background.
 
         Returns dict of ``cls_targets (A,)`` (-1 background, >=0 class; -2 ignore),
         ``box_targets (A, 7)``, ``dir_targets (A,)``, ``reg_mask (A,)`` bool.
@@ -167,6 +173,7 @@ class AnchorTargetAssigner:
         gt_boxes = torch.as_tensor(gt_boxes, dtype=torch.float32).reshape(-1, 7)
         gt_labels = torch.as_tensor(gt_labels, dtype=torch.long).reshape(-1)
         if len(gt_boxes) == 0:
+            self._ignore_regions(anchors, cls_targets, ignore_boxes, ignore_labels, anchor_classes)
             return {"cls_targets": cls_targets, "box_targets": box_targets,
                     "dir_targets": dir_targets, "reg_mask": cls_targets >= 0}
 
@@ -200,5 +207,27 @@ class AnchorTargetAssigner:
             box_targets[pos_idx] = encode_box_residuals(gt_boxes[m], anchors[pos_idx].float().cpu())
             dir_targets[pos_idx] = direction_targets(gt_boxes[m][:, 6], self.dir_offset, self.num_dir_bins)
 
+        self._ignore_regions(anchors, cls_targets, ignore_boxes, ignore_labels, anchor_classes)
         return {"cls_targets": cls_targets, "box_targets": box_targets,
                 "dir_targets": dir_targets, "reg_mask": torch.from_numpy(positive)}
+
+    def _ignore_regions(self, anchors, cls_targets, ignore_boxes, ignore_labels, anchor_classes) -> None:
+        """Mark background anchors that overlap an ignored object as ignore (-2), in place."""
+        if ignore_boxes is None or len(ignore_boxes) == 0:
+            return
+        ib = torch.as_tensor(ignore_boxes, dtype=torch.float32).reshape(-1, 7).numpy()
+        il = torch.as_tensor(ignore_labels, dtype=torch.long).reshape(-1).numpy()
+        anchors_np = torch.as_tensor(anchors).detach().cpu().numpy()
+        background = (cls_targets == -1).numpy()
+        if anchor_classes is None:
+            groups = [(np.arange(len(anchors_np)), np.arange(len(ib)), None)]
+        else:
+            ac = torch.as_tensor(anchor_classes).cpu().numpy()
+            groups = [(np.nonzero(ac == c)[0], np.nonzero(il == c)[0], int(c)) for c in np.unique(il)]
+        for a_idx, i_idx, cls in groups:
+            if len(a_idx) == 0 or len(i_idx) == 0:
+                continue
+            _, neg_iou = self._thresholds(cls)
+            hit = _bev_iou_near(anchors_np[a_idx], ib[i_idx], self.iou_mode).max(axis=1) >= neg_iou
+            sel = a_idx[hit & background[a_idx]]
+            cls_targets[torch.from_numpy(sel)] = -2

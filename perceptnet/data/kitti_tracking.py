@@ -35,6 +35,8 @@ from perceptnet.data.kitti_dataset import KittiLabel, load_velodyne, read_image_
 EARTH_RADIUS = 6378137.0
 
 AB3DMOT_VAL_SEQS = ("0001", "0006", "0008", "0010", "0012", "0013", "0014", "0015", "0016", "0018", "0019")
+# the other ten training sequences: tracker settings are tuned on these, never on the val ones (ADR-009)
+TUNING_SEQS = ("0000", "0002", "0003", "0004", "0005", "0007", "0009", "0011", "0017", "0020")
 
 
 def load_tracking_calib(path) -> Calibration:

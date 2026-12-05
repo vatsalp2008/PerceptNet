@@ -33,7 +33,7 @@ uv pip install "numpy>=1.24,<2.0" "scipy>=1.11,<1.13" "opencv-python-headless>=4
     "matplotlib>=3.7" "mlflow>=2.10,<3.0" pillow pytest
 # TensorRT for the Module 6 benchmark (pip wheels bundle the libraries; CUDA 12 build).
 # INT8 for strongly typed TensorRT (>= 11) goes through NVIDIA ModelOpt (explicit Q/DQ).
-uv pip install tensorrt-cu12 "nvidia-modelopt[onnx]" || \
+uv pip install "tensorrt-cu12==11.5.0.63" "nvidia-modelopt[onnx]==0.48.0" || \
     echo "[warn] TensorRT / ModelOpt install failed - benchmark falls back to PyTorch only"
 uv pip install --no-deps -e "$REPO"
 

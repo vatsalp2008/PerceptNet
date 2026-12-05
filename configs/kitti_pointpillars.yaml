@@ -29,6 +29,7 @@ model:
   pfn_mask_after_relu: false
   norm_eps: 0.001
   norm_momentum: 0.01
+  pfn_batch_norm: frame       # "batch": PFN BatchNorm over the whole batch, as OpenPCDet (ADR-002)
 
 # Class-aware matching: anchors only compete for boxes of their own class.
 assigner:
@@ -43,6 +44,7 @@ loss:
   box_weight: 2.0
   dir_weight: 0.2
   sin_difference: true
+  normalize: batch            # "frame": each frame's loss over its own positives, as OpenPCDet
 
 augmentation:
   flip_prob: 0.5
@@ -53,12 +55,21 @@ augmentation:
   # dropped at test time cost LiDAR-only 9% of its mAP instead of 21%, for ~0.4 mAP on clean scans.
   point_dropout_prob: 0.5
   point_dropout_max: 0.6
+  shuffle_points: false                  # shuffle the cloud after augmenting, as OpenPCDet
+  point_dropout_safe: false              # objects thinned below min_points become ignore regions
+  beam_sim:                              # thin scans to fewer laser rings, like a 32-beam LiDAR (plan A5)
+    prob: 0.0                            # share of training frames thinned (0 = off); GT DB needs rings
+    modes: [rings_1_of_2, rings_1_of_2_points_1_of_2, rings_1_of_3]
   gt_sampling:                           # spec: "GT sampling"; build with scripts/create_gt_database.py
     enabled: true
     db_info: kitti_dbinfos_train.pkl     # relative to dataset.root
     sample_groups: {Car: 15, Pedestrian: 15, Cyclist: 15}
     min_points: {Car: 5, Pedestrian: 5, Cyclist: 5}
     skip_difficulty: [-1]
+    limit_whole_scene: true              # false: always draw sample_groups candidates (OpenPCDet)
+    collision: keep_first                # drop_both: overlapping candidates all go (OpenPCDet)
+    use_road_plane: false                # stand pasted objects on the frame's road plane
+    road_planes: road_planes_lidar.npz   # scripts/estimate_road_planes.py, relative to dataset.root
 
 postprocess:
   score_threshold: 0.1

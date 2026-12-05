@@ -66,7 +66,8 @@ class PointPillarsTargetCollator:
     def __call__(self, batch: List[Dict]) -> Dict:
         self._ensure_anchors()
         targets = [
-            self.assigner.assign(self._anchors, s["boxes_3d"], s["labels"], self._anchor_classes)
+            self.assigner.assign(self._anchors, s["boxes_3d"], s["labels"], self._anchor_classes,
+                                 ignore_boxes=s.get("ignore_boxes"), ignore_labels=s.get("ignore_labels"))
             for s in batch
         ]
         return {
@@ -91,6 +92,7 @@ def lidar_training_step(model, batch: Dict, loss_fn, device) -> Dict[str, torch.
         batch["cls_targets"].reshape(-1).to(device, non_blocking=True),
         batch["box_targets"].reshape(-1, 7).to(device, non_blocking=True),
         batch["dir_targets"].reshape(-1).to(device, non_blocking=True),
+        batch_size=len(batch["points"]),
     )
 
 
@@ -134,6 +136,63 @@ def load_checkpoint(path, model, optimizer=None, scheduler=None, scaler=None, ma
     if scaler is not None and ckpt.get("scaler") is not None:
         scaler.load_state_dict(ckpt["scaler"])
     return ckpt
+
+
+def source_version(repo: Path) -> dict:
+    """The code a run used: ``git`` in a clone, else ``.sync_info.json`` that
+    ``cluster/explorer/sync.sh`` writes next to the synced tree (which has no ``.git``)."""
+    import json
+    import subprocess
+
+    try:
+        commit = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True,
+                                text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True,
+                                    text=True, check=True).stdout.strip())
+        return {"commit": commit, "dirty": dirty}
+    except (OSError, subprocess.CalledProcessError):
+        info = Path(repo) / ".sync_info.json"
+        return json.loads(info.read_text()) if info.exists() else {"commit": None, "dirty": None}
+
+
+def file_sha256(path) -> Optional[str]:
+    """SHA-256 of a file, None if there is no such file."""
+    from perceptnet import weights
+
+    return weights.file_sha256(path) if Path(path).is_file() else None
+
+
+def run_manifest(repo: Path, cfg_dict: dict, seed: int, splits: Dict[str, str], extra: Optional[dict] = None) -> dict:
+    """What a training run depends on, stored in its checkpoints and ``run.json`` (ADR-009):
+    code version, seed, a hash of the full config, and hashes of the split files used."""
+    import hashlib
+    import json
+
+    from perceptnet.data.kitti_dataset import SPLITS_DIR
+
+    def split_hash(name):
+        path = Path(name) if Path(name).is_file() else SPLITS_DIR / f"{name}.txt"
+        return file_sha256(path)
+
+    config_hash = hashlib.sha256(json.dumps(cfg_dict, sort_keys=True, default=str).encode()).hexdigest()
+    return {"code": source_version(repo), "seed": int(seed), "config_sha256": config_hash,
+            "splits": {role: {"name": str(name), "sha256": split_hash(name)} for role, name in splits.items()},
+            "torch": torch.__version__, **(extra or {})}
+
+
+def rng_state() -> dict:
+    state = {"torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: Optional[dict]) -> None:
+    if not state:
+        return
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available() and len(state["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(state["cuda"])
 
 
 def load_model_weights(path, model, map_location="cpu"):

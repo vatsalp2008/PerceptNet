@@ -25,5 +25,7 @@ COPY . /workspace/perceptnet_src
 RUN pip install --no-cache-dir --no-deps -e /workspace/perceptnet_src
 
 ENV PYTHONUNBUFFERED=1
+# one BLAS thread: a full-size OpenBLAS pool starves PyTorch's on the same cores (plan P1)
+ENV OPENBLAS_NUM_THREADS=1
 CMD ["python", "/workspace/perceptnet_src/scripts/train_lidar.py", "--config", \
      "/workspace/perceptnet_src/configs/kitti_pointpillars.yaml"]

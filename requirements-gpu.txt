@@ -7,8 +7,11 @@
 # Install:  pip install -r requirements-gpu.txt
 #   (and ensure core deps are present, EXCEPT swap onnxruntime -> onnxruntime-gpu below)
 
-# TensorRT engine build + INT8 calibration (Module 6).
-tensorrt==8.6.*
+# TensorRT engine build (Module 6): the version every measured number used (results/benchmark).
+# TensorRT >= 11 is strongly typed, so INT8 goes through NVIDIA ModelOpt (explicit Q/DQ).
+# Engines are specific to the TensorRT version and GPU: rebuild them with `make engines`.
+tensorrt-cu12==11.5.0.63
+nvidia-modelopt[onnx]==0.48.0
 
 # Host<->device memory + engine execution.
 pycuda

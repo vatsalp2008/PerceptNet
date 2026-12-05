@@ -244,8 +244,17 @@ def pointcloud2_to_xyzi(fields, point_step: int, data: bytes, is_bigendian: bool
     for req in ("x", "y", "z"):
         if req not in names:
             raise ValueError(f"PointCloud2 has no '{req}' field")
+    buf = data if isinstance(data, (bytes, bytearray, memoryview, array.array, np.ndarray)) else bytes(data)
+    layout = sorted(zip(offsets, names, formats))
+    if (int(point_step) == 16 and not is_bigendian and layout == [(0, "x", "<f4"), (4, "y", "<f4"),
+                                                                  (8, "z", "<f4"), (12, "intensity", "<f4")]):
+        # x, y, z, intensity as packed float32 (the KITTI player's layout): one view, no field copies
+        out = np.frombuffer(buf, dtype=np.float32).reshape(-1, 4)
+        if np.isfinite(out).all():                    # the usual case: one cheap check, then a copy
+            return out.copy()
+        return out[np.isfinite(out[:, :3]).all(axis=1)]
     dtype = np.dtype({"names": names, "formats": formats, "offsets": offsets, "itemsize": int(point_step)})
-    rec = np.frombuffer(bytes(data), dtype=dtype)
+    rec = np.frombuffer(buf, dtype=dtype)
     out = np.zeros((len(rec), 4), dtype=np.float32)
     for i, n in enumerate(("x", "y", "z", "intensity")):
         if n in names:

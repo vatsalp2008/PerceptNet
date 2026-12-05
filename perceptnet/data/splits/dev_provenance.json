@@ -1,0 +1,104 @@
+{
+  "description": "Held-out dev split of whole KITTI drives from the 3,712-frame train split (ADR-009); train_core = train minus dev. Selection balances the share of frames and of each class's objects against the target fraction.",
+  "generator": "scripts/make_dev_split.py",
+  "seed": 0,
+  "fraction": 0.2,
+  "tolerance": 0.02,
+  "restarts": 200,
+  "keys": [
+    "frames",
+    "Car",
+    "Pedestrian",
+    "Cyclist",
+    "mod_Pedestrian",
+    "mod_Cyclist"
+  ],
+  "weights": [
+    1.0,
+    1.0,
+    2.0,
+    3.0,
+    2.0,
+    3.0
+  ],
+  "min_counts": {
+    "mod_Pedestrian": 300,
+    "mod_Cyclist": 90
+  },
+  "inputs_sha256": {
+    "devkit mapping/train_mapping.txt": "ca9a80524adbfbebc3179987e70a8dab1488a88ba368e77715d561c901196a54",
+    "devkit mapping/train_rand.txt": "0976b8b4f876f538010a9690249b60c0766d852e23acd5e07b4c3e0bd70f305f",
+    "splits/train.txt": "b6417a1d9b18c8fdb085128e633d28ff321b7674a6d1b3841b8f43d865b281cb",
+    "splits/val.txt": "657ac4bcc1e156e5b106a4ca18e1f88e012787ea1d2b5d0adeea97fee903fa86"
+  },
+  "train": {
+    "frames": 3712,
+    "drives": 96
+  },
+  "dev": {
+    "frames": 740,
+    "drives": [
+      "2011_09_26_drive_0005_sync",
+      "2011_09_26_drive_0013_sync",
+      "2011_09_26_drive_0036_sync",
+      "2011_09_26_drive_0060_sync",
+      "2011_09_26_drive_0096_sync",
+      "2011_09_28_drive_0016_sync",
+      "2011_09_28_drive_0021_sync",
+      "2011_09_28_drive_0102_sync",
+      "2011_09_28_drive_0106_sync",
+      "2011_09_28_drive_0108_sync",
+      "2011_09_28_drive_0110_sync",
+      "2011_09_28_drive_0117_sync",
+      "2011_09_28_drive_0122_sync",
+      "2011_09_28_drive_0128_sync",
+      "2011_09_28_drive_0134_sync",
+      "2011_09_28_drive_0156_sync",
+      "2011_09_28_drive_0161_sync",
+      "2011_09_28_drive_0166_sync",
+      "2011_09_28_drive_0184_sync",
+      "2011_09_28_drive_0195_sync",
+      "2011_09_28_drive_0198_sync",
+      "2011_09_28_drive_0199_sync",
+      "2011_09_28_drive_0214_sync",
+      "2011_09_29_drive_0004_sync"
+    ],
+    "counts": {
+      "frames": 740,
+      "Car": 2953,
+      "Pedestrian": 441,
+      "Cyclist": 146,
+      "mod_Car": 1689,
+      "mod_Pedestrian": 367,
+      "mod_Cyclist": 109
+    },
+    "shares": {
+      "frames": 0.1994,
+      "Car": 0.2057,
+      "Pedestrian": 0.1998,
+      "Cyclist": 0.1989,
+      "mod_Pedestrian": 0.2005,
+      "mod_Cyclist": 0.1968
+    }
+  },
+  "train_core": {
+    "frames": 2972,
+    "drives": 72
+  },
+  "preferred_drives": {
+    "requested": [
+      "2011_09_26_drive_0005_sync",
+      "2011_09_26_drive_0011_sync",
+      "2011_09_26_drive_0013_sync",
+      "2011_09_26_drive_0015_sync",
+      "2011_09_26_drive_0036_sync",
+      "2011_09_26_drive_0059_sync",
+      "2011_09_28_drive_0043_sync"
+    ],
+    "included": [
+      "2011_09_26_drive_0005_sync",
+      "2011_09_26_drive_0013_sync",
+      "2011_09_26_drive_0036_sync"
+    ]
+  }
+}

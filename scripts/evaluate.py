@@ -26,9 +26,10 @@ sys.path.insert(0, str(REPO))
 
 from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
 from perceptnet.evaluation.kitti_eval import DIFFICULTIES, format_kitti_results  # noqa: E402
+from perceptnet.evaluation.protocol import check_val_use  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
 from perceptnet.models.builder import build_perceptnet  # noqa: E402
-from perceptnet.utils import get_device  # noqa: E402
+from perceptnet.utils import apply_overrides, get_device  # noqa: E402
 
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
 FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
@@ -81,10 +82,15 @@ def main(argv=None):
     p.add_argument("--smoke", action="store_true", help="fixture frames (untrained unless checkpoints given)")
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="LiDAR config overrides")
+    p.add_argument("--set-fusion", nargs="*", default=[], metavar="KEY=VALUE", help="fusion config overrides")
+    p.add_argument("--final", action="store_true",
+                   help="allow scoring val frames: a final model's one evaluation, logged (ADR-009)")
+    p.add_argument("--reason", default=None, help="with --final: why val is used (goes into the val ledger)")
     args = p.parse_args(argv)
 
-    lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
-    fcfg = yaml.safe_load(Path(args.fusion_config).read_text())
+    lcfg = apply_overrides(yaml.safe_load(Path(args.lidar_config).read_text()), args.set)
+    fcfg = apply_overrides(yaml.safe_load(Path(args.fusion_config).read_text()), args.set_fusion)
     if args.score_fusion:
         fcfg["fusion"]["score_fusion"] = args.score_fusion
     device = get_device(args.device)
@@ -107,6 +113,10 @@ def main(argv=None):
         overrides = {}
         if args.max_frames and args.max_frames < len(ids):
             ids = [ids[i] for i in np.linspace(0, len(ids) - 1, args.max_frames).round().astype(int)]
+        check_val_use(ids, args.final, args.reason, "evaluate", REPO,
+                      {"split": args.split or lcfg["dataset"]["val_split"], "modalities": modalities,
+                       "lidar_checkpoint": args.lidar_checkpoint, "fusion_checkpoint": args.fusion_checkpoint,
+                       "camera_weights": args.camera_weights, "overrides": args.set + args.set_fusion})
     if args.lidar_checkpoint is None:
         print("[warn] no LiDAR checkpoint - untrained model, AP will be ~0 (harness check only)")
 
@@ -138,7 +148,9 @@ def main(argv=None):
                                "iou_thresholds": min_overlaps,
                                "score_fusion": fcfg["fusion"].get("score_fusion", "geometric") if needs_fusion else None,
                                "summary": summary, "results": all_results,
-                               "checkpoints": {"lidar": args.lidar_checkpoint, "fusion": args.fusion_checkpoint}},
+                               "checkpoints": {"lidar": args.lidar_checkpoint, "fusion": args.fusion_checkpoint},
+                               "split": "fixture" if args.smoke else (args.split or lcfg["dataset"]["val_split"]),
+                               "overrides": {"lidar": args.set, "fusion": args.set_fusion}},
                               indent=2))
     print(f"\nwrote {out}")
 

@@ -28,6 +28,8 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 from perceptnet.data.calibration import Calibration, boxes_camera_to_lidar
+from perceptnet.data.gt_sampling import points_in_boxes, thinned_below
+from perceptnet.utils import sample_rng
 
 try:  # torch is required to use the Dataset, but importing this module must not need it
     import torch
@@ -134,8 +136,18 @@ class KITTIDataset(_TorchDataset):
         gt_sampler: optional callable ``(points, boxes, labels, avoid=...) -> (points,
             boxes, labels)`` applied before the global augmentations (GT-database
             sampling); ``avoid`` holds the boxes of labeled non-target objects (Van,
-            Truck, ...) so nothing is pasted over them.
+            Truck, ...) so nothing is pasted over them. Indexed with ``(epoch, index)``
+            pairs, the dataset also passes ``rng=`` (the sample's generator).
         augment_cfg: keyword arguments for :class:`AugmentationPipeline`.
+        seed: run seed. Indexed with ``(epoch, index)`` pairs (from :class:`EpochSampler`), a
+            sample's augmentation and pasted objects come from generators seeded by ``(seed,
+            epoch, frame number)`` (ADR-009), so they don't depend on workers or on resumes.
+            A plain integer index uses the components' own streams instead.
+        road_planes: frame id -> road plane ``(a, b, c)`` (:mod:`perceptnet.data.road_plane`),
+            passed to the GT sampler as ``plane=`` so pasted objects stand on this frame's road.
+        ignore_thinned: class name -> minimum points. Objects that point dropout thins below
+            their class's minimum stop being training targets and become ``ignore_boxes``, so
+            the detector is not taught to find a pedestrian from one or two points (ADR-006).
     """
 
     def __init__(
@@ -150,6 +162,10 @@ class KITTIDataset(_TorchDataset):
         load_image: bool = True,
         gt_sampler=None,
         augment_cfg: Optional[dict] = None,
+        seed: int = 0,
+        road_planes: Optional[Dict[str, np.ndarray]] = None,
+        ignore_thinned: Optional[Dict[str, int]] = None,
+        beam_sim: Optional[dict] = None,
     ):
         if not _HAS_TORCH:
             raise ImportError("KITTIDataset requires torch; install requirements.txt")
@@ -172,6 +188,13 @@ class KITTIDataset(_TorchDataset):
         self.load_image = load_image
         self.gt_sampler = gt_sampler if augment else None
         self.augment = augment
+        self.seed = int(seed)
+        self.road_planes = road_planes                # frame id -> (a, b, c), for GT sampling
+        self.ignore_thinned = ignore_thinned          # class -> min points ("PD-safe" point dropout)
+        # beam simulation (plan A5): {"prob", "modes"}; scans then carry their laser rings until thinned
+        self.beam_sim = beam_sim if augment and beam_sim and float(beam_sim.get("prob", 0)) > 0 else None
+        if self.beam_sim is not None and gt_sampler is not None and not getattr(gt_sampler, "rings", False):
+            raise ValueError("beam simulation needs a GT sampler with rings (GTSampler(rings=True))")
         self._augmenter = None
         if augment:
             from perceptnet.data.augmentation import AugmentationPipeline
@@ -215,6 +238,30 @@ class KITTIDataset(_TorchDataset):
             _, _, mask = calib.project_lidar_to_image(points[:, :3], image_shape)
             points = points[mask]
         return points
+
+    def get_points_with_rings(self, frame_id: str, calib: Optional[Calibration] = None,
+                              image_shape: Optional[tuple] = None) -> np.ndarray:
+        """``(N, 5)``: :meth:`get_points` plus each point's laser ring, from the full scan's
+        order before the camera-view crop (:mod:`perceptnet.data.lidar_rings`)."""
+        from perceptnet.data.lidar_rings import point_rings
+
+        points = load_velodyne(self.velodyne_dir / f"{frame_id}.bin")
+        points = np.c_[points, point_rings(points).astype(np.float32)]
+        if self.fov_only:
+            calib = calib or self.get_calib(frame_id)
+            image_shape = image_shape or self.get_image_shape(frame_id)
+            _, _, mask = calib.project_lidar_to_image(points[:, :3], image_shape)
+            points = points[mask]
+        return points
+
+    def _beam_sim(self, points: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Thin ``(N, 5)`` points to a sparser sensor's rings on ``prob`` of the frames."""
+        from perceptnet.data.lidar_rings import BEAM_SIM_MODES, beam_sim_keep
+
+        if rng.random() >= float(self.beam_sim["prob"]):
+            return points
+        modes = tuple(self.beam_sim.get("modes") or BEAM_SIM_MODES)
+        return points[beam_sim_keep(points[:, 4], modes[int(rng.integers(len(modes)))], rng)]
 
     def get_annotation(self, frame_id: str) -> Dict:
         """Every label row of a frame, in the form the KITTI evaluator needs.
@@ -267,22 +314,48 @@ class KITTIDataset(_TorchDataset):
             return np.zeros((0, 7))
         return boxes_camera_to_lidar(np.stack([lbl.box_cam for lbl in rows]), calib)
 
-    def __getitem__(self, idx: int) -> Dict:
+    def __getitem__(self, key) -> Dict:
+        epoch, idx = key if isinstance(key, tuple) else (None, key)
         frame_id = self.frame_ids[idx]
         calib = self.get_calib(frame_id)
         image = self._load_image(frame_id) if self.load_image else None
         image_shape = tuple(image.shape[-2:]) if image is not None else self.get_image_shape(frame_id)
-        points = self.get_points(frame_id, calib, image_shape)
+        if self.beam_sim is not None:
+            points = self.get_points_with_rings(frame_id, calib, image_shape)
+        else:
+            points = self.get_points(frame_id, calib, image_shape)
         boxes_lidar, labels, _ = self.get_labels_lidar(frame_id, calib)
 
+        ignore_boxes, ignore_labels = np.zeros((0, 7)), np.zeros((0,), dtype=np.int64)
         if self.augment:
+            rng_gt = rng_aug = None
+            if epoch is not None:                     # per-sample streams (ADR-009)
+                n = frame_number(frame_id)
+                rng_gt = sample_rng(self.seed, epoch, n, "gt_sampling")
+                rng_aug = sample_rng(self.seed, epoch, n, "augment")
             if self.gt_sampler is not None:
-                points, boxes_lidar, labels = self.gt_sampler(
-                    points, boxes_lidar, labels, avoid=self.get_other_boxes_lidar(frame_id, calib))
+                kwargs = {"avoid": self.get_other_boxes_lidar(frame_id, calib)}
+                if rng_gt is not None:
+                    kwargs["rng"] = rng_gt
+                if self.road_planes is not None:
+                    kwargs["plane"] = self.road_planes.get(frame_id)
+                points, boxes_lidar, labels = self.gt_sampler(points, boxes_lidar, labels, **kwargs)
+            need = before = None
+            if self.ignore_thinned and len(boxes_lidar):
+                need = np.array([self.ignore_thinned.get(self.classes[int(c)], 0) for c in labels])
+                before = points_in_boxes(points[:, :3], boxes_lidar).sum(0)
+            if self.beam_sim is not None:
+                rng_bs = sample_rng(self.seed, 0 if epoch is None else epoch, frame_number(frame_id), "beam_sim")
+                points = self._beam_sim(points, rng_bs)[:, :4]
             if self._augmenter is not None:
-                pts_aug, boxes_aug = self._augmenter(points[:, :4].astype(np.float64), boxes_lidar)
+                pts_aug, boxes_aug = self._augmenter(points[:, :4].astype(np.float64), boxes_lidar, rng=rng_aug)
                 points = pts_aug.astype(np.float32)
                 boxes_lidar = boxes_aug
+            if need is not None:                # beam simulation and dropout thin; the rest is rigid
+                thinned = thinned_below(need, before, points_in_boxes(points[:, :3], boxes_lidar).sum(0))
+                if thinned.any():
+                    ignore_boxes, ignore_labels = boxes_lidar[thinned], labels[thinned]
+                    boxes_lidar, labels = boxes_lidar[~thinned], labels[~thinned]
 
         if self.pc_range is not None:
             points, boxes_lidar, labels = filter_to_range(points, boxes_lidar, labels, self.pc_range)
@@ -294,6 +367,8 @@ class KITTIDataset(_TorchDataset):
             "points": torch.from_numpy(np.ascontiguousarray(points, dtype=np.float32)),
             "boxes_3d": torch.from_numpy(np.asarray(boxes_lidar, dtype=np.float32).reshape(-1, 7)),
             "labels": torch.from_numpy(np.asarray(labels, dtype=np.int64).reshape(-1)),
+            "ignore_boxes": torch.from_numpy(np.asarray(ignore_boxes, dtype=np.float32).reshape(-1, 7)),
+            "ignore_labels": torch.from_numpy(np.asarray(ignore_labels, dtype=np.int64).reshape(-1)),
             "calib": calib,
         }
         return sample
@@ -307,6 +382,41 @@ def filter_to_range(points: np.ndarray, boxes: np.ndarray, labels: np.ndarray, p
     b = np.asarray(boxes).reshape(-1, 7)
     keep_b = (b[:, 0] >= x0) & (b[:, 0] < x1) & (b[:, 1] >= y0) & (b[:, 1] < y1)
     return p[keep_p], b[keep_b], np.asarray(labels).reshape(-1)[keep_b]
+
+
+def frame_number(frame_id: str) -> int:
+    """Stable integer for a frame id: the number itself for KITTI ids, else a CRC32."""
+    if frame_id.isdigit():
+        return int(frame_id)
+    import zlib
+
+    return zlib.crc32(frame_id.encode())
+
+
+class EpochSampler:
+    """Training sampler yielding ``(epoch, index)`` pairs (ADR-009).
+
+    The order is a permutation drawn from ``(seed, epoch)`` alone, and the epoch travels with
+    every index into the dataset's per-sample random streams. Call :meth:`set_epoch` before
+    each epoch; a resumed run then sees exactly the data it would have seen uninterrupted.
+    """
+
+    def __init__(self, num_samples: int, seed: int = 0, shuffle: bool = True):
+        self.num_samples, self.seed, self.shuffle, self.epoch = int(num_samples), int(seed), shuffle, 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def order(self) -> np.ndarray:
+        if not self.shuffle:
+            return np.arange(self.num_samples)
+        return sample_rng(self.seed, self.epoch, 0, "shuffle").permutation(self.num_samples)
+
+    def __iter__(self):
+        return iter([(self.epoch, int(i)) for i in self.order()])
+
+    def __len__(self) -> int:
+        return self.num_samples
 
 
 def worker_init_fn(worker_id: int) -> None:

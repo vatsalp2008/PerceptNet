@@ -25,6 +25,7 @@ import torch
 
 from perceptnet.geometry.rotated_torch import pairwise_bev_iou
 from perceptnet.models.lidar_branch import apply_direction, decode_box_predictions
+from perceptnet.profiling import stage
 
 
 def bev_standup_boxes(boxes: torch.Tensor) -> torch.Tensor:
@@ -104,17 +105,19 @@ def decode_detections(
     Returns ``{boxes (N,7), scores (N,), labels (N,), anchor_idx (N,)}`` sorted by
     descending score; ``anchor_idx`` indexes the input anchors.
     """
-    scores_all = torch.sigmoid(cls_preds)
-    scores, labels = scores_all.max(dim=1)
-    idx = torch.nonzero(scores >= score_threshold, as_tuple=True)[0]
-    if len(idx) > nms_pre:
-        idx = idx[torch.topk(scores[idx], nms_pre).indices]
+    with stage("decode"):
+        scores_all = torch.sigmoid(cls_preds)
+        scores, labels = scores_all.max(dim=1)
+        idx = torch.nonzero(scores >= score_threshold, as_tuple=True)[0]
+        if len(idx) > nms_pre:
+            idx = idx[torch.topk(scores[idx], nms_pre).indices]
 
-    boxes = decode_box_predictions(box_preds[idx], anchors[idx])
-    if dir_preds is not None:
-        boxes = apply_direction(boxes, dir_preds[idx], dir_offset, num_dir_bins)
-    scores, labels = scores[idx], labels[idx]
+        boxes = decode_box_predictions(box_preds[idx], anchors[idx])
+        if dir_preds is not None:
+            boxes = apply_direction(boxes, dir_preds[idx], dir_offset, num_dir_bins)
+        scores, labels = scores[idx], labels[idx]
 
-    keep = nms_bev(boxes, scores, None if class_agnostic else labels, nms_iou,
-                   rotated=rotated_nms)[:max_detections]
+    with stage("nms"):
+        keep = nms_bev(boxes, scores, None if class_agnostic else labels, nms_iou,
+                       rotated=rotated_nms)[:max_detections]
     return {"boxes": boxes[keep], "scores": scores[keep], "labels": labels[keep], "anchor_idx": idx[keep]}

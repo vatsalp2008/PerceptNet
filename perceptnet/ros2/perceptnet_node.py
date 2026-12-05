@@ -31,7 +31,6 @@ lives in :mod:`perceptnet.ros2.conversions` (ROS-free, unit-tested). Run with
 
 from __future__ import annotations
 
-import itertools
 import threading
 import time
 import traceback
@@ -58,13 +57,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.builder import build_perceptnet
 from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
-                                         image_msg_to_rgb, pointcloud2_to_xyzi, pose_to_matrix, rgb_to_tensor,
-                                         tracks_to_dicts, uint8_payload)
-from perceptnet.tracking.tracker import Tracker
-from perceptnet.utils import get_device
+                                         pose_to_matrix, uint8_payload)
+from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, stamp_ns
+from perceptnet.utils import get_device, limit_cpu_threads
 
 REPO = Path(__file__).resolve().parents[2]
-CLASS_NAMES = ["Car", "Pedestrian", "Cyclist"]
 COLORS = [(0.0, 1.0, 0.0), (1.0, 0.5, 0.0), (0.0, 0.6, 1.0)]
 
 
@@ -99,6 +96,8 @@ class PerceptNetNode(Node):
             raise ValueError(f"modality must be 'fusion', 'lidar_only' or 'camera_only'; got {self.modality!r}")
         self.conf = float(P("confidence_threshold"))
         self.device = get_device()
+        # one BLAS thread, PyTorch on the rest: two full-size pools starve each other (plan P1)
+        threads = limit_cpu_threads()
 
         # --- model + tracker ---
         lcfg = yaml.safe_load(Path(_resolve(P("lidar_config"))).read_text())
@@ -121,19 +120,20 @@ class PerceptNetNode(Node):
         self.calib = Calibration.from_file(_resolve(P("calib_file"))) if P("calib_file") else None
         if self.calib is None and (need_camera or P("publish_debug_image")):
             self.get_logger().warn("no calib_file: camera fusion, camera_only and the debug image are disabled")
-        ids = itertools.count()
-        self.trackers = [Tracker(iou_threshold=float(P("track_iou_threshold")), max_age=int(P("max_track_age")),
-                                 id_source=ids) for _ in CLASS_NAMES]
         self.ego = EgoMotion() if P("odom_topic") else None
         self.max_skew_ms = float(P("max_sync_skew_ms"))
         self.images = StampBuffer(maxlen=10, max_skew_ns=int(self.max_skew_ms * 1e6))
         self.sync_wait_s = float(P("sync_wait_ms")) / 1000.0
-        self._image_shape = None                       # (height, width) of the camera images seen
+        self.publish_debug = bool(P("publish_debug_image"))
+        # decoding, pairing, detection, tracking and drawing (ROS-free, perceptnet/ros2/pipeline.py)
+        self.processor = ScanProcessor(self.model, self.calib, self.modality, conf=self.conf,
+                                       track_iou_threshold=float(P("track_iou_threshold")),
+                                       max_track_age=int(P("max_track_age")), images=self.images, ego=self.ego,
+                                       sync_wait_s=self.sync_wait_s, draw_debug=self.publish_debug,
+                                       device=self.device)
         self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
         self._stage_ms = []                            # per scan: input, model, tracking + objects, debug image
         self._skew_ms = []                             # per scan: nearest image's stamp - scan stamp (nan: none)
-        self._debug_s = 0.0
-        self.publish_debug = bool(P("publish_debug_image"))
 
         # --- pub / sub ---
         # The callbacks only store messages; the worker thread processes the newest scan
@@ -154,7 +154,7 @@ class PerceptNetNode(Node):
         self.get_logger().info(
             f"perceptnet_node up: modality={mode} device={self.device} "
             f"lidar={lidar_ckpt} fusion={fusion_ckpt if use_fusion else None} "
-            f"ego-motion={'on' if self.ego else 'off'}")
+            f"ego-motion={'on' if self.ego else 'off'} cpu threads={threads}")
 
     def _warm_up(self) -> None:
         """Two predictions on a synthetic frame before the node reports ready, so CUDA context
@@ -210,15 +210,15 @@ class PerceptNetNode(Node):
     # ------------------------------------------------------------------ #
     # Subscription callbacks (the executor's thread): store the message and return
     def _on_image(self, msg: Image):
-        self._image_shape = (msg.height, msg.width)           # the scans' camera-FOV crop needs it
+        self.processor.image_shape = (msg.height, msg.width)  # the scans' camera-FOV crop needs it
         if self.camera_only:
             self.mailbox.put(msg)                              # camera_only: images drive the pipeline
         else:
-            self.images.add(_stamp_ns(msg.header.stamp), msg)  # decoded only if a scan pairs with it
+            self.images.add(stamp_ns(msg.header.stamp), msg)   # decoded only if a scan pairs with it
 
     def _on_odom(self, msg: Odometry):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
-        self.ego.add(_stamp_ns(msg.header.stamp), pose_to_matrix((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)))
+        self.ego.add(stamp_ns(msg.header.stamp), pose_to_matrix((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)))
 
     def _on_points(self, msg: PointCloud2):
         if not self.camera_only:
@@ -246,47 +246,22 @@ class PerceptNetNode(Node):
         self._worker.join()
 
     def _process_image(self, msg: Image):
-        if self.calib is None:
-            return
-        rgb = image_msg_to_rgb(msg.encoding, msg.height, msg.width, msg.step, msg.data)
-        out = self.model.predict(None, rgb_to_tensor(rgb), self.calib, modality="camera_only")
-        self._track_and_publish(out, msg.header, rgb, msg.header.frame_id)
+        result = self.processor.process_image(msg)
+        if result is not None:
+            self._publish_result(result, msg.header)
 
     def _process_scan(self, msg: PointCloud2):
         t0 = time.perf_counter()
-        pts = pointcloud2_to_xyzi(msg.fields, msg.point_step, msg.data, msg.is_bigendian)
-        if len(pts) == 0:
+        result = self.processor.process_scan(msg)
+        if result is None:                             # empty scan
             return
-        rgb = image_frame = None
-        if self.calib is not None and (self.use_fusion or self.publish_debug):
-            img, skew_ns = self.images.nearest(_stamp_ns(msg.header.stamp), self.sync_wait_s)
-            self._skew_ms.append(np.nan if skew_ns is None else skew_ns / 1e6)
-            if img is not None:
-                rgb = image_msg_to_rgb(img.encoding, img.height, img.width, img.step, img.data)
-                image_frame = img.header.frame_id
-        shape = rgb.shape[:2] if rgb is not None else self._image_shape
-        if self.calib is not None and shape is not None:
-            # restrict to the camera FOV, as in training (KITTI labels only cover it)
-            _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], shape)
-            pts = pts[mask]
-        points = torch.from_numpy(pts).to(self.device)
-        t1 = time.perf_counter()
-
-        if self.use_fusion and rgb is not None:
-            out = self.model.predict(points, rgb_to_tensor(rgb), self.calib, modality="fusion",
-                                     image_shape=rgb.shape[:2])
-        else:                                          # no image within the skew gate: as a camera dropout
-            out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only")
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()                   # GPU time counts as the model's, not the first copy's
-        t2 = time.perf_counter()
-        n = self._track_and_publish(out, msg.header, rgb, image_frame)
-        t3 = time.perf_counter()
-        ms = (t3 - t0) * 1000
-        self.get_logger().debug(f"{len(pts)} pts -> {n} tracks in {ms:.0f} ms")
+        self._publish_result(result, msg.header)
+        ms = (time.perf_counter() - t0) * 1000
+        self.get_logger().debug(f"{result.n_points} pts -> {len(result.tracks)} tracks in {ms:.0f} ms")
         self._frame_ms.append(ms)
-        self._stage_ms.append((1000 * (t1 - t0), 1000 * (t2 - t1), 1000 * (t3 - t2 - self._debug_s),
-                               1000 * self._debug_s))
+        self._stage_ms.append(result.node_stages_ms())
+        if result.skew_ms is not None:
+            self._skew_ms.append(result.skew_ms)
         if len(self._frame_ms) % 50 == 0:              # throughput on this host, scan in -> objects out
             recent = self._frame_ms[-50:]
             sync = f"; {format_pairing(self._skew_ms[-50:], self.max_skew_ms)}" if self._skew_ms else ""
@@ -295,23 +270,15 @@ class PerceptNetNode(Node):
                                    f"{np.percentile(recent, 99):.0f} ms p99 "
                                    f"({format_stages(np.mean(self._stage_ms[-50:], axis=0))}){sync}")
 
-    def _track_and_publish(self, out: dict, header, rgb, image_frame=None) -> int:
-        keep = out["scores"] >= self.conf
-        boxes = out["boxes"][keep].detach().cpu().numpy()
-        scores = out["scores"][keep].detach().cpu().numpy()
-        labels = out["labels"][keep].detach().cpu().numpy()
-        ego_T = self.ego.step(_stamp_ns(header.stamp), self.sync_wait_s) if self.ego is not None else None
-        tracks = []
-        for k, tracker in enumerate(self.trackers):          # a car track never takes a pedestrian
-            m = labels == k
-            tracks += tracker.update(boxes[m], scores[m], labels[m], ego_transform=ego_T)
-        dicts = tracks_to_dicts(tracks)
-        self._publish(dicts, header)
+    def _publish_result(self, result, header) -> None:
+        """Objects and markers, then the debug image; their time goes into the result's stages."""
         t = time.perf_counter()
-        if self.publish_debug and rgb is not None and self.calib is not None:
-            self._publish_debug(rgb, dicts, header, image_frame)
-        self._debug_s = time.perf_counter() - t
-        return len(dicts)
+        self._publish(result.tracks, header)
+        result.stages_ms["publish"] = 1000 * (time.perf_counter() - t)
+        if result.debug_bgr is not None:
+            t = time.perf_counter()
+            self._publish_debug_image(result.debug_bgr, header, result.image_frame)
+            result.stages_ms["debug"] = result.stages_ms.get("debug", 0.0) + 1000 * (time.perf_counter() - t)
 
     # ------------------------------------------------------------------ #
     def _publish(self, track_dicts, header):
@@ -350,25 +317,12 @@ class PerceptNetNode(Node):
         self.pub_objects.publish(det_array)
         self.pub_markers.publish(marker_array)
 
-    def _publish_debug(self, rgb, track_dicts, header, image_frame=None):
-        from perceptnet.visualization.image_viz import draw_projected_boxes_3d
-
-        boxes = np.array([d["center"] + d["size"] + [_yaw(d["orientation"])] for d in track_dicts]).reshape(-1, 7)
-        labels = [d["label"] for d in track_dicts]
-        bgr = draw_projected_boxes_3d(rgb[..., ::-1].copy(), boxes, self.calib, labels=labels)
+    def _publish_debug_image(self, bgr, header, image_frame=None):
         msg = Image(header=Header(stamp=header.stamp, frame_id=image_frame or "camera"))
         msg.height, msg.width = bgr.shape[:2]
         msg.encoding, msg.step = "bgr8", bgr.shape[1] * 3
         msg.data = uint8_payload(bgr)
         self.pub_debug.publish(msg)
-
-
-def _stamp_ns(stamp) -> int:
-    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-
-
-def _yaw(q: dict) -> float:
-    return float(2.0 * np.arctan2(q["z"], q["w"]))
 
 
 def main(args=None):

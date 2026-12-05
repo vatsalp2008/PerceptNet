@@ -1,6 +1,7 @@
 """Unit tests for mAP, MOTA/MOTP, and robustness transforms."""
 
 import numpy as np
+import pytest
 import torch
 
 from perceptnet.evaluation.kitti_eval import average_precision, eval_kitti_3d
@@ -158,3 +159,22 @@ def test_predict_dataset_workers_give_identical_results(tmp_path):
     for da, db in zip(a[1], b[1]):
         assert np.allclose(da["boxes_lidar"], db["boxes_lidar"]) and np.allclose(da["score"], db["score"])
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"{f}.txt" for f in ds.frame_ids)
+
+
+def test_val_frames_need_a_final_declared_use_which_is_logged(tmp_path):
+    from perceptnet.data.kitti_dataset import read_split
+    from perceptnet.evaluation.protocol import check_val_use, short_path
+
+    val = read_split("val")[:3]
+    check_val_use(read_split("train")[:3], False, None, "test", tmp_path)          # no val frames: fine
+    with pytest.raises(SystemExit):
+        check_val_use(val, False, None, "test", tmp_path)
+    with pytest.raises(SystemExit):
+        check_val_use(val, True, None, "test", tmp_path)                           # a reason is required
+    check_val_use(val, True, "final model", "test", tmp_path, {"lidar_checkpoint": "/scratch/u/runs/a/m.pth"})
+    (entry,) = (tmp_path / "outputs" / "val_ledger").glob("*_test.json")
+    import json
+
+    rec = json.loads(entry.read_text())
+    assert rec["reason"] == "final model" and rec["val_frames"] == 3
+    assert rec["lidar_checkpoint"] == "a/m.pth" and short_path(None) is None    # no user paths kept

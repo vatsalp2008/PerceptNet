@@ -54,7 +54,7 @@ else DDS_ENV=(ROS_LOCALHOST_ONLY=1); fi
 echo "DDS: ${DDS_ENV[*]}"
 for rate in ${RATES:-1.0 2.0}; do
   apptainer exec --nv --bind /scratch --pwd "$REPO" "$SIF" \
-      env "${DDS_ENV[@]}" ROS_DOMAIN_ID=$((SLURM_JOB_ID % 100)) \
+      env "${DDS_ENV[@]}" ROS_DOMAIN_ID=$((SLURM_JOB_ID % 100)) OPENBLAS_NUM_THREADS=1 \
       bash docker/ros2_bag.sh replay "$LBAG" "$CALIB" "$rate" "${P[@]}" 2>&1 \
       | grep -E "perceptnet_node up|backbone|not found|unavailable|scans processed|image paired|replayed|Error|error" || true
   out=$(dirname "$BAG")/replays/$SLURM_JOB_ID          # this job's results, next to the original bag

@@ -11,6 +11,7 @@
 # numpy<2.0 is load-bearing: the 2.x ABI break crashes numba / older open3d / opencv.
 numpy>=1.24,<2.0
 scipy>=1.11,<1.13
+threadpoolctl>=3.1             # caps NumPy's BLAS threads in the ROS node (perceptnet.utils.limit_cpu_threads)
 
 # --- deep learning ---
 torch>=2.2,<3.0

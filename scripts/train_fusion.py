@@ -38,19 +38,26 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.augmentation import drop_points_random  # noqa: E402
-from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.data.kitti_dataset import EpochSampler, KITTIDataset, frame_number, read_split  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
-from perceptnet.models.builder import build_camera, build_fusion_head, build_lidar, probe_image_channels  # noqa: E402
+from perceptnet.models.builder import (  # noqa: E402
+    build_camera,
+    build_fusion_head,
+    build_lidar,
+    probe_image_channels,
+    state_dict_digest,
+)
 from perceptnet.models.perceptnet import PerceptNet, gather_bev_features  # noqa: E402
 from perceptnet.training import (  # noqa: E402
     fusion_loss,
+    file_sha256,
     fusion_targets,
     jitter_boxes,
     load_checkpoint,
     save_checkpoint,
 )
-from perceptnet.utils import get_device, seed_everything  # noqa: E402
+from perceptnet.utils import apply_overrides, get_device, sample_rng, seed_everything  # noqa: E402
 
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
 FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
@@ -86,6 +93,9 @@ def parse_args(argv=None):
     p.add_argument("--overfit", type=int, default=None)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="fusion config overrides")
+    p.add_argument("--set-lidar", nargs="*", default=[], metavar="KEY=VALUE",
+                   help="LiDAR config overrides, e.g. dataset.train_split=train_core")
     p.add_argument("--device", default="auto")
     return p.parse_args(argv)
 
@@ -93,15 +103,13 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     seed_everything(args.seed)
-    gen = torch.Generator().manual_seed(args.seed)
-    rng = np.random.default_rng(args.seed)
-    fcfg = yaml.safe_load(Path(args.config).read_text())
+    fcfg = apply_overrides(yaml.safe_load(Path(args.config).read_text()), args.set)
     if args.pos_weight is not None:        # recorded in the run's config.yaml with everything else
         fcfg["train"]["pos_weight"] = list(args.pos_weight)
     if args.point_dropout is not None:
         fcfg["train"]["point_dropout_prob"], fcfg["train"]["point_dropout_max"] = args.point_dropout
     lidar_cfg_path = Path(args.lidar_config or REPO / fcfg.get("lidar_config", "configs/kitti_pointpillars.yaml"))
-    lcfg = yaml.safe_load(lidar_cfg_path.read_text())
+    lcfg = apply_overrides(yaml.safe_load(lidar_cfg_path.read_text()), args.set_lidar)
     tcfg, tgt = fcfg["train"], fcfg["targets"]
     device = get_device(args.device)
     fixture = args.fixture or args.smoke
@@ -141,10 +149,11 @@ def main(argv=None):
     val_set = KITTIDataset(root, "training", classes=classes, frame_ids=val_ids, fov_only=fov,
                            load_image=camera is not None)
     workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
-    loader = DataLoader(train_set, batch_size=1, shuffle=not args.smoke, num_workers=workers,
-                        collate_fn=first, persistent_workers=workers > 0)
+    # (epoch, index) keys: frame order and every per-frame draw depend only on the seed (ADR-009)
+    loader = DataLoader(train_set, batch_size=1, sampler=EpochSampler(len(train_set), args.seed, not args.smoke),
+                        num_workers=workers, collate_fn=first, persistent_workers=workers > 0)
 
-    def frame_loss(sample, camera_on: bool):
+    def frame_loss(sample, camera_on: bool, gen=None):
         with torch.no_grad():
             props = model.propose(sample["points"].to(device))
             extra = jitter_boxes(sample["boxes_3d"].to(device), tgt.get("gt_jitter", 0),
@@ -189,9 +198,18 @@ def main(argv=None):
         ckpt_dir = ckpt_dir.with_name(ckpt_dir.name + "_no_camera")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     (ckpt_dir / "config.yaml").write_text(yaml.safe_dump(fcfg))
+    # what the head was trained on, by name and hash (ADR-011): evaluation finds the same camera
+    # weights wherever they are, and warns if the LiDAR weights differ. The *_path entries are
+    # local hints only; scripts/prepare_release.py drops them.
+    cam_weights = Path(args.camera_weights or fcfg["camera"]["weights"]) if camera is not None else None
     meta = {"image_channels": image_channels, "camera": camera is not None, "pos_weight": tcfg.get("pos_weight"),
             "camera_half": bool(camera is not None and camera.half),
-            "camera_weights": args.camera_weights or fcfg["camera"]["weights"], "lidar_checkpoint": str(lidar_ckpt)}
+            "camera_weights": cam_weights.name if cam_weights else None,
+            "camera_weights_sha256": file_sha256(cam_weights) if cam_weights else None,
+            "camera_weights_path": str(cam_weights.resolve()) if cam_weights and cam_weights.is_file() else None,
+            "lidar_checkpoint": Path(lidar_ckpt).name if lidar_ckpt else None,
+            "lidar_checkpoint_path": str(Path(lidar_ckpt).resolve()) if lidar_ckpt else None,
+            "lidar_weights_digest": state_dict_digest(lidar.state_dict()) if lidar_ckpt else None}
     metrics_path = ckpt_dir / "metrics.jsonl"
 
     start_epoch, step = 0, 0
@@ -258,13 +276,17 @@ def main(argv=None):
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
         acc, n_acc, running = 0, 0, []
+        loader.sampler.set_epoch(epoch)
         for i, sample in enumerate(loader):
             if i >= frames_per_epoch:
                 break
+            n = frame_number(sample["frame_id"])
+            rng = sample_rng(args.seed, epoch, n, "fusion")
+            gen = torch.Generator().manual_seed(int(sample_rng(args.seed, epoch, n, "jitter").integers(2 ** 62)))
             camera_on = camera is not None and rng.random() >= dropout
             if pd_prob > 0:
                 sample["points"] = torch.from_numpy(drop_points_random(sample["points"].numpy(), rng, pd_prob, pd_max))
-            losses = frame_loss(sample, camera_on)
+            losses = frame_loss(sample, camera_on, gen)
             if losses is None:
                 continue
             if not math.isfinite(losses["loss"].item()):

@@ -23,7 +23,8 @@ From: ros:humble-perception
     python3 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu126 torch torchvision
     python3 -m pip install --no-cache-dir --extra-index-url https://pypi.nvidia.com "numpy>=1.24,<2.0" \
         "scipy>=1.11,<1.13" "opencv-python-headless>=4.8,<4.11" "ultralytics>=8.1,<8.3" "pyyaml>=6.0" pillow \
-        transforms3d "tensorrt-cu12==11.5.0.63"
+        transforms3d "tensorrt-cu12==11.5.0.63" "threadpoolctl>=3.1"
 
 %environment
     export PYTHONUNBUFFERED=1
+    export OPENBLAS_NUM_THREADS=1

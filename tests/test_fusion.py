@@ -1,6 +1,7 @@
 """Fusion tests: ROI projection geometry, ROIAlign, modality dropout, wrapper wiring."""
 
 import numpy as np
+import pytest
 import torch
 
 from perceptnet.data.calibration import Calibration
@@ -213,17 +214,13 @@ def test_fusion_head_starts_as_identity_refinement():
 
 
 def test_camera_weights_follow_the_fusion_checkpoint(tmp_path):
-    import warnings
-
     from perceptnet.models.builder import resolve_camera_weights
 
     best = tmp_path / "best.pt"
     best.write_bytes(b"")
     assert resolve_camera_weights("yolov8n.pt", None) == "yolov8n.pt"
-    assert resolve_camera_weights(None, "yolov8m.pt") == "yolov8m.pt"            # ultralytics model name
-    assert resolve_camera_weights(None, str(best)) == str(best)                  # trained-with weights
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        assert resolve_camera_weights(None, "/nonexistent/run/best.pt") is None
-        assert resolve_camera_weights("yolov8m.pt", str(best)) == "yolov8m.pt"   # explicit wins, but warns
-    assert len(w) == 2
+    assert resolve_camera_weights(None, {"camera_weights": "yolov8m.pt"}) == "yolov8m.pt"   # ultralytics name
+    assert resolve_camera_weights(None, {"camera_weights": str(best)}) == str(best)         # trained-with weights
+    with pytest.warns(UserWarning, match="not the ones"):
+        assert resolve_camera_weights("yolov8m.pt", {"camera_weights": str(best)}) == "yolov8m.pt"  # explicit wins
+    # (tests/test_weights.py covers hashes, the lookup order and the missing-weights error)

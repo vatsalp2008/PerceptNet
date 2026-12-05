@@ -38,8 +38,22 @@ test-all: ## run ALL tests incl. gpu/ros/network (cloud box)
 test-network: ## run network-gated tests (downloads YOLO weights)
 	$(PY) -m pytest -m network
 
+# scoring val is logged (ADR-009); from make it is a final evaluation of the checkpoints given
+REASON ?= make: evaluate the given checkpoints
+VAL_USE = --final --reason "$(REASON)"
 LIDAR_CKPT ?= checkpoints/pointpillars/pointpillars.pth
 FUSION_CKPT ?= checkpoints/fusion/fusion_head.pth
+ENGINE_DIR ?= outputs/trt
+# a target that needs a trained model says how to get one instead of failing deep inside Python
+need = @test -f $(1) || { echo "$(1) not found: run 'make weights' for the released models (or train your own)"; exit 1; }
+
+weights: ## download the released weights into checkpoints/, SHA-256 verified (licenses: docs/MODEL_CARD.md)
+	$(PY) scripts/download_weights.py
+
+engines: ## build TensorRT engines for the checkpoints in ENGINE_DIR (CUDA + TensorRT; specific to this GPU)
+	$(call need,$(LIDAR_CKPT))
+	$(PY) scripts/build_engines.py --lidar-checkpoint $(LIDAR_CKPT) \
+		--fusion-checkpoint "$(if $(wildcard $(FUSION_CKPT)),$(FUSION_CKPT))" --engine-dir $(ENGINE_DIR)
 
 gt-database: ## build the GT-sampling database from the KITTI train split
 	$(PY) scripts/create_gt_database.py
@@ -57,15 +71,18 @@ train-camera: ## convert KITTI to YOLO format and fine-tune YOLO v8m (CUDA)
 	$(PY) scripts/train_camera.py prepare && $(PY) scripts/train_camera.py train
 
 train-fusion: ## train the ROI fusion head on the trained LiDAR branch (CUDA)
+	$(call need,$(LIDAR_CKPT))
 	$(PY) scripts/train_fusion.py --lidar-checkpoint $(LIDAR_CKPT) --resume auto
 
 train-fusion-smoke: ## fusion-head training wiring check on the fixture (CPU OK)
 	$(PY) scripts/train_fusion.py --smoke
 
 evaluate: ## official KITTI AP on val: lidar_only / fusion / fusion_no_camera
-	$(PY) scripts/evaluate.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT))
+	$(call need,$(LIDAR_CKPT))
+	$(PY) scripts/evaluate.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT)) $(VAL_USE)
 
 evaluate-nuscenes: ## zero-shot on nuScenes-mini in data/nuscenes: KITTI AP + nuScenes metrics (ADR-008)
+	$(call need,$(LIDAR_CKPT))
 	$(PY) scripts/evaluate_nuscenes.py --root data/nuscenes --lidar-checkpoint $(LIDAR_CKPT) \
 		$(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT)) --out outputs/eval/nuscenes_zero_shot.json
 
@@ -79,9 +96,11 @@ plot: ## training curves (loss + val AP) from the LiDAR run's metrics.jsonl
 	$(PY) scripts/plot_training.py $(dir $(LIDAR_CKPT))metrics.jsonl --out outputs/plots/lidar_training.png
 
 robustness: ## modality-dropout robustness study on val (needs trained checkpoints)
-	$(PY) scripts/robustness.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT))
+	$(call need,$(LIDAR_CKPT))
+	$(PY) scripts/robustness.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT)) $(VAL_USE)
 
 track: ## detector + AB3DMOT on KITTI tracking val sequences (AB3DMOT's KITTI 3D MOT protocol)
+	$(call need,$(LIDAR_CKPT))
 	$(PY) scripts/track.py --lidar-checkpoint $(LIDAR_CKPT) --save-dir outputs/tracking/lidar/data
 
 track-plot: ## world-frame trajectories of one tracking drive (SEQ=0001): ground truth vs tracker output
@@ -130,8 +149,10 @@ ros2-replay: ## replay that bag into the perception node at RATE x (default 1) o
 		outputs/ros2_bags/kitti_$(or $(SEQ),0001) data/kitti_tracking/training/calib/$(or $(SEQ),0001).txt \
 		$(or $(RATE),1.0) $(NODE_ARGS)
 
-ros2-run: ## run node + KITTI player on the fixture inside the ROS 2 container
-	docker run --rm perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
+ros2-run: ## run node + KITTI player on the fixture inside the ROS 2 container (released LiDAR model: make weights)
+	$(call need,$(LIDAR_CKPT))
+	docker run --rm -v $(CURDIR)/checkpoints:/workspace/perceptnet_src/checkpoints:ro perceptnet:ros2 bash -lc \
+		"source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
 
 docker-train: ## build + run training in the CUDA container
 	docker compose run --rm train
@@ -140,6 +161,6 @@ clean: ## remove caches / build artifacts
 	rm -rf .pytest_cache .coverage htmlcov build dist *.egg-info outputs
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
-.PHONY: help setup data test test-all test-network gt-database train-lidar train-lidar-smoke overfit \
+.PHONY: help setup data test test-all test-network weights engines gt-database train-lidar train-lidar-smoke overfit \
 	train-camera train-fusion train-fusion-smoke evaluate evaluate-nuscenes evaluate-smoke benchmark robustness track track-plot video report results \
 	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean

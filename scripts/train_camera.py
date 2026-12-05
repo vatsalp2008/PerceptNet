@@ -3,14 +3,16 @@
 
     python scripts/train_camera.py prepare                     # KITTI label_2 -> YOLO dataset
     python scripts/train_camera.py train --epochs 100          # fine-tune (GPU)
-    python scripts/train_camera.py evaluate --weights runs/camera/kitti_yolov8m/weights/best.pt
+    python scripts/train_camera.py evaluate --weights runs/camera/kitti_yolov8m/weights/last.pt
 
-``prepare`` writes ``<root>/yolo_kitti/{images,labels}/{train,val}`` (images are
-symlinks) for Car / Pedestrian / Cyclist using the same 3,712 / 3,769 split as the 3D
-model, so the camera never sees validation frames. ``evaluate`` scores the val split
-with the official KITTI 2D protocol (Easy / Moderate / Hard, IoU 0.7 / 0.5 / 0.5,
-DontCare-aware) — the "Camera only (2D AP)" row of the results table. The fine-tuned
-``best.pt`` can then replace ``camera.weights`` in ``configs/fusion.yaml``.
+``prepare`` writes ``<out>/{images,labels}/{train,val}`` (images are symlinks) for Car /
+Pedestrian / Cyclist from two KITTI splits, by default the same 3,712 / 3,769 train / val
+split as the 3D model, so the camera never sees validation frames. For model selection
+(ADR-009) use ``--train-split train_core --val-split dev``: Ultralytics then watches dev
+during training, never val. ``evaluate`` scores a split (default val) with the official KITTI
+2D protocol (Easy / Moderate / Hard, IoU 0.7 / 0.5 / 0.5, DontCare-aware) — the "Camera only
+(2D AP)" row of the results table. Use the last epoch's ``last.pt``: Ultralytics picks
+``best.pt`` by its validation score, which would select on whatever split it watched.
 """
 
 from __future__ import annotations
@@ -33,13 +35,13 @@ from perceptnet.evaluation.kitti_eval import format_kitti_results, kitti_eval  #
 CLASSES = ("Car", "Pedestrian", "Cyclist")
 
 
-def prepare(root: Path, out: Path) -> Path:
-    for split in ("train", "val"):
+def prepare(root: Path, out: Path, train_split: str = "train", val_split: str = "val") -> Path:
+    for split, source in (("train", train_split), ("val", val_split)):
         (out / "images" / split).mkdir(parents=True, exist_ok=True)
         (out / "labels" / split).mkdir(parents=True, exist_ok=True)
         counts = {c: 0 for c in CLASSES}
         missing = 0
-        for fid in read_split(split):
+        for fid in read_split(source):
             img = root / "training" / "image_2" / f"{fid}.png"
             if not img.exists():
                 missing += 1
@@ -59,7 +61,8 @@ def prepare(root: Path, out: Path) -> Path:
                              f"{(x2 - x1) / w:.6f} {(y2 - y1) / h:.6f}")
                 counts[lbl.type] += 1
             (out / "labels" / split / f"{fid}.txt").write_text("\n".join(lines) + ("\n" if lines else ""))
-        print(f"{split}: {len(read_split(split)) - missing} images ({missing} missing), objects {counts}")
+        print(f"{split} ({source}): {len(read_split(source)) - missing} images ({missing} missing), "
+              f"objects {counts}")
     data_yaml = out / "data.yaml"
     data_yaml.write_text(yaml.safe_dump({"path": str(out.resolve()), "train": "images/train", "val": "images/val",
                                          "names": {i: c for i, c in enumerate(CLASSES)}}))
@@ -83,7 +86,7 @@ def evaluate(args):
     from ultralytics import YOLO
 
     root = Path(args.root)
-    ds = KITTIDataset(root, "training", frame_ids=read_split("val"), load_image=False)
+    ds = KITTIDataset(root, "training", frame_ids=read_split(args.split), load_image=False)
     ids = ds.frame_ids if not args.max_frames else ds.frame_ids[:: max(1, len(ds.frame_ids) // args.max_frames)]
     model = YOLO(args.weights)
     names = model.names
@@ -102,9 +105,10 @@ def evaluate(args):
     res = kitti_eval(gt_annos, dt_annos, classes=CLASSES, metrics=("2d",),
                      interpolation="official" if len(ids) >= 100 else "exact")
     print(format_kitti_results(res))
-    out = REPO / "outputs" / "eval" / "camera_2d.json"
+    out = Path(args.json) if args.json else REPO / "outputs" / "eval" / "camera_2d.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"weights": args.weights, "frames": len(ids), "results": res}, indent=2))
+    out.write_text(json.dumps({"weights": args.weights, "split": args.split, "frames": len(ids),
+                               "results": res}, indent=2))
     print(f"wrote {out}")
 
 
@@ -114,6 +118,10 @@ def main(argv=None):
     p.add_argument("--root", default="data/kitti", help="KITTI root (contains training/)")
     p.add_argument("--data", default=None, help="YOLO data.yaml (default <root>/yolo_kitti/data.yaml)")
     p.add_argument("--out", default=None, help="prepare: output dir (default <root>/yolo_kitti)")
+    p.add_argument("--train-split", default="train", help="prepare: split for YOLO's train set")
+    p.add_argument("--val-split", default="val", help="prepare: split Ultralytics validates on")
+    p.add_argument("--split", default="val", help="evaluate: split to score")
+    p.add_argument("--json", default=None, help="evaluate: output file (default outputs/eval/camera_2d.json)")
     p.add_argument("--weights", default="yolov8m.pt")
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--batch", type=int, default=16)
@@ -125,7 +133,8 @@ def main(argv=None):
     p.add_argument("--device", default=None)
     args = p.parse_args(argv)
     if args.command == "prepare":
-        prepare(Path(args.root), Path(args.out) if args.out else Path(args.root) / "yolo_kitti")
+        prepare(Path(args.root), Path(args.out) if args.out else Path(args.root) / "yolo_kitti",
+                args.train_split, args.val_split)
     elif args.command == "train":
         train(args)
     else:
