@@ -7,10 +7,16 @@ ROI fusion) and the AB3DMOT tracker, and publishes:
     /perception/markers       visualization_msgs/MarkerArray boxes + track-id labels for RViz2
     /perception/camera_debug  sensor_msgs/Image              3D boxes projected on the image
 
-Time sync: each point cloud is fused with the most recent image (KITTI streams are
-already synchronized; ADR-005 discusses buffering/interpolation for real sensors).
-Projection needs the camera calibration, given as a KITTI ``calib`` file of either
-benchmark (``calib_file`` parameter).
+Threading: the subscription callbacks only store messages (images and odometry poses in
+time-indexed buffers, scans in a one-slot mailbox), so the middleware's queues never back
+up; a worker thread processes the newest scan. A node slower than the sensor therefore
+skips scans (it logs how many) instead of working through stale ones.
+
+Time sync (ADR-005): each scan is fused with the image nearest its stamp if that is
+within ``max_sync_skew_ms``, waiting up to ``sync_wait_ms`` for an image still on its way;
+otherwise the scan runs without the camera, as in a camera dropout. Projection needs the
+camera calibration, given as a KITTI ``calib`` file of either benchmark (``calib_file``
+parameter).
 
 Tracking: one AB3DMOT tracker per class (ids unique across them). With ``odom_topic``
 set (``nav_msgs/Odometry`` whose child frame is the LiDAR), tracks are ego-motion
@@ -26,7 +32,9 @@ lives in :mod:`perceptnet.ros2.conversions` (ROS-free, unit-tested). Run with
 from __future__ import annotations
 
 import itertools
+import threading
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -35,8 +43,10 @@ import torch
 import yaml
 from geometry_msgs.msg import Point, Quaternion, Vector3
 from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import Image, PointCloud2
+from std_msgs.msg import Header
 from vision_msgs.msg import (
     BoundingBox3D,
     Detection3D,
@@ -47,8 +57,9 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.builder import build_perceptnet
-from perceptnet.ros2.conversions import (EgoMotion, image_msg_to_rgb, pointcloud2_to_xyzi, pose_to_matrix,
-                                         rgb_to_tensor, tracks_to_dicts)
+from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
+                                         image_msg_to_rgb, pointcloud2_to_xyzi, pose_to_matrix, rgb_to_tensor,
+                                         tracks_to_dicts, uint8_payload)
 from perceptnet.tracking.tracker import Tracker
 from perceptnet.utils import get_device
 
@@ -77,6 +88,7 @@ class PerceptNetNode(Node):
             "camera_debug_topic": "/perception/camera_debug", "publish_debug_image": True,
             "odom_topic": "",
             "lidar_engine": "", "camera_engine": "",       # TensorRT engines (scripts/benchmark.py builds them)
+            "max_sync_skew_ms": 50.0, "sync_wait_ms": 20.0,  # image <-> scan pairing (ADR-005)
         }
         for k, v in defaults.items():
             self.declare_parameter(k, v)
@@ -113,11 +125,20 @@ class PerceptNetNode(Node):
         self.trackers = [Tracker(iou_threshold=float(P("track_iou_threshold")), max_age=int(P("max_track_age")),
                                  id_source=ids) for _ in CLASS_NAMES]
         self.ego = EgoMotion() if P("odom_topic") else None
-        self._latest_rgb = None
-        self._latest_image_header = None
+        self.max_skew_ms = float(P("max_sync_skew_ms"))
+        self.images = StampBuffer(maxlen=10, max_skew_ns=int(self.max_skew_ms * 1e6))
+        self.sync_wait_s = float(P("sync_wait_ms")) / 1000.0
+        self._image_shape = None                       # (height, width) of the camera images seen
+        self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
+        self._stage_ms = []                            # per scan: input, model, tracking + objects, debug image
+        self._skew_ms = []                             # per scan: nearest image's stamp - scan stamp (nan: none)
+        self._debug_s = 0.0
         self.publish_debug = bool(P("publish_debug_image"))
 
         # --- pub / sub ---
+        # The callbacks only store messages; the worker thread processes the newest scan
+        # (camera_only: the newest image) from the mailbox.
+        self.mailbox = Mailbox()
         self.create_subscription(Image, P("camera_topic"), self._on_image, 5)
         self.create_subscription(PointCloud2, P("lidar_topic"), self._on_points, 5)
         if self.ego is not None:
@@ -126,10 +147,43 @@ class PerceptNetNode(Node):
         self.pub_markers = self.create_publisher(MarkerArray, P("markers_topic"), 10)
         self.pub_debug = self.create_publisher(Image, P("camera_debug_topic"), 5)
         mode = "camera_only" if self.camera_only else ("fusion" if use_fusion else "lidar_only")
+        self._warm = threading.Event()
+        self._worker = threading.Thread(target=self._work, name="perceptnet_worker")
+        self._worker.start()
+        self._warm.wait()                              # the worker warms the model up on its own thread
         self.get_logger().info(
             f"perceptnet_node up: modality={mode} device={self.device} "
             f"lidar={lidar_ckpt} fusion={fusion_ckpt if use_fusion else None} "
             f"ego-motion={'on' if self.ego else 'off'}")
+
+    def _warm_up(self) -> None:
+        """Two predictions on a synthetic frame before the node reports ready, so CUDA context
+        creation, moving the camera network to the GPU, lazy kernel loading and TensorRT
+        execution contexts happen now instead of stalling the first real scans. The synthetic
+        scan holds no objects, so the score threshold is lifted for it: the camera, ROIAlign
+        and the fusion head only run when there are proposals."""
+        image = torch.zeros(3, 375, 1242)
+        pts = torch.zeros((2000, 4), device=self.device)
+        pts[:, 0] = torch.linspace(5.0, 60.0, 2000, device=self.device)        # inside the BEV range
+        pts[:, 1] = torch.linspace(-10.0, 10.0, 2000, device=self.device)
+        pts[:, 2] = -1.0
+        threshold = self.model.score_threshold
+        try:
+            self.model.score_threshold = 0.0
+            for _ in range(2):
+                if self.camera_only:
+                    if self.calib is not None:
+                        self.model.predict(None, image, self.calib, modality="camera_only")
+                elif self.use_fusion and self.calib is not None:
+                    self.model.predict(pts, image, self.calib, modality="fusion", image_shape=(375, 1242))
+                else:
+                    self.model.predict(pts, modality="lidar_only")
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+        except Exception as exc:                                                # never block startup
+            self.get_logger().warn(f"warm-up failed ({exc.__class__.__name__}: {exc}); the first scan will be slow")
+        finally:
+            self.model.score_threshold = threshold
 
     def _use_tensorrt(self, lidar_engine: str, camera_engine: str) -> None:
         """Serve the LiDAR backbone + head and the camera backbone + neck from TensorRT
@@ -154,53 +208,109 @@ class PerceptNetNode(Node):
                 self.get_logger().warn(f"camera_engine {camera_engine!r} not found: camera in PyTorch")
 
     # ------------------------------------------------------------------ #
+    # Subscription callbacks (the executor's thread): store the message and return
     def _on_image(self, msg: Image):
-        self._latest_rgb = image_msg_to_rgb(msg.encoding, msg.height, msg.width, msg.step, msg.data)
-        self._latest_image_header = msg.header
-        if self.camera_only and self.calib is not None:      # camera frames drive the pipeline
-            out = self.model.predict(None, rgb_to_tensor(self._latest_rgb), self.calib, modality="camera_only")
-            self._track_and_publish(out, msg.header, self._latest_rgb)
+        self._image_shape = (msg.height, msg.width)           # the scans' camera-FOV crop needs it
+        if self.camera_only:
+            self.mailbox.put(msg)                              # camera_only: images drive the pipeline
+        else:
+            self.images.add(_stamp_ns(msg.header.stamp), msg)  # decoded only if a scan pairs with it
 
     def _on_odom(self, msg: Odometry):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         self.ego.add(_stamp_ns(msg.header.stamp), pose_to_matrix((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)))
 
     def _on_points(self, msg: PointCloud2):
-        if self.camera_only:
+        if not self.camera_only:
+            self.mailbox.put(msg)
+
+    # ------------------------------------------------------------------ #
+    # Worker thread: the newest message in the mailbox, one at a time
+    def _work(self) -> None:
+        self._warm_up()                                        # CUDA keeps per-thread state: warm this one
+        self._warm.set()
+        while True:
+            msg = self.mailbox.get()
+            if msg is None:                                    # stop() closed the mailbox
+                return
+            try:
+                self._process_image(msg) if self.camera_only else self._process_scan(msg)
+            except Exception:
+                if not rclpy.ok():                             # shut down mid-scan: publishing fails
+                    return
+                traceback.print_exc()                          # one bad message must not stop the node
+
+    def stop(self) -> None:
+        """Stop the worker once the message it is processing is done (at shutdown)."""
+        self.mailbox.close()
+        self._worker.join()
+
+    def _process_image(self, msg: Image):
+        if self.calib is None:
             return
+        rgb = image_msg_to_rgb(msg.encoding, msg.height, msg.width, msg.step, msg.data)
+        out = self.model.predict(None, rgb_to_tensor(rgb), self.calib, modality="camera_only")
+        self._track_and_publish(out, msg.header, rgb, msg.header.frame_id)
+
+    def _process_scan(self, msg: PointCloud2):
         t0 = time.perf_counter()
         pts = pointcloud2_to_xyzi(msg.fields, msg.point_step, msg.data, msg.is_bigendian)
         if len(pts) == 0:
             return
-        rgb = self._latest_rgb
-        if self.calib is not None and rgb is not None:
+        rgb = image_frame = None
+        if self.calib is not None and (self.use_fusion or self.publish_debug):
+            img, skew_ns = self.images.nearest(_stamp_ns(msg.header.stamp), self.sync_wait_s)
+            self._skew_ms.append(np.nan if skew_ns is None else skew_ns / 1e6)
+            if img is not None:
+                rgb = image_msg_to_rgb(img.encoding, img.height, img.width, img.step, img.data)
+                image_frame = img.header.frame_id
+        shape = rgb.shape[:2] if rgb is not None else self._image_shape
+        if self.calib is not None and shape is not None:
             # restrict to the camera FOV, as in training (KITTI labels only cover it)
-            _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], rgb.shape[:2])
+            _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], shape)
             pts = pts[mask]
         points = torch.from_numpy(pts).to(self.device)
+        t1 = time.perf_counter()
 
-        if self.use_fusion and rgb is not None and self.calib is not None:
+        if self.use_fusion and rgb is not None:
             out = self.model.predict(points, rgb_to_tensor(rgb), self.calib, modality="fusion",
                                      image_shape=rgb.shape[:2])
-        else:
+        else:                                          # no image within the skew gate: as a camera dropout
             out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only")
-        n = self._track_and_publish(out, msg.header, rgb)
-        self.get_logger().debug(f"{len(pts)} pts -> {n} tracks in {(time.perf_counter() - t0) * 1000:.0f} ms")
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()                   # GPU time counts as the model's, not the first copy's
+        t2 = time.perf_counter()
+        n = self._track_and_publish(out, msg.header, rgb, image_frame)
+        t3 = time.perf_counter()
+        ms = (t3 - t0) * 1000
+        self.get_logger().debug(f"{len(pts)} pts -> {n} tracks in {ms:.0f} ms")
+        self._frame_ms.append(ms)
+        self._stage_ms.append((1000 * (t1 - t0), 1000 * (t2 - t1), 1000 * (t3 - t2 - self._debug_s),
+                               1000 * self._debug_s))
+        if len(self._frame_ms) % 50 == 0:              # throughput on this host, scan in -> objects out
+            recent = self._frame_ms[-50:]
+            sync = f"; {format_pairing(self._skew_ms[-50:], self.max_skew_ms)}" if self._skew_ms else ""
+            self.get_logger().info(f"{len(self._frame_ms)} scans processed ({self.mailbox.skipped} skipped while "
+                                   f"busy); last 50: {np.mean(recent):.0f} ms/scan mean, "
+                                   f"{np.percentile(recent, 99):.0f} ms p99 "
+                                   f"({format_stages(np.mean(self._stage_ms[-50:], axis=0))}){sync}")
 
-    def _track_and_publish(self, out: dict, header, rgb) -> int:
+    def _track_and_publish(self, out: dict, header, rgb, image_frame=None) -> int:
         keep = out["scores"] >= self.conf
         boxes = out["boxes"][keep].detach().cpu().numpy()
         scores = out["scores"][keep].detach().cpu().numpy()
         labels = out["labels"][keep].detach().cpu().numpy()
-        ego_T = self.ego.step(_stamp_ns(header.stamp)) if self.ego is not None else None
+        ego_T = self.ego.step(_stamp_ns(header.stamp), self.sync_wait_s) if self.ego is not None else None
         tracks = []
         for k, tracker in enumerate(self.trackers):          # a car track never takes a pedestrian
             m = labels == k
             tracks += tracker.update(boxes[m], scores[m], labels[m], ego_transform=ego_T)
         dicts = tracks_to_dicts(tracks)
         self._publish(dicts, header)
+        t = time.perf_counter()
         if self.publish_debug and rgb is not None and self.calib is not None:
-            self._publish_debug(rgb, dicts, header)
+            self._publish_debug(rgb, dicts, header, image_frame)
+        self._debug_s = time.perf_counter() - t
         return len(dicts)
 
     # ------------------------------------------------------------------ #
@@ -240,17 +350,16 @@ class PerceptNetNode(Node):
         self.pub_objects.publish(det_array)
         self.pub_markers.publish(marker_array)
 
-    def _publish_debug(self, rgb, track_dicts, header):
+    def _publish_debug(self, rgb, track_dicts, header, image_frame=None):
         from perceptnet.visualization.image_viz import draw_projected_boxes_3d
 
         boxes = np.array([d["center"] + d["size"] + [_yaw(d["orientation"])] for d in track_dicts]).reshape(-1, 7)
         labels = [d["label"] for d in track_dicts]
         bgr = draw_projected_boxes_3d(rgb[..., ::-1].copy(), boxes, self.calib, labels=labels)
-        msg = Image(header=header)
-        msg.header.frame_id = self._latest_image_header.frame_id if self._latest_image_header else "camera"
+        msg = Image(header=Header(stamp=header.stamp, frame_id=image_frame or "camera"))
         msg.height, msg.width = bgr.shape[:2]
         msg.encoding, msg.step = "bgr8", bgr.shape[1] * 3
-        msg.data = np.ascontiguousarray(bgr).tobytes()
+        msg.data = uint8_payload(bgr)
         self.pub_debug.publish(msg)
 
 
@@ -267,9 +376,17 @@ def main(args=None):
     node = PerceptNetNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):   # Ctrl-C / SIGINT (Humble raises the latter)
         pass
     finally:
+        node.stop()                            # the scan being processed finishes first
+        if node._frame_ms:                     # printed directly: the ROS logger may be shut down already
+            ms = np.array(node._frame_ms)
+            print(f"perceptnet_node: {len(ms)} scans processed ({node.mailbox.skipped} skipped while busy), "
+                  f"{ms.mean():.0f} ms/scan mean, {np.median(ms):.0f} median, {np.percentile(ms, 99):.0f} p99; "
+                  f"stage medians: {format_stages(np.median(node._stage_ms, axis=0))}", flush=True)
+        if node._skew_ms:
+            print(f"perceptnet_node: {format_pairing(node._skew_ms, node.max_skew_ms)}", flush=True)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -27,6 +27,7 @@ FILES = (
     "eval/val_score_head.json",           # score-fusion ablation
     "eval/val_score_first_stage.json",
     "eval/camera_2d.json",                # YOLO v8m 2D AP
+    "eval/nuscenes_*.json",               # zero-shot test on nuScenes-mini
     "benchmark/benchmark_*.json",         # latency, AP per backend, full pipeline
     "robustness/val.json",
     "tracking/fusion.json",

@@ -6,7 +6,7 @@
     track_iou_threshold: 0.1       # AB3DMOT association gate (3D IoU)
     max_track_age: 3
     use_tensorrt: false            # CUDA + TensorRT: run the engines below (else PyTorch)
-    lidar_engine: ""               # e.g. <engine dir>/pointpillars_int8.trt   (scripts/benchmark.py builds both)
+    lidar_engine: ""               # e.g. <engine dir>/pointpillars_fp16.trt   (scripts/benchmark.py builds both)
     camera_engine: ""              # e.g. <engine dir>/yolo_neck_fp16.trt
     modality: "fusion"             # fusion | lidar_only | camera_only (monocular fallback, driven by images)
     lidar_config: "configs/kitti_pointpillars.yaml"
@@ -18,6 +18,8 @@
     publish_debug_image: true
     odom_topic: ""                 # nav_msgs/Odometry of the LiDAR for ego-motion compensation ("" = off);
                                    # the launch file sets it when replaying a KITTI tracking sequence
+    max_sync_skew_ms: 50.0         # fuse a scan with the image nearest its stamp only within this (ADR-005)
+    sync_wait_ms: 20.0             # how long a scan waits for its image or pose when it arrives first
     # topics
     camera_topic: "/sensor/camera/image_raw"
     lidar_topic: "/sensor/lidar/points"

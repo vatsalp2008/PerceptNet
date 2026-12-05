@@ -26,6 +26,8 @@ def detections_to_anno(boxes, scores, labels, calib: Calibration, image_shape,
 
     The 2D ``bbox`` is the projected 3D box clipped to the image; the evaluator uses
     its height for the difficulty filter, exactly as the KITTI devkit does.
+    ``boxes_camera`` are the same boxes in KITTI's camera-frame label format (what the
+    result files hold and what the evaluator intersects).
     """
     boxes = np.asarray(torch.as_tensor(boxes).detach().cpu(), dtype=np.float64).reshape(-1, 7)
     scores = np.asarray(torch.as_tensor(scores).detach().cpu(), dtype=np.float64).reshape(-1)
@@ -37,6 +39,7 @@ def detections_to_anno(boxes, scores, labels, calib: Calibration, image_shape,
         "bbox": rois.reshape(-1, 4),
         "score": scores,
         "boxes_lidar": boxes,
+        "boxes_camera": boxes_lidar_to_camera(boxes, calib).reshape(-1, 7),
     }
 
 
@@ -48,7 +51,7 @@ def write_kitti_label_file(path, anno: dict, calib: Calibration) -> None:
     C++ devkit (``evaluate_object``) as an independent check of our numbers.
     """
     lines = []
-    boxes_cam = boxes_lidar_to_camera(anno["boxes_lidar"], calib)
+    boxes_cam = anno["boxes_camera"] if "boxes_camera" in anno else boxes_lidar_to_camera(anno["boxes_lidar"], calib)
     for i in range(len(anno["name"])):
         bl = anno["boxes_lidar"][i]
         x, y, z, l, w, h, ry = boxes_cam[i]
@@ -61,6 +64,25 @@ def write_kitti_label_file(path, anno: dict, calib: Calibration) -> None:
     Path(path).write_text("\n".join(lines) + ("\n" if lines else ""))
 
 
+class _FramesWithAnnotations(torch.utils.data.Dataset):
+    """``(sample, ground-truth annotation)`` per frame, so DataLoader workers can do the
+    file reading (cloud, image, calibration, labels) while the GPU predicts."""
+
+    def __init__(self, dataset, indices: Sequence[int]):
+        self.dataset, self.indices = dataset, list(indices)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, k: int):
+        sample = self.dataset[self.indices[k]]
+        return sample, self.dataset.get_annotation(sample["frame_id"])
+
+
+def _as_is(item):
+    return item
+
+
 def predict_dataset(
     predict_fn: Callable[[dict], dict],
     dataset,
@@ -69,6 +91,7 @@ def predict_dataset(
     frame_transform: Optional[Callable[[dict], dict]] = None,
     save_dir=None,
     log_every: int = 500,
+    num_workers: int = 0,
 ) -> Tuple[List[dict], List[dict], dict]:
     """Predict every frame and collect ``(gt_annos, dt_annos, timing)``.
 
@@ -76,15 +99,23 @@ def predict_dataset(
         predict_fn: ``sample -> {boxes, scores, labels}`` (LiDAR-frame boxes).
         dataset: a :class:`KITTIDataset` (uses ``__getitem__`` and ``get_annotation``).
         frame_transform: optional perturbation applied to each sample first
-            (robustness scenarios).
+            (robustness scenarios; seeded per frame, so worker order does not matter).
         save_dir: if set, KITTI-format result files are written there.
+        num_workers: DataLoader workers that load frames ahead of the model (0: load
+            in this process). Results are identical either way; on a network
+            filesystem the file reads, not the network, set the pace.
     """
     indices = list(range(len(dataset))) if indices is None else list(indices)
     if save_dir is not None:
         Path(save_dir).mkdir(parents=True, exist_ok=True)
+    frames = _FramesWithAnnotations(dataset, indices)
+    if num_workers > 0:
+        frame_iter = torch.utils.data.DataLoader(frames, batch_size=None, shuffle=False, num_workers=num_workers,
+                                                 collate_fn=_as_is, prefetch_factor=4)
+    else:
+        frame_iter = (frames[k] for k in range(len(frames)))
     gt_annos, dt_annos, times = [], [], []
-    for n, i in enumerate(indices):
-        sample = dataset[i]
+    for n, (sample, gt) in enumerate(frame_iter):
         if frame_transform is not None:
             sample = frame_transform(sample)
         t0 = time.perf_counter()
@@ -93,7 +124,7 @@ def predict_dataset(
         dt = detections_to_anno(out["boxes"], out["scores"], out["labels"], sample["calib"],
                                 sample["image_shape"], classes)
         dt_annos.append(dt)
-        gt_annos.append(dataset.get_annotation(sample["frame_id"]))
+        gt_annos.append(gt)
         if save_dir is not None:
             write_kitti_label_file(Path(save_dir) / f"{sample['frame_id']}.txt", dt, sample["calib"])
         if log_every and (n + 1) % log_every == 0:

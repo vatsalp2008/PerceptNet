@@ -60,7 +60,8 @@ def weights_fingerprint(model) -> str:
     return h.hexdigest()[:16]
 
 
-def build_trt_engines(model, backends, engine_dir: Path, calib_clouds, rebuild=False, calib_max=32):
+def build_trt_engines(model, backends, engine_dir: Path, calib_clouds, rebuild=False, calib_max=128,
+                      int8_method: str = "entropy"):
     """Export ONNX, build the requested engines; returns ``{backend: TRTBackboneHead}``.
 
     TensorRT >= 11 is strongly typed: FP16 needs a half-precision ONNX and INT8 a
@@ -76,7 +77,8 @@ def build_trt_engines(model, backends, engine_dir: Path, calib_clouds, rebuild=F
     engine_dir.mkdir(parents=True, exist_ok=True)
     # weights + INT8 recipe: a changed quantization setup rebuilds too
     stamp = engine_dir / "weights.sha1"
-    fingerprint = f"{weights_fingerprint(model)} int8=max,fp16:{','.join(HIGH_PRECISION_PREFIXES)}"
+    fingerprint = (f"{weights_fingerprint(model)} int8={int8_method}x{calib_max},"
+                   f"fp16:{','.join(HIGH_PRECISION_PREFIXES)}")
     if not rebuild and (not stamp.exists() or stamp.read_text().strip() != fingerprint):
         if any(engine_dir.glob("*.onnx")) or any(engine_dir.glob("*.trt")):
             print(f"{engine_dir} holds engines built from other weights: rebuilding", flush=True)
@@ -105,8 +107,9 @@ def build_trt_engines(model, backends, engine_dir: Path, calib_clouds, rebuild=F
                 if typed:
                     onnx_in = engine_dir / "pointpillars_dense_int8_qdq.onnx"
                     calib = torch.cat(batches[:calib_max]).cpu().numpy()
-                    print(f"quantizing ONNX to INT8 Q/DQ on {len(calib)} train frames ...", flush=True)
-                    quantize_onnx_int8(str(onnx32), str(onnx_in), calib)
+                    print(f"quantizing ONNX to INT8 Q/DQ ({int8_method} calibration) on {len(calib)} train "
+                          f"frames ...", flush=True)
+                    quantize_onnx_int8(str(onnx32), str(onnx_in), calib, method=int8_method)
                 else:
                     calibrator = BEVEntropyCalibrator(batches, str(engine_dir / "int8_calibration.cache"))
             print(f"building {engine.name} (TensorRT {'strongly' if typed else 'weakly'} typed) ...", flush=True)
@@ -127,7 +130,12 @@ def main(argv=None):
     p.add_argument("--runs", type=int, default=500)
     p.add_argument("--cpu-runs", type=int, default=20, help="timed runs for the (slow) CPU backend")
     p.add_argument("--eval-frames", type=int, default=0, help="val frames for AP (0 = whole split, -1 = skip)")
-    p.add_argument("--calib-frames", type=int, default=200, help="train frames for INT8 calibration")
+    p.add_argument("--calib-frames", type=int, default=200, help="train frames loaded for INT8 calibration")
+    p.add_argument("--int8-calib-max", type=int, default=128,
+                   help="BEV pseudo-images (of --calib-frames) the INT8 quantizer calibrates on")
+    p.add_argument("--int8-calib", default="entropy", choices=["max", "entropy"],
+                   help="ModelOpt INT8 calibration: entropy (KL) ranges that clip outliers, or per-tensor max "
+                        "(ADR-004: on the full val split max lost 2-3 Car AP, entropy 0.65)")
     p.add_argument("--engine-dir", default=str(REPO / "outputs" / "trt"))
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--pipeline", action="store_true",
@@ -176,7 +184,8 @@ def main(argv=None):
         if args.lidar_checkpoint is None:
             print("[info] random weights + random clouds: latency only")
 
-    trt_runners = build_trt_engines(model, backends, Path(args.engine_dir), calib_clouds, args.rebuild) \
+    trt_runners = build_trt_engines(model, backends, Path(args.engine_dir), calib_clouds, args.rebuild,
+                                    calib_max=args.int8_calib_max, int8_method=args.int8_calib) \
         if any(b.startswith("trt-") for b in backends) else {}
 
     results = {}
@@ -203,7 +212,7 @@ def main(argv=None):
               f"{e2e_stats['fps']:6.1f} FPS | dense p50 {dense_stats['p50_ms']:7.2f} ms", flush=True)
         if eval_ds is not None and not on_cpu:
             res, _ = evaluate_model(lambda s: net.predict(s["points"].to(dev), modality="lidar_only"), eval_ds,
-                                    classes, metrics=("3d",), log_every=0,
+                                    classes, metrics=("3d",), log_every=0, num_workers=4 if len(eval_ds) >= 100 else 0,
                                     interpolation="exact" if len(eval_ds) < 100 else "official")
             row["ap3d_moderate_R40"] = {c: res["3d"][c]["moderate"]["R40"] for c in classes}
             row["map3d_moderate_R40"] = float(np.mean(list(row["ap3d_moderate_R40"].values())))
@@ -237,7 +246,8 @@ def main(argv=None):
                     "fusion_checkpoint": args.fusion_checkpoint, "budget_ms": SPEC_BUDGET_MS}
         print("\n" + format_pipeline_table(stats, fastest, camera_backend))
         pnet.lidar.dense_backend = None
-        # accuracy of the deployed camera engine: fusion AP with it vs. the PyTorch camera
+        # accuracy of what is deployed: fusion AP with both engines (the LiDAR one feeds the
+        # fusion head its BEV features too), with the camera engine alone, and in PyTorch
         if pnet.camera.trt is not None and args.eval_frames >= 0:
             val_ids = read_split(lcfg["dataset"]["val_split"])
             n = args.eval_frames or len(val_ids)
@@ -248,19 +258,25 @@ def main(argv=None):
             def fusion_ap():
                 res, _ = evaluate_model(lambda s: pnet.predict(s["points"].to(device), s["image"], s["calib"],
                                                                modality="fusion", image_shape=s["image_shape"]),
-                                        fds, classes, metrics=("3d",), log_every=0,
+                                        fds, classes, metrics=("3d",), log_every=0, num_workers=4 if len(fds) >= 100 else 0,
                                         interpolation="exact" if len(fds) < 100 else "official")
                 return {c: res["3d"][c]["moderate"]["R40"] for c in classes}
 
             trt_cam = pnet.camera.trt
             ap_trt = fusion_ap()
+            ap_deployed = ap_trt
+            if trt_runners.get(fastest) is not None:
+                pnet.lidar.dense_backend = trt_runners[fastest]
+                ap_deployed = fusion_ap()
+                pnet.lidar.dense_backend = None
             pnet.camera.trt = None
             ap_torch = fusion_ap()
             pnet.camera.trt = trt_cam
             pipeline["fusion_ap3d_moderate_R40"] = {"pytorch_camera": ap_torch, "tensorrt_camera": ap_trt,
-                                                    "frames": len(fds)}
+                                                    "deployed": ap_deployed, "frames": len(fds)}
             print(f"fusion 3D AP (Mod, R40) on {len(fds)} frames: PyTorch camera {ap_torch} | "
-                  f"TensorRT FP16 camera {ap_trt}", flush=True)
+                  f"TensorRT FP16 camera {ap_trt} | deployed ({fastest} LiDAR + FP16 camera) {ap_deployed}",
+                  flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     meta = {"gpu": torch.cuda.get_device_name(0) if cuda else None, "torch": torch.__version__,
@@ -296,20 +312,34 @@ def build_camera_engine(camera, engine_dir: Path, half: bool = True, image_hw=(3
 
 
 MAX_CAR_AP_DROP = 1.0        # ADR-004: a lower precision ships only if Car Moderate AP drops < 1 point
-DEPLOY_RULE = f"fastest GPU backend whose Car Moderate 3D AP is within {MAX_CAR_AP_DROP} of PyTorch FP32"
+MIN_SPEEDUP = 0.10           # ... and only if it is at least this much faster end to end
+PRECISION = ("torch-gpu", "trt-fp32", "trt-fp16", "trt-int8")     # most precise first
+DEPLOY_RULE = (f"most precise GPU backend whose Car Moderate 3D AP is within {MAX_CAR_AP_DROP} of PyTorch FP32; "
+               f"a less precise one within that limit replaces it only when at least {MIN_SPEEDUP:.0%} faster "
+               f"end to end")
 
 
-def deployable_backend(results: dict, max_car_drop: float = MAX_CAR_AP_DROP) -> str:
-    """The LiDAR backend the pipeline would ship (ADR-004): the fastest GPU backend whose Car
-    Moderate 3D AP stays within ``max_car_drop`` points of PyTorch FP32; the fastest GPU
-    backend outright when AP was not measured."""
+def deployable_backend(results: dict, max_car_drop: float = MAX_CAR_AP_DROP,
+                       min_speedup: float = MIN_SPEEDUP) -> str:
+    """The LiDAR backend the pipeline would ship (ADR-004). Among the GPU backends whose Car
+    Moderate 3D AP stays within ``max_car_drop`` points of PyTorch FP32 (all of them when AP
+    was not measured), start from the most precise and step down a precision only when that
+    is at least ``min_speedup`` faster end to end than the current choice. INT8 and FP16 differ
+    by well under that once pillarization, decoding and NMS are counted, and which of the two is
+    faster changes from host to host, so the plain fastest would ship an arbitrary one."""
     gpu = [b for b in results if b != "torch-cpu"]
     base = results.get("torch-gpu", {}).get("ap3d_moderate_R40", {}).get("Car")
     if base is not None:
         ok = [b for b in gpu if "ap3d_moderate_R40" in results[b]
               and base - results[b]["ap3d_moderate_R40"]["Car"] < max_car_drop]
         gpu = ok or gpu
-    return min(gpu, key=lambda b: results[b]["end_to_end"]["p50_ms"])
+    p50 = {b: results[b]["end_to_end"]["p50_ms"] for b in gpu}
+    order = sorted(gpu, key=lambda b: PRECISION.index(b) if b in PRECISION else len(PRECISION))
+    pick = order[0]
+    for b in order[1:]:
+        if p50[b] < p50[pick] * (1.0 - min_speedup):
+            pick = b
+    return pick
 
 
 def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=0.3) -> dict:

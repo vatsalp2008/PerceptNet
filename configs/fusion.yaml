@@ -36,6 +36,9 @@ train:
   weight_decay: 0.01
   scheduler: cosine
   box_weight: 1.0
+  # BCE weight of each class's positives (Car, Pedestrian, Cyclist); null = 1 for all.
+  # Cyclists are the rarest positives (734 in train vs 14,351 cars), see ADR-001.
+  pos_weight: null
   camera_dropout: 0.2        # ADR-006: train with random camera loss so the head copes without it
   num_workers: 4
   checkpoint_dir: checkpoints/fusion

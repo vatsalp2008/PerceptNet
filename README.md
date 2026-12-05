@@ -12,22 +12,31 @@ across time with a 3D Kalman filter + Hungarian association (AB3DMOT).
 
 `PyTorch · PointPillars · YOLO v8 · ROI Fusion · AB3DMOT · TensorRT · ROS 2 · KITTI`
 
+![Tracked objects on KITTI tracking drive 0015: 3D boxes with track IDs in the camera image, and a bird's-eye view](docs/figures/tracks_fusion_0015.webp)
+
+*AB3DMOT tracks from fused detections on KITTI tracking drive 0015 (first 10 s): 3D boxes and
+track IDs projected into the camera image, and the bird's-eye view. `make video SEQ=0015`
+renders the whole drive.*
+
 > ### Status
 >
 > Trained and evaluated on KITTI (December 2026). Every number below is measured: detection on
-> the 3,769-frame val split, tracking on the 11 KITTI tracking val sequences that AB3DMOT uses.
+> the 3,769-frame val split, tracking on the 11 KITTI tracking val sequences that AB3DMOT uses,
+> a zero-shot test on nuScenes-mini, and the ROS 2 node replaying a recorded drive on two GPUs.
 > The JSON behind each table is in [`results/`](results/), and
 > [`results/RESULTS.md`](results/RESULTS.md) has every table with Easy / Hard, BEV and R11.
 >
-> **Met:** fusion beats LiDAR-only by +3.9 mAP (Car +7.9, Pedestrian +6.4); the full pipeline
-> runs in 17.4 ms (57.7 FPS) on an RTX A5000, inside every per-stage budget; losing the camera
-> falls back to LiDAR-only accuracy; the tracker keeps 0–4 ID switches per class.
+> **Met:** fusion beats LiDAR-only by +3.0 mAP (Car +5.9, Pedestrian +6.3); LiDAR-only Car
+> reaches 75.3 (> 75); with half the LiDAR points dropped, fusion loses 7% of its mAP (< 8%);
+> the full pipeline runs in 17.5 ms (57.6 FPS) on an RTX A5000, inside every per-stage budget;
+> TensorRT INT8 stays within the 1-point Car limit (FP16 ships: INT8 is not reliably faster);
+> the ROS 2 node keeps up with the 10 Hz sensor, fusing each scan with its own camera image;
+> the tracker keeps 0–4 ID switches per class.
 >
-> **Missed:** the LiDAR-only baseline is below the spec's targets (Car 73.1 vs > 75, Pedestrian
-> 44.4 vs > 55, Cyclist 58.1 vs > 60); fusion lowers Cyclist AP by 2.7; with half the LiDAR
-> points dropped, fusion loses 15% of its mAP (spec: < 8%); INT8 loses 1.0 Car AP, so FP16 ships
-> ([ADR-004](docs/ADR-004-tensorrt-int8.md)); the nuScenes loader is a stub, so there is no
-> cross-dataset result.
+> **Missed:** LiDAR-only Pedestrian (44.9 vs > 55) and Cyclist (59.2 vs > 60), where the
+> reference PointPillars reaches 51.4 / 62.9 through the same pipeline; fusion lowers Cyclist AP
+> by 3.3; Pedestrian MOTA stops at 74.9 (> 75); zero-shot on nuScenes the boxes rarely meet
+> KITTI's IoU thresholds (fusion: 7.4 Car 3D AP, 16.6 nuScenes mAP), and NDS is not computed.
 
 ---
 
@@ -90,32 +99,38 @@ copies a run's result files into [`results/`](results/) and rebuilds
 | Setting | Car @0.7 | Pedestrian @0.5 | Cyclist @0.5 | mAP |
 |---|---|---|---|---|
 | Camera only (2D AP, YOLO v8m fine-tuned on KITTI) | 95.82 | 68.86 | 52.93 | 72.54 |
-| LiDAR only (PointPillars) | 73.12 | 44.45 | 58.10 | 58.56 |
-| **Fusion (PointPillars + ROI fusion head)** | **81.00** | **50.87** | 55.36 | **62.41** |
-| Δ fusion − LiDAR | **+7.88** | **+6.42** | −2.74 | +3.86 |
+| LiDAR only (PointPillars) | 75.33 | 44.91 | 59.22 | 59.82 |
+| **Fusion (PointPillars + ROI fusion head)** | **81.25** | **51.25** | 55.92 | **62.81** |
+| Δ fusion − LiDAR | **+5.92** | **+6.34** | −3.30 | +2.99 |
+| *Reference: OpenPCDet's PointPillars weights, this pipeline* | *78.41* | *51.42* | *62.90* | *64.24* |
 
-Spec targets: LiDAR-only Car > 75, Pedestrian > 55, Cyclist > 60 (all missed); fusion Car ~77
-(beaten) with a +2–5 point gain on Pedestrian and Cyclist (beaten on Pedestrian, negative on
-Cyclist).
+Spec targets: LiDAR-only Car > 75 (met), Pedestrian > 55 and Cyclist > 60 (missed; the
+reference PointPillars, run through this pipeline and scored by KITTI's devkit, misses the
+Pedestrian target too); fusion Car ~77 (beaten) with a +2–5 point gain on Pedestrian and
+Cyclist (beaten on Pedestrian, negative on Cyclist). The LiDAR model matches the reference's
+architecture ([ADR-002](docs/ADR-002-pointpillars.md)) and trains with point dropout
+([ADR-006](docs/ADR-006-modality-dropout.md)); 3–7 points per class separate it from the
+reference.
 
 | Ablation | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
-| Fusion model, image removed at test time | 73.17 | 45.79 | 57.92 | 58.96 |
-| Second stage trained without images | 73.20 | 45.81 | 58.89 | 59.30 |
-| Fusion boxes, LiDAR scores (box refinement only) | 79.84 | 44.65 | 56.30 | 60.26 |
-| Fusion boxes, fusion-head scores only | 78.12 | 48.60 | 51.34 | 59.35 |
+| Fusion model, image removed at test time | 75.22 | 45.38 | 59.51 | 60.03 |
+| Second stage trained without images | 74.43 | 47.02 | 60.24 | 60.56 |
+| Fusion boxes, LiDAR scores (box refinement only) | 79.98 | 43.79 | 57.76 | 60.51 |
+| Fusion boxes, fusion-head scores only | 79.23 | 49.97 | 51.77 | 60.33 |
 | Camera only: monocular 3D fallback | 0.14 | 0.60 | 0.25 | 0.33 |
 
 - **The image is what helps.** Trained without images, the same second stage adds 0.7 mAP to
-  LiDAR-only; with images, 3.9.
+  LiDAR-only; with images, 3.0.
 - **Cars gain from localization, pedestrians from re-scoring.** Refining the boxes with image
-  features lifts Car to 79.8 on its own. Combining the LiDAR and fusion-head scores (geometric
+  features lifts Car to 80.0 on its own. Combining the LiDAR and fusion-head scores (geometric
   mean, fixed before any val run) brings the Pedestrian gain and beats either score alone
   ([ADR-001](docs/ADR-001-roi-fusion.md)).
 - **Cyclists lose.** The camera is weakest on them (2D AP 52.9), and fusion drops cyclists that
-  LiDAR-only finds: with loose matching (IoU 0.25) it trails LiDAR-only by 9.9 Cyclist AP.
+  LiDAR-only finds: with loose matching (IoU 0.25) it trails LiDAR-only by 10.4 Cyclist AP.
+  Weighting the classes in the head's loss did not bring them back (ADR-001).
 - **Losing the camera costs nothing extra.** With the image removed at test time the fusion
-  model scores 58.96 mAP, slightly above LiDAR-only ([ADR-006](docs/ADR-006-modality-dropout.md)).
+  model scores 60.03 mAP, slightly above LiDAR-only ([ADR-006](docs/ADR-006-modality-dropout.md)).
 - **The camera-only fallback is a placeholder.** YOLO boxes lifted to 3D with class mean sizes
   and depth from box height score near zero at the official IoU (9.9 mAP with loose matching):
   enough to keep objects in the output during a LiDAR outage, not accurate boxes.
@@ -128,32 +143,36 @@ val frames (20 runs on the CPU); AP on all 3,769 val frames.
 
 | Metric | PyTorch CPU | PyTorch GPU | TRT FP32 | **TRT FP16** | TRT INT8 |
 |---|---|---|---|---|---|
-| Latency p50 (ms) | 688.8 | 12.6 | 10.9 | **9.4** | 9.2 |
-| Latency p99 (ms) | 766.6 | 14.4 | 12.7 | **11.2** | 11.0 |
-| FPS | 1.4 | 78.5 | 90.7 | **104.9** | 107.3 |
-| Backbone + head p50 (ms) | 563.5 | 4.65 | 3.01 | **1.50** | 1.15 |
-| 3D AP Car Mod. (R40) | — | 73.12 | 73.12 | **73.13** | 72.11 |
-| Δ Car AP vs PyTorch FP32 | — | — | +0.00 | **+0.01** | −1.00 |
-| Δ mAP vs PyTorch FP32 | — | — | +0.02 | **−0.01** | −0.46 |
+| Latency p50 (ms) | 768.8 | 13.5 | 10.6 | **9.1** | 8.8 |
+| Latency p99 (ms) | 838.9 | 15.0 | 12.1 | **10.7** | 10.3 |
+| FPS | 1.3 | 73.7 | 93.6 | **108.1** | 112.2 |
+| Backbone + head p50 (ms) | 664.20 | 6.15 | 3.26 | **1.70** | 1.25 |
+| 3D AP Car Mod. (R40) | — | 75.33 | 75.34 | **75.31** | 74.68 |
+| Δ Car AP vs PyTorch FP32 | — | — | +0.01 | **−0.01** | −0.65 |
+| Δ mAP vs PyTorch FP32 | — | — | −0.01 | **−0.05** | −1.26 |
 
-INT8 is 0.2 ms faster than FP16 but loses 1.0 Car AP, which fails the spec's < 1% limit, so the
-pipeline ships FP16 ([ADR-004](docs/ADR-004-tensorrt-int8.md)). The network itself takes only
-1.5 ms of FP16's 9.4; pillarization, decoding and NMS take the rest.
+INT8 (entropy calibration) stays within the spec's 1-point Car limit (−0.65) but is only 0.3 ms
+faster end to end here, and was 0.3 ms slower in an earlier run on the same node: the network
+takes 1.7 ms of FP16's 9.1, and pillarization, decoding and NMS run on the host CPU. FP16 ships
+([ADR-004](docs/ADR-004-tensorrt-int8.md)).
 
 Full pipeline with the TensorRT FP16 engines, one frame at a time (20 warm-up and 300 timed runs
 over 50 val frames, a CUDA sync around each stage):
 
 | Stage | p50 (ms) | p99 (ms) | Spec budget (ms) |
 |---|---|---|---|
-| Camera: YOLO v8m backbone + FPN | 3.16 | 3.98 | < 5 |
-| LiDAR: PointPillars, decoding, NMS, proposal features | 11.12 | 12.76 | < 15 |
-| Fusion head: ROI projection, ROIAlign, MLP, re-scoring | 1.54 | 1.86 | < 5 with tracking |
-| Tracking: AB3DMOT, three classes | 1.32 | 2.53 | |
-| **End to end, stages in sequence** | **17.40** | **18.89** | **< 25** |
-| FPS (mean) | **57.7** | | > 40 |
+| Camera: YOLO v8m backbone + FPN | 3.20 | 3.24 | < 5 |
+| LiDAR: PointPillars, decoding, NMS, proposal features | 11.11 | 12.61 | < 15 |
+| Fusion head: ROI projection, ROIAlign, MLP, re-scoring | 1.58 | 1.84 | < 5 with tracking |
+| Tracking: AB3DMOT, three classes | 1.27 | 2.46 | |
+| **End to end, stages in sequence** | **17.45** | **18.88** | **< 25** |
+| FPS (mean) | **57.6** | | > 40 |
 
-With the PyTorch camera the pipeline takes 25.9 ms (39.2 FPS). The FP16 camera engine leaves
-fusion AP unchanged (62.42 mAP with either camera).
+With the PyTorch camera the pipeline takes 26.4 ms (38.2 FPS). The deployed engines leave fusion
+AP where it was: 81.24 / 51.02 / 55.92 against 81.26 / 51.25 / 55.91 in PyTorch (Car /
+Pedestrian / Cyclist). Times depend on the host: across three runs on two nodes (one with the
+INT8 LiDAR engine) the pipeline took 14.0–17.5 ms, while the LiDAR network's own time stayed
+at 1.2–1.7 ms; pillarization, decoding, NMS and the image upload run on or from the CPU.
 
 ### Modality robustness — KITTI val, Moderate 3D AP (R40)
 
@@ -162,44 +181,94 @@ Pedestrian and Cyclist; in brackets, the change from the model's own full-sensor
 
 | Scenario | LiDAR only | Fusion | Fusion − LiDAR |
 |---|---|---|---|
-| Full sensors | 58.56 | **62.41** | +3.86 |
-| Camera dropout (image features zeroed) | 58.56 | 58.96 (−6%) | +0.40 |
-| LiDAR 50% point dropout | 46.79 (−20%) | **53.02** (−15%) | +6.24 |
-| LiDAR 90% point dropout | 10.67 (−82%) | **18.19** (−71%) | +7.52 |
-| Camera dropout + LiDAR 50% dropout | 46.79 (−20%) | 46.97 (−25%) | +0.19 |
+| Full sensors | 59.82 | **62.81** | +2.99 |
+| Camera dropout (image features zeroed) | 59.82 | 60.03 (−4%) | +0.21 |
+| LiDAR 50% point dropout | 53.09 (−11%) | **58.23** (−7%) | +5.14 |
+| LiDAR 90% point dropout | 17.72 (−70%) | **27.25** (−57%) | +9.53 |
+| Camera dropout + LiDAR 50% dropout | 53.09 (−11%) | 52.49 (−16%) | −0.60 |
 | LiDAR missing (camera-only fallback) | 0.00 | 0.33 | +0.33 |
 
-- **Fusion degrades more slowly than LiDAR-only.** With half the points dropped it loses 15% of
-  its mAP against LiDAR-only's 20%, and its lead grows as the cloud thins (+3.9, +6.2, +7.5 mAP).
-  The spec expected less than 8% against 31%: fusion loses more than hoped, LiDAR-only less.
-- **Losing the camera falls back to LiDAR-only accuracy, not below it.** Without the image,
-  fusion stays level with LiDAR-only, also when the LiDAR is degraded (46.97 vs 46.79): zero-filled
-  image features are safe ([ADR-006](docs/ADR-006-modality-dropout.md)).
+- **With half the LiDAR points gone, fusion loses 7% of its mAP**, inside the spec's 8%, and
+  LiDAR-only 11% (the spec expected 31%). Its lead grows as the cloud thins (+3.0, +5.1, +9.5
+  mAP). Training the LiDAR model on randomly thinned scans brought this down from 15% and 20%
+  ([ADR-006](docs/ADR-006-modality-dropout.md)).
+- **Losing the camera falls back to LiDAR-only accuracy** on full scans (60.03 vs 59.82). With
+  the scan thinned as well, fusion ends 0.6 mAP below LiDAR-only: the zero-filled image features
+  cost a little there.
 - **Without LiDAR the fallback keeps objects, not boxes** (0.33 mAP at the official IoU).
 
 ### Tracking — KITTI tracking val, AB3DMOT protocol
 
 | | Car | Pedestrian | Cyclist |
 |---|---|---|---|
-| **Fused detections**: sAMOTA / MOTA | 93.79 / 87.22 | 80.83 / 74.47 | 68.67 / 61.80 |
-| ID switches / fragmentations | 0 / 86 | 3 / 326 | 0 / 14 |
-| **LiDAR-only detections**: sAMOTA / MOTA | 93.32 / 86.26 | 78.60 / 64.43 | 85.91 / 75.52 |
-| ID switches / fragmentations | 3 / 42 | 4 / 242 | 0 / 24 |
-| LiDAR-only, no ego-motion compensation: ID switches | 103 | 167 | 86 |
+| **Fused detections**: sAMOTA / MOTA | 91.88 / 87.16 | 80.44 / 74.90 | 68.53 / 61.20 |
+| ID switches / fragmentations | 1 / 61 | 3 / 302 | 0 / 8 |
+| **LiDAR-only detections**: sAMOTA / MOTA | 92.26 / 85.46 | 78.87 / 63.00 | 84.42 / 64.91 |
+| ID switches / fragmentations | 0 / 31 | 4 / 223 | 0 / 5 |
+| LiDAR-only, no ego-motion compensation: ID switches | 80 | 164 | 69 |
 | Ground-truth boxes (tracker upper bound): MOTA / ID switches | 99.95 / 0 | 99.93 / 7 | 100.00 / 0 |
 
-- Fused detections raise Pedestrian MOTA by 10 points (precision 94% vs 81%) and lower Cyclist
-  MOTA by 14 (recall 65% vs 95%), as in detection.
-- Ego-motion compensation keeps ID switches at 0–4 per class; without it there are 86–167
+- Fused detections raise Pedestrian MOTA by 12 points (precision 94% vs 81%) and lower Cyclist
+  MOTA by 4 (recall 63% vs 71%), as in detection.
+- Ego-motion compensation keeps ID switches at 0–4 per class; without it there are 69–164
   ([ADR-003](docs/ADR-003-ab3dmot.md)).
-- The spec's MOTA > 75 holds for cars with either detector and for cyclists with LiDAR-only
-  detections (75.5); Pedestrian peaks just short, at 74.5 with fused detections.
+- The spec's MOTA > 75 holds for cars with either detector; Pedestrian peaks just short, at 74.9
+  with fused detections, and cyclists reach 64.9 (LiDAR-only).
 - Caveat: the tracking sequences share drives with object-benchmark training frames, so these
   numbers are optimistic.
-- Cross-checked: AB3DMOT's own evaluation script, run on the same result files, agrees with our
-  port within 0.03 sAMOTA and 0.15 MOTA points on Python 3.12+. On older Python it reports lower
-  sAMOTA (fused detections: 90.60 / 78.20 / 62.24) because of a floating-point artifact in its
-  threshold sweep ([details](results/tracking/AB3DMOT_CROSSCHECK.md)).
+- Cross-checked on the first model's result files: AB3DMOT's own evaluation script agrees with
+  our port within 0.03 sAMOTA and 0.15 MOTA points on Python 3.12+. On older Python it reports
+  lower sAMOTA because of a floating-point artifact in its threshold sweep
+  ([details](results/tracking/AB3DMOT_CROSSCHECK.md)).
+
+### Zero-shot on nuScenes-mini
+
+The KITTI-trained models, unchanged, on nuScenes-mini's 404 keyframes (front camera, LiDAR
+boxes in its field of view), scored two ways: KITTI's Moderate 3D AP (R40) at KITTI's IoU
+thresholds, and nuScenes' own metrics, which match by center distance and report the box errors
+separately ([ADR-008](docs/ADR-008-evaluation-protocol.md)).
+
+| Setting | Model | 3D AP Car / Ped. / Cyc. | nuScenes mAP | Translation (m) / scale / heading (rad) error |
+|---|---|---|---|---|
+| As trained, one sweep | LiDAR only | 2.6 / 1.5 / 0.0 | 11.3 | 0.23 / 0.40 / 1.00 |
+| | Fusion | 7.4 / 3.7 / 2.5 | 16.6 | 0.33 / 0.42 / 1.13 |
+| Three sweeps, cloud moved to KITTI's sensor height | LiDAR only | 4.0 / 7.5 / 0.0 | 19.3 | 0.30 / 0.37 / 0.85 |
+| | Fusion | 8.3 / 10.9 / 0.7 | 31.0 | 0.25 / 0.37 / 0.80 |
+| ... and boxes scaled to nuScenes' mean sizes | LiDAR only | 4.6 / 9.2 / 2.4 | 19.3 | 0.30 / 0.29 / 0.85 |
+| | Fusion | 5.9 / 12.4 / 12.1 | 31.0 | 0.25 / 0.30 / 0.80 |
+
+- **Found, but not fitted.** KITTI's IoU thresholds put the transfer near zero, while nuScenes'
+  center-distance AP gives cars 28 (LiDAR only) and 39 (fusion). With loose IoU (Car 0.5,
+  others 0.25) the unchanged fusion model reaches 42.0 Car 3D AP (LiDAR only 30.5): the boxes
+  are near the objects, but their size and heading do not match nuScenes' labels.
+- **The sensor accounts for much of the gap.** nuScenes' LiDAR has 32 beams to KITTI's 64 and
+  sits at another height; merging three sweeps and aligning the height nearly doubles nuScenes
+  mAP without any training on nuScenes.
+- **Fusion helps more here than on KITTI:** +5 to +12 nuScenes mAP, against +3 mAP on KITTI.
+- NDS is not computed: it needs velocity and attribute outputs this detector does not have.
+  nuScenes-mini has only 23 Moderate cyclists, so Cyclist numbers are noise.
+
+### ROS 2 node — a recorded KITTI drive replayed as a bag
+
+`perceptnet_node` (fusion, tracking with ego-motion compensation, the debug image on) fed KITTI
+tracking drive 0015 (376 frames, 37.6 s) from a ROS 2 bag, at the recorded rate and twice as
+fast (`cluster/explorer/ros2_replay.sbatch`):
+
+| GPU, backend | Rate | Scans processed / skipped | Per scan, median / p99 | Camera image paired |
+|---|---|---|---|---|
+| RTX A5000, TensorRT FP16 | 1x | 352 / 24 | 46 / 76 ms | every scan |
+| RTX A5000, TensorRT FP16 | 2x | 331 / 41 | 51 / 78 ms | every scan |
+| V100, PyTorch | 1x | 363 / 12 | 56 / 74 ms | every scan |
+| V100, PyTorch | 2x | 286 / 90 | 59 / 90 ms | every scan |
+
+- **The node keeps up with the 10 Hz sensor on both GPUs.** Its skipped scans all fall in the
+  first seconds; at 2x it always takes the newest scan and skips the rest.
+- **With TensorRT the model is no longer the bottleneck:** it takes 19 ms of the 46. Decoding and
+  cropping the scan, the tracker, the messages and the debug image, all Python on the CPU,
+  take the rest.
+- **Each scan is fused with the image of the same timestamp** ([ADR-005](docs/ADR-005-temporal-sync.md)).
+  Getting there took four fixes outside the model, from a 171 ms message setter to the DDS
+  transport ([ADR-007](docs/ADR-007-ros2.md)).
 
 ### Figures
 
@@ -251,7 +320,13 @@ make train-camera       # optional: YOLO v8m fine-tuned on KITTI 2D boxes
 make train-fusion       # ROI fusion head on the frozen LiDAR + camera branches
 make evaluate robustness
 make track              # needs the KITTI tracking download
+make video SEQ=0015     # that drive as an MP4: projected 3D tracks + bird's-eye view (needs ffmpeg)
+make evaluate-nuscenes  # zero-shot on nuScenes-mini (see Dataset setup)
+make benchmark          # latency + AP per backend: PyTorch CPU/GPU, TensorRT FP32/FP16/INT8 (sm_75+)
 make results            # copy the result JSONs into results/, write results/RESULTS.md
+
+# 5. ROS 2 (Docker): record a KITTI tracking drive as a bag, replay it into the node at 1x / 2x
+make ros2-build && make ros2-record SEQ=0001 && make ros2-replay SEQ=0001 RATE=2.0
 ```
 
 All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/metrics.jsonl`
@@ -269,8 +344,11 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
   Moderate / Hard difficulty filters, Van and Person_sitting ignored for Car and Pedestrian,
   too-small detections ignored, DontCare regions for the 2D metric, IoU 0.7 / 0.5 / 0.5, and
   AP at 40 recall points (R40, current leaderboard) and 11 (R11, older papers). The headline
-  number is Moderate 3D AP (R40). `scripts/evaluate.py --save-dir` also writes KITTI-format
-  result files for an independent check with the official C++ devkit.
+  number is Moderate 3D AP (R40). Boxes are intersected in the camera frame, as the devkit
+  does. `scripts/evaluate.py --save-dir` writes KITTI-format result files, and
+  `cluster/explorer/kitti_devkit.sh` scores them with KITTI's official C++ devkit, which
+  agrees with the port within 0.02 AP R40 (0.04 R11) in every class, difficulty and metric for
+  the final models ([cross-check](results/eval/KITTI_DEVKIT_CROSSCHECK.md)).
 * **Field of view.** KITTI labels cover only the front camera's view, so LiDAR points and
   detections outside the image are dropped in training and evaluation.
 * **Tracking.** `scripts/track.py` runs on AB3DMOT's 11 validation sequences of the KITTI
@@ -283,6 +361,13 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
   which agrees with the port ([cross-check](results/tracking/AB3DMOT_CROSSCHECK.md)).
   Caveat: the tracking sequences come from the same drives as some object-benchmark
   training frames, so detector-based tracking numbers are optimistic.
+* **nuScenes, zero-shot.** `perceptnet/data/nuscenes_dataset.py` turns nuScenes-mini keyframes
+  into KITTI-style frames (LiDAR in the vehicle's axes, the front camera resized to KITTI's focal
+  length, KITTI's classes and difficulty rules), and `scripts/evaluate_nuscenes.py` scores the
+  KITTI-trained models on them, unchanged, with the KITTI metric and with nuScenes' own
+  center-distance AP and translation / scale / orientation errors
+  (`perceptnet/evaluation/nuscenes_metrics.py`; three classes and the front camera only, no NDS)
+  ([ADR-008](docs/ADR-008-evaluation-protocol.md)).
 
 ---
 
@@ -292,13 +377,13 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
 |---|---|---|
 | Data loader, calibration, splits, FOV filter, GT sampling (Module 1) | CPU | ✅ implemented + tested |
 | Camera branch — YOLO v8 pixel-aligned FPN features (Module 2) | CPU/MPS/GPU | ✅ YOLO v8m fine-tuned on KITTI 2D boxes (100 epochs): 2D AP 95.8 / 68.9 / 52.9 (Car / Ped / Cyc, Moderate) |
-| LiDAR branch — PointPillars, direction classifier, rotated NMS (Module 3) | CPU test / GPU train | ✅ trained 80 epochs on KITTI: 3D AP 73.1 / 44.4 / 58.1, below the spec's targets |
-| Fusion — ROI fusion head + training loop (Module 4) | CPU test / GPU train | ✅ trained 20 epochs on the frozen branches: 3D AP 81.0 / 50.9 / 55.4; refines the LiDAR proposals' boxes and re-scores them (geometric mean, ADR-001) |
+| LiDAR branch — PointPillars, direction classifier, rotated NMS (Module 3) | CPU test / GPU train | ✅ trained 80 epochs on KITTI with point dropout: 3D AP 75.3 / 44.9 / 59.2; Car meets the spec's target, Pedestrian and Cyclist do not (ADR-002) |
+| Fusion — ROI fusion head + training loop (Module 4) | CPU test / GPU train | ✅ trained 20 epochs on the frozen branches: 3D AP 81.3 / 51.3 / 55.9; refines the LiDAR proposals' boxes and re-scores them (geometric mean, ADR-001) |
 | Camera-only fallback — monocular geometric lifting of YOLO boxes (Module 4) | CPU/GPU | ✅ tested; used when LiDAR is missing (`camera_only`, or automatically by `fusion` on an empty cloud); a simple geometric baseline: 0.3 3D mAP at the official IoU |
-| Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ on the 11 KITTI tracking val sequences with fused detections: MOTA 87.2 / 74.5 / 61.8, 0 / 3 / 0 ID switches |
-| ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ LiDAR engines FP32 / FP16 / INT8 (ModelOpt Q/DQ, head kept FP16) and a YOLO backbone + neck FP16 engine, built and benchmarked on an RTX A5000 (TensorRT 11.5); FP16 ships (INT8 fails the accuracy rule); full pipeline 17.4 ms, within every per-stage budget (ADR-004) |
-| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86): player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking (checked on real frames of sequence 0001); `camera_only` mode runs on camera frames alone |
-| Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol) | CPU | ✅ implemented + tested |
+| Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ on the 11 KITTI tracking val sequences with fused detections: MOTA 87.2 / 74.9 / 61.2, 1 / 3 / 0 ID switches |
+| ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ LiDAR engines FP32 / FP16 / INT8 (ModelOpt Q/DQ, head kept FP16) and a YOLO backbone + neck FP16 engine, built and benchmarked on an RTX A5000 (TensorRT 11.5); FP16 ships (INT8 stays within the accuracy limit but is not reliably faster); full pipeline 17.5 ms, within every per-stage budget (ADR-004) |
+| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay on an RTX A5000 with TensorRT (46 ms per scan) and a V100 with PyTorch (56 ms); `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
+| Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol), zero-shot nuScenes with nuScenes' metrics | CPU | ✅ implemented + tested; KITTI AP cross-checked against KITTI's devkit, MOT against AB3DMOT's script |
 
 ---
 
@@ -306,14 +391,18 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
 
 ```
 perceptnet/        data · models · tracking · fusion · evaluation · optimization · visualization · ros2
-scripts/           train_lidar · train_fusion · train_camera · create_gt_database · evaluate · robustness · track
-                   benchmark · export_onnx · visualize · plot_training · plot_tracks · report · collect_results · infer_ros
-cluster/explorer/  Slurm jobs: env setup, GPU smoke test, training, evaluation, tracking, benchmark
+scripts/           train_lidar · train_fusion · train_camera · create_gt_database · evaluate · evaluate_nuscenes
+                   robustness · track · benchmark · export_onnx · visualize · plot_training · plot_tracks
+                   render_tracks_video · report · collect_results · infer_ros
+cluster/explorer/  Slurm jobs: env setup, training, evaluation, tracking, benchmark, nuScenes, KITTI devkit,
+                   demo video, ROS 2 replay
 configs/           kitti_pointpillars.yaml · fusion.yaml · ros2.yaml
 results/           measured results: the JSON behind the README tables + RESULTS.md (`make results`)
 tests/             unit tests + tests/fixtures/mini_kitti (committed, runs with zero download)
 docs/              ADR-001 … ADR-008, architecture, figures
-docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node)
+docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node) · perceptnet_ros2_cuda.def (node on
+                   GPU clusters, Apptainer) · ros2_bag.sh (record / replay KITTI drives as ROS 2 bags) ·
+                   fastdds_shm.xml (DDS over shared memory for the replay)
 ```
 
 ---
@@ -348,6 +437,11 @@ data cannot be auto-downloaded.
 5. For tracking, also download the *tracking* benchmark
    (`data_tracking_{velodyne,image_2,label_2,calib,oxts}`) into `data/kitti_tracking/training/`;
    `oxts` (GPS/IMU) gives the ego poses used for ego-motion compensation.
+
+For the zero-shot test, download **nuScenes-mini** (free account at
+[nuscenes.org](https://www.nuscenes.org/nuscenes#download), non-commercial terms) and unpack it into
+`data/nuscenes/{v1.0-mini, samples, sweeps}`. Only its tables, `LIDAR_TOP` and `CAM_FRONT` are read;
+the nuScenes devkit is not needed.
 
 The committed `tests/fixtures/mini_kitti/` lets the test suite and demos run **without** downloading
 anything.

@@ -80,6 +80,7 @@ def main(argv=None):
                         "(the loose thresholds monocular papers also report)")
     p.add_argument("--smoke", action="store_true", help="fixture frames (untrained unless checkpoints given)")
     p.add_argument("--device", default="auto")
+    p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
     args = p.parse_args(argv)
 
     lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
@@ -121,7 +122,8 @@ def main(argv=None):
     for mod in modalities:
         save = Path(args.save_dir) / mod if args.save_dir else None
         res, timing = evaluate_model(predict_fn(model, mod, device), dataset, classes,
-                                     min_overlaps=min_overlaps, interpolation=interpolation, save_dir=save)
+                                     min_overlaps=min_overlaps, interpolation=interpolation, save_dir=save,
+                                     num_workers=0 if args.smoke else args.workers)
         all_results[mod], timings[mod] = res, timing
         print(f"\n=== {mod}  ({timing['mean_ms']:.1f} ms/frame)\n{format_kitti_results(res, 'R40')}")
         print(format_kitti_results(res, "R11"))

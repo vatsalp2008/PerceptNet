@@ -46,6 +46,7 @@ def main(argv=None):
     p.add_argument("--scenarios", nargs="+", default=None)
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--device", default="auto")
+    p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
     args = p.parse_args(argv)
 
     lcfg = yaml.safe_load(Path(args.lidar_config).read_text())
@@ -80,7 +81,7 @@ def main(argv=None):
     print(f"robustness: {[s.name for s in scenarios]} x {list(fns)} on {len(dataset)} frames")
     results = run_robustness_study(fns, dataset, classes, scenarios,
                                    min_overlaps=lcfg.get("eval", {}).get("iou_thresholds"),
-                                   interpolation=interpolation)
+                                   interpolation=interpolation, num_workers=0 if args.smoke else args.workers)
     table = format_robustness_table(results, classes=classes)
     print("\n" + table)
     out_dir = REPO / "outputs" / "robustness"

@@ -330,13 +330,32 @@ def _dontcare_overlaps(dt_anno: dict, gt_anno: dict) -> np.ndarray:
     return np.where(area > 0, inter / np.maximum(area, 1e-9), 0.0)
 
 
+def camera_boxes_upright(boxes_cam: np.ndarray) -> np.ndarray:
+    """KITTI camera-frame boxes ``[x, y (bottom), z, l, w, h, ry]`` as ``[x, y, z (center),
+    dx, dy, dz, heading]`` boxes in the frame ``x' = z, y' = -x, z' = -y``.
+
+    The map only permutes and flips the camera axes, so it is rigid: IoUs computed on its
+    output equal the devkit's, which intersects boxes in the camera frame. Converting the
+    labels to the LiDAR frame instead keeps each box upright about the LiDAR's z axis,
+    while the camera frame is tilted from it by a fraction of a degree; that nudges small
+    boxes near the IoU threshold across it.
+    """
+    b = np.asarray(boxes_cam, dtype=np.float64).reshape(-1, 7)
+    x, y, z, length, width, height, ry = b.T
+    return np.stack([z, -x, -y + height / 2, length, width, height, -ry - np.pi / 2], axis=1)
+
+
 def _frame_overlaps(dt_anno: dict, gt_anno: dict, metric: str) -> np.ndarray:
     if metric == "2d":
         out = iou_2d(np.asarray(dt_anno["bbox"]).reshape(-1, 4), np.asarray(gt_anno["bbox"]).reshape(-1, 4))
         out[:, np.asarray(gt_anno["name"]) == "DontCare"] = 0.0
         return out
-    dt = np.asarray(dt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
-    gt = np.asarray(gt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
+    if "boxes_camera" in dt_anno and "boxes_camera" in gt_anno:     # as the devkit: camera frame
+        dt = camera_boxes_upright(dt_anno["boxes_camera"])
+        gt = camera_boxes_upright(gt_anno["boxes_camera"])
+    else:
+        dt = np.asarray(dt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
+        gt = np.asarray(gt_anno["boxes_lidar"], dtype=np.float64).reshape(-1, 7)
     out = np.zeros((len(dt), len(gt)))
     real = ~np.isnan(gt).any(axis=1)                     # DontCare rows have no box
     if len(dt) and real.any():

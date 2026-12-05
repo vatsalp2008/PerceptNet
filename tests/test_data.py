@@ -5,7 +5,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from perceptnet.data.augmentation import flip_along_x, rotate_about_z, scale_scene
+from perceptnet.data.augmentation import (
+    AugmentationPipeline,
+    drop_points_random,
+    flip_along_x,
+    rotate_about_z,
+    scale_scene,
+)
 from perceptnet.data.kitti_dataset import (
     KITTIDataset,
     kitti_collate_fn,
@@ -118,6 +124,28 @@ def test_rotate_then_unrotate_is_identity():
     p2, b2 = rotate_about_z(p1, b1, -0.3)
     assert np.allclose(p2, pts, atol=1e-9)
     assert np.allclose(b2[:, :6], boxes[:, :6], atol=1e-9)
+
+
+def test_point_dropout_off_by_default_and_draws_nothing():
+    pts = np.random.default_rng(0).random((1000, 4))
+    rng = np.random.default_rng(5)
+    assert drop_points_random(pts, rng) is pts
+    assert rng.random() == np.random.default_rng(5).random()      # the stream was not touched
+    a = AugmentationPipeline(seed=3)(pts, np.zeros((0, 7)))[0]
+    b = AugmentationPipeline(seed=3, point_dropout_prob=0.0, point_dropout_max=0.6)(pts, np.zeros((0, 7)))[0]
+    assert np.array_equal(a, b)                                    # seeded runs reproduce exactly
+
+
+def test_point_dropout_rate_stays_within_range():
+    pts = np.random.default_rng(0).random((20000, 4))
+    rng = np.random.default_rng(1)
+    kept = [len(drop_points_random(pts, rng, prob=1.0, max_rate=0.6)) / len(pts) for _ in range(200)]
+    assert min(kept) > 0.38 and max(kept) <= 1.0                   # never more than ~60% dropped
+    assert abs(np.mean(kept) - 0.7) < 0.03                         # rate ~ U(0, 0.6): 30% dropped on average
+    boxes = np.random.default_rng(2).random((3, 7))
+    _, b = AugmentationPipeline(seed=0, point_dropout_prob=1.0, point_dropout_max=0.6,
+                                flip_prob=0.0, rot_range=(0, 0), scale_range=(1, 1))(pts, boxes)
+    assert np.allclose(b, boxes)                                   # boxes are kept
 
 
 def test_scale_scene():

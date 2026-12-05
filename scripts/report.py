@@ -43,6 +43,12 @@ TRACKING_RUNS = {
     "oracle": "Ground-truth boxes as detections (tracker upper bound)",
     "oracle_no_ego": "Ground-truth boxes, no ego-motion compensation (ablation)",
 }
+NUSCENES_RUNS = {   # outputs/eval/nuscenes_<name>.json, written by cluster/explorer/nuscenes.sbatch
+    "zero_shot": "as trained on KITTI",
+    "adapted": "sensor height aligned + 3 LiDAR sweeps",
+    "sizes": "+ boxes scaled to nuScenes' mean sizes",
+    "loose": "as trained, loose matching (IoU 0.5 / 0.25 / 0.25)",
+}
 
 
 def _fmt(aps: dict) -> str:
@@ -159,7 +165,9 @@ def benchmark_section(files) -> list:
             ap = pl.get("fusion_ap3d_moderate_R40")
             if ap:
                 out += [f"Fusion 3D AP (Moderate, R40) on {ap['frames']} val frames with the PyTorch camera "
-                        f"{_fmt(ap['pytorch_camera'])} vs the TensorRT FP16 camera {_fmt(ap['tensorrt_camera'])}.", ""]
+                        f"{_fmt(ap['pytorch_camera'])} vs the TensorRT FP16 camera {_fmt(ap['tensorrt_camera'])}"
+                        + (f"; deployed ({pl['lidar_backend']} LiDAR engine and the camera engine) "
+                           f"{_fmt(ap['deployed'])}" if "deployed" in ap else "") + ".", ""]
     return out
 
 
@@ -169,6 +177,50 @@ def robustness_section(rob) -> list:
     return ["## Modality robustness — KITTI val (3D AP R40, Moderate)", "",
             f"_{rob['frames']} val frames; every corruption is seeded per frame, so models see identical inputs._", "",
             format_robustness_table(rob["results"], classes=CLASSES), ""]
+
+
+def nuscenes_section(edir: Path, val=None) -> list:
+    """Zero-shot test on nuScenes (the KITTI models unchanged), with KITTI val for reference."""
+    runs = [(title, d) for name, title in NUSCENES_RUNS.items() if (d := _load(edir / f"nuscenes_{name}.json"))]
+    if not runs:
+        return []
+    first = runs[0][1]
+    gt = ", ".join(f"{c} {n}" for c, n in first["moderate_gt"].items())
+    out = ["## Generalization — nuScenes-mini, zero-shot (3D AP R40, Moderate)", "",
+           f"_{first['frames']} keyframes of {first['dataset']}: the front camera's field of view, KITTI's classes "
+           f"and difficulty rules (Moderate objects: {gt}). Nothing is trained or tuned on nuScenes; "
+           "Cyclist has too few objects to be more than indicative._", "",
+           "| Data | Setting | Model | Car | Pedestrian | Cyclist |", "|---|---|---|---|---|---|"]
+    if val:
+        for mod in ("lidar_only", "fusion"):
+            if mod in val["results"]:
+                out.append(f"| KITTI val | reference | {mod} | "
+                           + " | ".join(f"{_mod(val['results'][mod], '3d', c):.2f}" for c in CLASSES) + " |")
+    for title, d in runs:
+        for mod, res in d["results"].items():
+            out.append(f"| nuScenes-mini | {title} | {mod} | " + " | ".join(f"{_mod(res, '3d', c):.2f}" for c in CLASSES)
+                       + " |")
+    out.append("")
+    rows, seen = [], set()
+    for title, d in runs:
+        setting = (d.get("sweeps"), d.get("align_height"), d.get("size_adapt"))
+        if not d.get("nuscenes_metrics") or setting in seen:
+            continue                     # the same detections under another IoU threshold score the same here
+        seen.add(setting)
+        for mod, m in d["nuscenes_metrics"].items():
+            ap = [f"{m['classes'][c]['mAP']:.1f}" if c in m["classes"] else "—" for c in CLASSES]
+            s = m["summary"]
+            rows.append(f"| {title} | {mod} | {s['mAP']:.1f} | " + " | ".join(ap)
+                        + f" | {s['mATE']:.2f} | {s['mASE']:.2f} | {s['mAOE']:.2f} |")
+    if rows:
+        out += ["### The same detections, nuScenes metrics", "",
+                "_nuScenes' own definitions: AP from matching by center distance (averaged over 0.5 / 1 / 2 / 4 m), "
+                "and the errors of the matches at 2 m: ATE translation (m), ASE 1 − IoU of the sizes, AOE heading "
+                "(rad). On KITTI's classes in the front camera's view; objects no sensor point hit, and those "
+                "beyond 50 m (cars) or 40 m, are not counted. No velocity or attributes are predicted, so no NDS._", "",
+                "| Setting | Model | mAP | Car | Pedestrian | Cyclist | mATE (m) | mASE | mAOE (rad) |",
+                "|---|---|---|---|---|---|---|---|---|", *rows, ""]
+    return out
 
 
 def tracking_section(tdir: Path) -> list:
@@ -204,6 +256,7 @@ def main(argv=None):
     lines += scoring_section(val, by_rule)
     lines += benchmark_section(sorted((o / "benchmark").glob("benchmark_*.json")))
     lines += robustness_section(_load(o / "robustness" / "val.json"))
+    lines += nuscenes_section(o / "eval", val)
     lines += tracking_section(o / "tracking")
     out = Path(args.out) if args.out else o / "RESULTS.md"
     out.parent.mkdir(parents=True, exist_ok=True)

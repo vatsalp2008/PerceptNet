@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from perceptnet.data.calibration import boxes_camera_to_lidar, boxes_lidar_to_camera
 from perceptnet.data.kitti_dataset import KITTIDataset, load_kitti_labels, read_split
@@ -159,8 +160,28 @@ def test_lidar_pipeline_overfits_fixture(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("train_lidar", Path(__file__).parents[1] / "scripts" / "train_lidar.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mod.main(["--fixture", "--overfit", "2", "--epochs", "100", "--eval-every", "0", "--workers", "0",
-              "--device", "cpu", "--checkpoint-dir", str(tmp_path / "ckpt")])
+    # 100 steps are too few for BatchNorm running statistics at the config's momentum of 0.01
+    # (an average over ~100 steps, fine for the 74k-step KITTI run): track them at 0.1 here
+    cfg = yaml.safe_load((Path(__file__).parents[1] / "configs" / "kitti_pointpillars.yaml").read_text())
+    cfg["model"]["norm_momentum"] = 0.1
+    (tmp_path / "cfg.yaml").write_text(yaml.safe_dump(cfg))
+    mod.main(["--config", str(tmp_path / "cfg.yaml"), "--fixture", "--overfit", "2", "--epochs", "100",
+              "--eval-every", "0", "--workers", "0", "--device", "cpu", "--checkpoint-dir", str(tmp_path / "ckpt")])
     rec = json.loads((tmp_path / "ckpt" / "last_eval.json").read_text())
     assert rec["mAP3d_mod_R40"] > 90, rec["mAP3d_mod_R40"]
     assert (tmp_path / "ckpt" / "last.pth").exists() and (tmp_path / "ckpt" / "pointpillars.pth").exists()
+
+
+def test_fusion_loss_pos_weight_scales_only_that_class_positives():
+    from perceptnet.training import fusion_loss
+
+    logits = torch.tensor([[0.3, -0.2, -1.0], [0.5, 0.1, 0.2]])
+    fused = {"cls_logits": logits, "box_refine": torch.zeros(2, 7)}
+    t = {"cls_target": torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]),   # a cyclist, a background proposal
+         "cls_weight": torch.ones(2), "reg_mask": torch.zeros(2, dtype=torch.bool), "reg_target": torch.zeros(2, 7)}
+    base = fusion_loss(fused, t)["cls_loss"]
+    weighted = fusion_loss(fused, t, pos_weight=[1.0, 1.0, 4.0])["cls_loss"]
+    pos_term = torch.nn.functional.softplus(-logits[0, 2])                 # BCE of the cyclist positive
+    assert torch.allclose(weighted - base, 3.0 * pos_term / 2)             # mean over the 2 proposals
+    t["cls_target"][0, 2] = 0.0                                            # no positives: weights change nothing
+    assert torch.allclose(fusion_loss(fused, t)["cls_loss"], fusion_loss(fused, t, pos_weight=[1, 1, 4.0])["cls_loss"])

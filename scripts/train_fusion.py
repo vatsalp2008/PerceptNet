@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from perceptnet.data.augmentation import drop_points_random  # noqa: E402
 from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
@@ -66,6 +67,10 @@ def parse_args(argv=None):
     p.add_argument("--lidar-checkpoint", default=None)
     p.add_argument("--camera-weights", default=None)
     p.add_argument("--no-camera", action="store_true", help="train the second stage on LiDAR features only")
+    p.add_argument("--pos-weight", type=float, nargs="+", default=None, metavar="W",
+                   help="override train.pos_weight: BCE weight of each class's positives, in class order")
+    p.add_argument("--point-dropout", type=float, nargs=2, default=None, metavar=("PROB", "MAX_RATE"),
+                   help="override train.point_dropout_prob / point_dropout_max (ADR-006)")
     p.add_argument("--data-root", default=None)
     p.add_argument("--checkpoint-dir", default=None)
     p.add_argument("--epochs", type=int, default=None)
@@ -91,6 +96,10 @@ def main(argv=None):
     gen = torch.Generator().manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     fcfg = yaml.safe_load(Path(args.config).read_text())
+    if args.pos_weight is not None:        # recorded in the run's config.yaml with everything else
+        fcfg["train"]["pos_weight"] = list(args.pos_weight)
+    if args.point_dropout is not None:
+        fcfg["train"]["point_dropout_prob"], fcfg["train"]["point_dropout_max"] = args.point_dropout
     lidar_cfg_path = Path(args.lidar_config or REPO / fcfg.get("lidar_config", "configs/kitti_pointpillars.yaml"))
     lcfg = yaml.safe_load(lidar_cfg_path.read_text())
     tcfg, tgt = fcfg["train"], fcfg["targets"]
@@ -150,7 +159,7 @@ def main(argv=None):
         fused = head(feats, roi, camera_available=roi is not None, image_valid=valid)
         targets = fusion_targets(boxes, sample["boxes_3d"], sample["labels"], len(classes),
                                  tgt["fg_iou"], tgt["bg_iou"])
-        return fusion_loss(fused, targets, tcfg.get("box_weight", 1.0))
+        return fusion_loss(fused, targets, tcfg.get("box_weight", 1.0), pos_weight=tcfg.get("pos_weight"))
 
     if args.smoke:
         print("[smoke] fusion-head training step on the mini-KITTI fixture")
@@ -179,7 +188,8 @@ def main(argv=None):
     if args.no_camera and not args.checkpoint_dir:
         ckpt_dir = ckpt_dir.with_name(ckpt_dir.name + "_no_camera")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    meta = {"image_channels": image_channels, "camera": camera is not None,
+    (ckpt_dir / "config.yaml").write_text(yaml.safe_dump(fcfg))
+    meta = {"image_channels": image_channels, "camera": camera is not None, "pos_weight": tcfg.get("pos_weight"),
             "camera_half": bool(camera is not None and camera.half),
             "camera_weights": args.camera_weights or fcfg["camera"]["weights"], "lidar_checkpoint": str(lidar_ckpt)}
     metrics_path = ckpt_dir / "metrics.jsonl"
@@ -215,7 +225,7 @@ def main(argv=None):
             res, timing = evaluate_model(fn, val_set, classes,
                                          min_overlaps=lcfg.get("eval", {}).get("iou_thresholds"),
                                          interpolation="exact" if len(val_set) < 100 else "official",
-                                         log_every=0)
+                                         log_every=0, num_workers=min(4, workers))
             out[name] = {"results": res, "mAP3d_mod_R40": moderate_map(res, "3d"),
                          "mAPbev_mod_R40": moderate_map(res, "bev"), "ms_per_frame": timing["mean_ms"]}
             if name == "lidar_only":
@@ -228,8 +238,12 @@ def main(argv=None):
     eval_every = args.eval_every if args.eval_every is not None else tcfg.get("eval_every", 5)
     log_every = tcfg.get("log_every", 200)
     dropout = tcfg.get("camera_dropout", 0.2)
+    # random LiDAR point dropout (ADR-006): thinned scans keep camera and LiDAR aligned,
+    # unlike flips or rotations, so the head can see degraded proposals during training
+    pd_prob, pd_max = tcfg.get("point_dropout_prob", 0.0), tcfg.get("point_dropout_max", 0.0)
     print(f"training fusion head on {frames_per_epoch} frames/epoch ({batch_frames} frames/step), "
-          f"camera={'on' if camera else 'off'} (dropout {dropout if camera else '-'}), epochs "
+          f"camera={'on' if camera else 'off'} (dropout {dropout if camera else '-'}), "
+          f"point dropout {pd_prob} x U(0, {pd_max}), epochs "
           f"{start_epoch + 1}..{epochs}, device {device}; validating on {len(val_set)} frames")
 
     head.train()
@@ -248,6 +262,8 @@ def main(argv=None):
             if i >= frames_per_epoch:
                 break
             camera_on = camera is not None and rng.random() >= dropout
+            if pd_prob > 0:
+                sample["points"] = torch.from_numpy(drop_points_random(sample["points"].numpy(), rng, pd_prob, pd_max))
             losses = frame_loss(sample, camera_on)
             if losses is None:
                 continue

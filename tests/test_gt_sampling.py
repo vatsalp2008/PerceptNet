@@ -76,3 +76,44 @@ def test_worker_reseed_changes_augmentation_stream():
     c = ds[0]["boxes_3d"]
     assert not torch.allclose(a, b) and torch.allclose(a, c)
     worker_init_fn(0)                                                        # no-op outside workers
+
+
+def test_sampler_never_pastes_over_avoided_boxes(db):
+    info, _ = db
+    ds = KITTIDataset(FIXTURE, load_image=False)
+    s = ds[0]
+    args = (s["points"].numpy(), s["boxes_3d"].numpy(), s["labels"].numpy())
+    sampler = GTSampler(info, ds.classes, {"Car": 5, "Pedestrian": 3, "Cyclist": 3}, seed=0)
+    _, free, _ = sampler(*args)
+    spots = free[len(s["boxes_3d"]):]                    # where it pastes when nothing is avoided
+    assert len(spots)
+    sampler.reseed(0)                                    # same draws, but those spots are now taken
+    _, boxes, _ = sampler(*args, avoid=spots)
+    pasted = boxes[len(s["boxes_3d"]):]
+    assert len(pasted) < len(spots)
+    assert len(pasted) == 0 or iou_bev(pasted, spots).max() == 0
+
+
+def test_dataset_passes_non_target_objects_to_the_sampler(tmp_path):
+    import shutil
+
+    root = tmp_path / "kitti"
+    shutil.copytree(FIXTURE, root)
+    label = root / "training" / "label_2" / "000000.txt"
+    van = "Van 0.00 0 -1.57 600.0 170.0 700.0 230.0 2.00 1.90 4.50 2.00 1.70 25.00 -1.57"
+    label.write_text(label.read_text().rstrip("\n") + "\n" + van + "\n")
+    ds = KITTIDataset(root, load_image=False)
+    calib = ds.get_calib("000000")
+    other = ds.get_other_boxes_lidar("000000", calib)
+    assert other.shape == (1, 7)
+    np.testing.assert_allclose(other[0, 3:6], [4.5, 1.9, 2.0])      # l, w, h of the van
+    assert len(ds[0]["boxes_3d"]) == 3                               # still not a training target
+
+    seen = {}
+
+    def spy(points, boxes, labels, avoid=None):
+        seen["avoid"] = avoid
+        return points, boxes, labels
+
+    KITTIDataset(root, load_image=False, augment=True, gt_sampler=spy)[0]
+    np.testing.assert_allclose(seen["avoid"], other)

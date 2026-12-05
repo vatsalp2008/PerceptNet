@@ -207,8 +207,13 @@ def fusion_targets(proposals: torch.Tensor, gt_boxes: torch.Tensor, gt_labels: t
     return {"cls_target": cls_target, "cls_weight": cls_weight, "reg_mask": reg_mask, "reg_target": reg_target}
 
 
-def fusion_loss(fused: dict, targets: dict, box_weight: float = 1.0) -> Dict[str, torch.Tensor]:
-    """Sigmoid BCE over non-ignored proposals + sin-difference smooth-L1 on foreground."""
+def fusion_loss(fused: dict, targets: dict, box_weight: float = 1.0,
+                pos_weight: Optional[Sequence[float]] = None) -> Dict[str, torch.Tensor]:
+    """Sigmoid BCE over non-ignored proposals + sin-difference smooth-L1 on foreground.
+
+    ``pos_weight`` (one per class) scales each class's positive term, so a rare class's
+    output is not trained mostly as "no" (BCE ``pos_weight``; None = 1 for every class).
+    """
     import torch.nn.functional as F
 
     from perceptnet.models.losses import add_sin_difference, smooth_l1_loss
@@ -216,7 +221,9 @@ def fusion_loss(fused: dict, targets: dict, box_weight: float = 1.0) -> Dict[str
     logits = fused["cls_logits"]
     dev = logits.device
     w = targets["cls_weight"].to(dev)
-    bce = F.binary_cross_entropy_with_logits(logits, targets["cls_target"].to(dev), reduction="none").sum(1)
+    pw = None if pos_weight is None else torch.as_tensor(pos_weight, dtype=logits.dtype, device=dev)
+    bce = F.binary_cross_entropy_with_logits(logits, targets["cls_target"].to(dev), reduction="none",
+                                             pos_weight=pw).sum(1)
     cls_loss = (bce * w).sum() / w.sum().clamp(min=1.0)
     mask = targets["reg_mask"].to(dev)
     if mask.any():

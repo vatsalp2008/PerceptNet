@@ -1,0 +1,29 @@
+# Apptainer image of the ROS 2 node for x86 GPU hosts (HPC clusters without Docker).
+#
+# docker/Dockerfile.ros2 targets a laptop (CPU PyTorch, any arch); this one adds CUDA PyTorch
+# and the TensorRT runtime, so perceptnet_node can serve the TensorRT engines that
+# scripts/benchmark.py builds. TensorRT engines only load in the TensorRT version that built
+# them, so the pin below must match the training environment's. The code is not copied in:
+# bind the working tree and run from it.
+#
+#   apptainer build --fakeroot perceptnet_ros2_cuda.sif docker/perceptnet_ros2_cuda.def
+#   apptainer exec --nv --bind $PWD perceptnet_ros2_cuda.sif bash -c \
+#       "source /opt/ros/humble/setup.bash && cd $PWD && bash docker/ros2_bag.sh replay ..."
+Bootstrap: docker
+From: ros:humble-perception
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends python3-pip ros-humble-vision-msgs ros-humble-sensor-msgs-py \
+        ros-humble-rosbag2 libgl1 libglib2.0-0
+    rm -rf /var/lib/apt/lists/*
+    # Ubuntu 22.04's pip cannot build tensorrt-cu12, a source package that pulls NVIDIA's wheels
+    python3 -m pip install --no-cache-dir --upgrade pip
+    python3 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu126 torch torchvision
+    python3 -m pip install --no-cache-dir --extra-index-url https://pypi.nvidia.com "numpy>=1.24,<2.0" \
+        "scipy>=1.11,<1.13" "opencv-python-headless>=4.8,<4.11" "ultralytics>=8.1,<8.3" "pyyaml>=6.0" pillow \
+        transforms3d "tensorrt-cu12==11.5.0.63"
+
+%environment
+    export PYTHONUNBUFFERED=1

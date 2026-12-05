@@ -34,7 +34,13 @@ NO_CAMERA=1 cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -A <
 sbatch -A <account> cluster/explorer/evaluate.sbatch      # detection AP per modality + robustness
 sbatch -A <account> cluster/explorer/track.sbatch         # KITTI tracking (AB3DMOT protocol)
 sbatch -A <account> -p sharing --gres=gpu:a5000:1 --time=00:58:00 cluster/explorer/benchmark.sbatch
-# (each of these can wait for training with --dependency=afterok:<training job id>)
+SEQ=0015 sbatch -A <account> cluster/explorer/video.sbatch   # demo MP4 + WebP clip of one drive (after track.sbatch)
+sbatch -A <account> cluster/explorer/nuscenes.sbatch      # zero-shot on nuScenes-mini (CPU; data in /scratch/$USER/nuscenes)
+K=/scratch/$USER/perceptnet_runs/kitti_results                # result files evaluate.sbatch wrote
+srun -A <account> -p courses -c 2 --mem=8G -t 00:30:00 bash cluster/explorer/kitti_devkit.sh \
+    lidar_only=$K/lidar_only fusion=$K/fusion                 # the same predictions, KITTI's own C++ devkit
+# LIDAR_RUN / FUSION_RUN pick the runs under perceptnet_runs/ (default pointpillars / fusion);
+# each job can wait for training with --dependency=afterok:<training job id>
 
 # 6. from the laptop: result JSONs and figures -> ./outputs, then the Markdown report
 cluster/explorer/fetch.sh && python scripts/report.py
@@ -59,3 +65,28 @@ in `$RUNS/trt_<gpu>/` and rebuilt automatically when the weights change.
 Logs go to `~/perceptnet/logs/`; training curves to `$RUNS/<run>/metrics.jsonl`. Login nodes
 cap each user at 6 GB of memory, so even light Python work (plots, reports) is safer in a short
 CPU job: `srun -A <account> -p courses -c 2 --mem=8G -t 00:20:00 ...`.
+
+**ROS 2 on a GPU node.** Without Docker, the node runs in an Apptainer image of
+`docker/perceptnet_ros2_cuda.def` (ROS 2 Humble, CUDA PyTorch, TensorRT). Build it on a compute
+node, with a node-local temp dir (unpacking onto the scratch file system is very slow):
+
+```bash
+srun -A <account> -p courses -c 8 --mem=32G -t 02:00:00 bash -c 'export APPTAINER_TMPDIR=/tmp; \
+    apptainer build --fakeroot /scratch/$USER/containers/perceptnet_ros2_cuda.sif docker/perceptnet_ros2_cuda.def'
+# record a tracking drive as a bag (camera, LiDAR, OXTS odometry), then replay it into the node;
+# ROS_LOCALHOST_ONLY keeps the ROS 2 traffic off the cluster network
+srun -A <account> -p courses -c 4 --mem=16G -t 00:30:00 apptainer exec --bind /scratch \
+    /scratch/$USER/containers/perceptnet_ros2_cuda.sif env ROS_LOCALHOST_ONLY=1 bash docker/ros2_bag.sh \
+    record /scratch/$USER/kitti_tracking/training 0015 /scratch/$USER/ros2_bags/kitti_0015
+sbatch -A <account> -p courses-gpu --gres=gpu:v100-sxm2:1 cluster/explorer/ros2_replay.sbatch
+```
+
+The replay measures time per scan, so it needs a GPU of its own: `sharing` suspends jobs
+between time slices, which can stall the node while the bag keeps playing. It also plays a
+node-local copy of the bag: `ros2 bag play` reads the bag's SQLite file in small random
+pieces, and from `/scratch` that starved the player for minutes on most nodes (one test:
+the copy took 148 s; played from `/scratch`, not one of 376 scans arrived in 150 s; from the
+copy, 372 arrived at a steady 10 Hz). ROS 2 messages go over shared memory
+(`docker/fastdds_shm.xml`): over the loopback network, at 2x the camera stream fell up to
+2.2 s behind the scans. With `ENGINES=<dir of benchmark.sbatch's engines>` on an A5000
+(`-p sharing --gres=gpu:a5000:1`), the node runs the TensorRT engines instead of PyTorch.

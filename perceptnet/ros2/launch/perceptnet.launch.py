@@ -51,7 +51,8 @@ def generate_launch_description():
             cwd=str(REPO), output="screen", condition=LaunchConfigurationNotEquals("sequence", ""),
         ),
         ExecuteProcess(cmd=play, cwd=str(REPO), output="screen", condition=player_and("== ''")),
-        ExecuteProcess(cmd=play + ["-p", ["sequence:=", seq]], cwd=str(REPO), output="screen",
+        # quoted: unquoted, ROS reads 0015 as the octal number 13
+        ExecuteProcess(cmd=play + ["-p", ["sequence:='", seq, "'"]], cwd=str(REPO), output="screen",
                        condition=player_and("!= ''")),
         ExecuteProcess(cmd=["rviz2"], output="screen", condition=IfCondition(LaunchConfiguration("rviz"))),
     ])

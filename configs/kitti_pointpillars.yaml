@@ -20,6 +20,15 @@ model:
   anchor_rotations: [0.0, 1.5707963]
   dir_offset: 0.78539
   num_dir_bins: 2
+  # Implementation details of the PointPillars paper / OpenPCDet's reference model
+  # (ADR-002): 4 / 6 / 6 convs per backbone block, the spec's 500-row grid padded to 504
+  # so the up-sampled branches align exactly, 10 point features, BN eps 1e-3 / momentum 0.01.
+  backbone_layer_nums: [3, 5, 5]
+  bev_pad_multiple: 8
+  pfn_center_z: true
+  pfn_mask_after_relu: false
+  norm_eps: 0.001
+  norm_momentum: 0.01
 
 # Class-aware matching: anchors only compete for boxes of their own class.
 assigner:
@@ -39,6 +48,11 @@ augmentation:
   flip_prob: 0.5
   rot_range: [-0.78539816, 0.78539816]   # spec: global rotation +/- pi/4
   scale_range: [0.95, 1.05]
+  # random point dropout (ADR-006): this share of training scenes is thinned at a drop
+  # rate drawn uniformly from [0, point_dropout_max); 0 disables it. With it, half the points
+  # dropped at test time cost LiDAR-only 9% of its mAP instead of 21%, for ~0.4 mAP on clean scans.
+  point_dropout_prob: 0.5
+  point_dropout_max: 0.6
   gt_sampling:                           # spec: "GT sampling"; build with scripts/create_gt_database.py
     enabled: true
     db_info: kitti_dbinfos_train.pkl     # relative to dataset.root

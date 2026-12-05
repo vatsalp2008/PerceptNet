@@ -121,10 +121,15 @@ class GTSampler:
     def __len__(self) -> int:
         return sum(len(p) for p in self.pools.values())
 
-    def __call__(self, points: np.ndarray, boxes: np.ndarray, labels: np.ndarray):
+    def __call__(self, points: np.ndarray, boxes: np.ndarray, labels: np.ndarray,
+                 avoid: Optional[np.ndarray] = None):
+        """Paste objects into the scene. ``avoid``: boxes of objects that are not
+        training targets (Van, Truck, ...) but must not be pasted over either."""
         boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 7)
         labels = np.asarray(labels, dtype=np.int64).reshape(-1)
-        existing = boxes.copy()
+        avoid = np.zeros((0, 7)) if avoid is None else np.asarray(avoid, dtype=np.float64).reshape(-1, 7)
+        occupied = np.concatenate([boxes, avoid])
+        existing = occupied.copy()
         new_boxes, new_labels, new_points = [], [], []
         for cls_idx, name in enumerate(self.classes):
             want = self.sample_groups.get(name, 0) - int((labels == cls_idx).sum())
@@ -153,7 +158,7 @@ class GTSampler:
                 new_boxes.append(b)
                 new_labels.append(cls_idx)
             if new_boxes:
-                existing = np.concatenate([boxes, np.stack(new_boxes)])
+                existing = np.concatenate([occupied, np.stack(new_boxes)])
         if not new_boxes:
             return points, boxes, labels
         sampled = np.stack(new_boxes)

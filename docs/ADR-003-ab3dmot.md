@@ -41,17 +41,20 @@ picked per class by the protocol; ego-motion compensation on unless noted):
 
 | Detections | Car MOTA / IDS | Pedestrian MOTA / IDS | Cyclist MOTA / IDS |
 |---|---|---|---|
-| Fusion | 87.22 / 0 | 74.47 / 3 | 61.80 / 0 |
-| LiDAR only | 86.26 / 3 | 64.43 / 4 | 75.52 / 0 |
-| LiDAR only, no ego-motion compensation | 84.52 / 103 | 61.45 / 167 | 63.58 / 86 |
+| Fusion | 87.16 / 1 | 74.90 / 3 | 61.20 / 0 |
+| LiDAR only | 85.46 / 0 | 63.00 / 4 | 64.91 / 0 |
+| LiDAR only, no ego-motion compensation | 84.12 / 80 | 62.32 / 164 | 55.93 / 69 |
 | Ground-truth boxes | 99.95 / 0 | 99.93 / 7 | 100.00 / 0 |
 
 - With real detections the tracker still holds identities: 0–4 ID switches per class against
-  86–167 without ego-motion compensation.
+  69–164 without ego-motion compensation.
 - The detector decides the rest. Fused detections are more precise on pedestrians (precision
-  94.0% vs 80.9%, MOTA +10.0) and miss cyclists (recall 65.3% vs 94.9%, MOTA −13.7), the
-  same pattern as in detection (ADR-001). They also fragment tracks more (FRAG 86 / 326 / 14
-  vs 42 / 242 / 24).
+  94.3% vs 81.3%, MOTA +11.9) and find fewer cyclists (recall 62.9% vs 70.5%, MOTA −3.7), the
+  same pattern as in detection (ADR-001). They also fragment tracks more (FRAG 61 / 302 / 8
+  vs 31 / 223 / 5).
+- These are the final models' numbers. The first LiDAR model tracked cyclists better
+  (MOTA 75.52 at 94.9% recall) with a lower Cyclist detection AP (58.10 vs 59.22): AP on the
+  object benchmark and MOTA on the tracking drives do not rank the two models the same way.
 - Caveat: the tracking sequences come from drives that also appear among the object
   benchmark's training frames, so detector-based numbers are optimistic.
 - Cross-check: AB3DMOT's own `evaluate.py`, run unmodified on the same result files, matches our

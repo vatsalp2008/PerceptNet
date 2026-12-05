@@ -38,3 +38,45 @@ Full val split (3,769 frames), Moderate 3D AP R40, mAP over Car / Pedestrian / C
 - **The LiDAR-missing fallback** scores 0.33 mAP at the official IoU and 9.9 with loose matching
   (Car 0.5, Pedestrian / Cyclist 0.25): it keeps classes and image positions for tracking
   through an outage, not IoU-0.7 boxes, as designed.
+
+## Update: training on thinned scans (December 2026)
+In the study above neither model had seen a thinned scan in training, and with half the points
+gone LiDAR-only lost 20% of its mAP and fusion 15% (the spec hopes for under 8%). Training now
+thins them too: half of the training scenes lose a random share of their points, drawn uniformly
+from 0-60% (`augmentation.point_dropout_prob` / `point_dropout_max` in
+`configs/kitti_pointpillars.yaml`). Unlike flips and rotations, dropping points keeps camera and
+LiDAR aligned, so the second stage could train on thinned scans too (`scripts/train_fusion.py
+--point-dropout`); tried together with class-weighted positives it scored worse on full scans
+(ADR-001), so the default second stage trains on full scans, on top of the LiDAR model trained
+with dropout.
+
+The same LiDAR model and recipe trained with and without it, scored on 1,000 evenly spaced val
+frames (`scripts/robustness.py --max-frames 1000`; Moderate 3D mAP, R40):
+
+| LiDAR only | Full scans | 50% of points dropped | 90% dropped |
+|---|---|---|---|
+| Trained on full scans | 61.79 | 48.76 (−21%) | 13.01 (−79%) |
+| Trained with point dropout | 61.48 | 55.68 (−9%) | 17.32 (−72%) |
+
+The loss at 50% halves, for 0.3 mAP on full scans here (0.4 on the whole val split). It also
+seems to carry over to a sparser sensor: zero-shot on nuScenes-mini, whose LiDAR has 32 beams to
+KITTI's 64, the model trained with dropout finds more cars (BEV AP 20.5 vs 17.2, and 30.5 vs 24.9
+3D AP at IoU 0.5, both models unchanged) and, with the sensor height aligned, more pedestrians
+(BEV AP 15.2 vs 11.5); these are single training runs each, on a small sample
+([ADR-008](ADR-008-evaluation-protocol.md)).
+
+**Final models, whole val split** (the default second stage on the LiDAR model trained with
+dropout; Moderate 3D mAP, R40, change from each model's own full-sensor score):
+
+| Scenario | LiDAR only | Fusion |
+|---|---|---|
+| Full sensors | 59.82 | 62.81 |
+| 50% of points dropped | 53.09 (−11%) | 58.23 (−7%) |
+| 90% dropped | 17.72 (−70%) | 27.25 (−57%) |
+| Camera dropout | 59.82 | 60.03 (−4%) |
+| Camera dropout and 50% of points dropped | 53.09 (−11%) | 52.49 (−16%) |
+
+With half the points gone, fusion now loses 7% of its mAP, inside the spec's 8%; the first
+models lost 15% (fusion) and 20% (LiDAR only). One cost shows up: with the camera gone *and*
+the scan thinned, fusion ends 0.6 mAP below LiDAR-only, the only case here in which the
+zero-filled image features do worse than no second stage.

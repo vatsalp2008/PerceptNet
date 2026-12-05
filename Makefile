@@ -65,6 +65,10 @@ train-fusion-smoke: ## fusion-head training wiring check on the fixture (CPU OK)
 evaluate: ## official KITTI AP on val: lidar_only / fusion / fusion_no_camera
 	$(PY) scripts/evaluate.py --lidar-checkpoint $(LIDAR_CKPT) $(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT))
 
+evaluate-nuscenes: ## zero-shot on nuScenes-mini in data/nuscenes: KITTI AP + nuScenes metrics (ADR-008)
+	$(PY) scripts/evaluate_nuscenes.py --root data/nuscenes --lidar-checkpoint $(LIDAR_CKPT) \
+		$(if $(wildcard $(FUSION_CKPT)),--fusion-checkpoint $(FUSION_CKPT)) --out outputs/eval/nuscenes_zero_shot.json
+
 evaluate-smoke: ## run the evaluation harness on the fixture (CPU OK)
 	$(PY) scripts/evaluate.py --smoke
 
@@ -83,6 +87,11 @@ track: ## detector + AB3DMOT on KITTI tracking val sequences (AB3DMOT's KITTI 3D
 track-plot: ## world-frame trajectories of one tracking drive (SEQ=0001): ground truth vs tracker output
 	$(PY) scripts/plot_tracks.py --root data/kitti_tracking --seq $(or $(SEQ),0001) --results outputs/tracking/lidar/data \
 		$(if $(wildcard outputs/tracking/lidar.json),--summary outputs/tracking/lidar.json)
+
+video: ## tracking drive SEQ (default 0001) as an MP4 + GIF: projected 3D tracks + bird's-eye view (needs ffmpeg)
+	$(PY) scripts/render_tracks_video.py --root data/kitti_tracking --seq $(or $(SEQ),0001) \
+		--results outputs/tracking/fusion/data --summary outputs/tracking/fusion.json \
+		--out outputs/videos/tracks_$(or $(SEQ),0001).mp4 --gif outputs/videos/tracks_$(or $(SEQ),0001).gif
 
 report: ## collect every results JSON under outputs/ into outputs/RESULTS.md
 	$(PY) scripts/report.py
@@ -111,6 +120,16 @@ ros2-build: ## build the ROS 2 Humble docker image
 ros2-track: ## ROS 2 tracking demo: replay KITTI tracking drive SEQ (default 0001) with OXTS ego-motion
 	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true kitti_root:=/workspace/perceptnet_src/data/kitti_tracking/training sequence:=$(or $(SEQ),0001)"
 
+ros2-record: ## record KITTI tracking drive SEQ (default 0001) as a ROS 2 bag in outputs/ros2_bags/
+	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash docker/ros2_bag.sh record \
+		data/kitti_tracking/training $(or $(SEQ),0001) outputs/ros2_bags/kitti_$(or $(SEQ),0001)
+
+ros2-replay: ## replay that bag into the perception node at RATE x (default 1) over shared memory; NODE_ARGS='-p modality:=lidar_only' etc.
+	docker run --rm --shm-size=1g -e FASTRTPS_DEFAULT_PROFILES_FILE=/workspace/perceptnet_src/docker/fastdds_shm.xml \
+		-v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash docker/ros2_bag.sh replay \
+		outputs/ros2_bags/kitti_$(or $(SEQ),0001) data/kitti_tracking/training/calib/$(or $(SEQ),0001).txt \
+		$(or $(RATE),1.0) $(NODE_ARGS)
+
 ros2-run: ## run node + KITTI player on the fixture inside the ROS 2 container
 	docker run --rm perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
 
@@ -122,5 +141,5 @@ clean: ## remove caches / build artifacts
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
 .PHONY: help setup data test test-all test-network gt-database train-lidar train-lidar-smoke overfit \
-	train-camera train-fusion train-fusion-smoke evaluate evaluate-smoke benchmark robustness track track-plot report results \
-	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track docker-train clean
+	train-camera train-fusion train-fusion-smoke evaluate evaluate-nuscenes evaluate-smoke benchmark robustness track track-plot video report results \
+	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean

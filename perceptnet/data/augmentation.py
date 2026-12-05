@@ -70,6 +70,17 @@ def scale_scene_random(points, boxes, rng, scale_range=(0.95, 1.05)):
     return scale_scene(points, boxes, factor)
 
 
+def drop_points_random(points, rng, prob=0.0, max_rate=0.0):
+    """With probability ``prob``, drop each point independently at a rate drawn uniformly
+    from ``[0, max_rate)`` (a thinned scan: rain, fog, a degraded sensor; ADR-006). Boxes
+    stay: an object that loses its points is still there. Draws no random numbers when
+    disabled, so existing seeded runs are unchanged."""
+    if prob <= 0.0 or max_rate <= 0.0 or rng.random() >= prob:
+        return points
+    rate = rng.uniform(0.0, max_rate)
+    return points[rng.random(len(points)) >= rate]
+
+
 class AugmentationPipeline:
     """Compose the standard PointPillars LiDAR augmentations.
 
@@ -77,6 +88,8 @@ class AugmentationPipeline:
         flip_prob: probability of the left-right flip.
         rot_range: global rotation range in radians (spec: +/- pi/4).
         scale_range: global scaling range.
+        point_dropout_prob, point_dropout_max: random point dropout (off by default):
+            the share of scenes thinned, and the highest drop rate.
         seed: optional seed for reproducibility.
     """
 
@@ -85,17 +98,22 @@ class AugmentationPipeline:
         flip_prob: float = 0.5,
         rot_range: Tuple[float, float] = (-np.pi / 4, np.pi / 4),
         scale_range: Tuple[float, float] = (0.95, 1.05),
+        point_dropout_prob: float = 0.0,
+        point_dropout_max: float = 0.0,
         seed: Optional[int] = None,
     ):
         self.flip_prob = flip_prob
         self.rot_range = tuple(rot_range)
         self.scale_range = tuple(scale_range)
+        self.point_dropout_prob = point_dropout_prob
+        self.point_dropout_max = point_dropout_max
         self.rng = np.random.default_rng(seed)
 
     def reseed(self, seed: int) -> None:
         self.rng = np.random.default_rng(seed)
 
     def __call__(self, points: np.ndarray, boxes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        points = drop_points_random(points, self.rng, self.point_dropout_prob, self.point_dropout_max)
         points, boxes = flip_along_x_random(points, boxes, self.rng, self.flip_prob)
         points, boxes = rotate_about_z_random(points, boxes, self.rng, self.rot_range)
         points, boxes = scale_scene_random(points, boxes, self.rng, self.scale_range)

@@ -74,6 +74,10 @@ def parse_args(argv=None):
                    help="stop cleanly (after saving) before an epoch that would overrun this many minutes; "
                         "rerun with --resume auto to continue. Writes DONE when all epochs finish.")
     p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--accumulate", type=int, default=None,
+                   help="override train.accumulate: batches per optimizer step (gradient accumulation)")
+    p.add_argument("--point-dropout", type=float, nargs=2, default=None, metavar=("PROB", "MAX_RATE"),
+                   help="override augmentation.point_dropout_prob / point_dropout_max (ADR-006)")
     p.add_argument("--pc-range", type=float, nargs=6, default=None,
                    help="override model.pc_range (xmin ymin zmin xmax ymax zmax)")
     p.add_argument("--fixture", action="store_true", help="use the committed mini-KITTI fixture")
@@ -129,7 +133,7 @@ def build_datasets(args, cfg_dict, pp_cfg):
     return train_set, val_set
 
 
-def run_validation(model, val_set, cfg_dict, device):
+def run_validation(model, val_set, cfg_dict, device, num_workers: int = 0):
     model.eval()
     wrapper = PerceptNet.from_config(model, cfg_dict.get("postprocess"))
     classes = tuple(cfg_dict["dataset"]["classes"])
@@ -137,6 +141,7 @@ def run_validation(model, val_set, cfg_dict, device):
         lambda s: wrapper.predict(s["points"].to(device), modality="lidar_only"),
         val_set, classes, min_overlaps=cfg_dict.get("eval", {}).get("iou_thresholds"),
         interpolation="exact" if len(val_set) < 100 else "official", log_every=1000,
+        num_workers=num_workers,
     )
     model.train()
     return results, timing
@@ -146,6 +151,11 @@ def main(argv=None):
     args = parse_args(argv)
     seed_everything(args.seed)
     cfg_dict = yaml.safe_load(Path(args.config).read_text())
+    if args.point_dropout is not None:     # recorded in the run's config.yaml with everything else
+        aug = cfg_dict.setdefault("augmentation", {})
+        aug["point_dropout_prob"], aug["point_dropout_max"] = args.point_dropout
+    if args.accumulate is not None:
+        cfg_dict["train"]["accumulate"] = args.accumulate
     tcfg = cfg_dict["train"]
     device = get_device(args.device)
 
@@ -189,10 +199,15 @@ def main(argv=None):
     epochs = args.epochs or tcfg["epochs"]
     lr = args.lr or tcfg["lr"]
     steps_per_epoch = len(loader) if args.max_steps is None else min(len(loader), args.max_steps)
+    # Gradient accumulation: one optimizer step per `accum` batches. With batch 4 and accum 8 the
+    # optimizer sees OpenPCDet's 8 GPUs x 4 frames per step, while BatchNorm still normalizes over
+    # 4 frames at a time, as it does on each of those GPUs (no synced BN).
+    accum = max(1, int(tcfg.get("accumulate", 1)))
+    opt_steps_per_epoch = math.ceil(steps_per_epoch / accum)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=tcfg.get("weight_decay", 0.01),
                                   betas=(0.95, 0.99))
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer, max_lr=lr, total_steps=epochs * steps_per_epoch, pct_start=tcfg.get("pct_start", 0.4),
+        optimizer, max_lr=lr, total_steps=epochs * opt_steps_per_epoch, pct_start=tcfg.get("pct_start", 0.4),
         div_factor=tcfg.get("div_factor", 10), base_momentum=0.85, max_momentum=0.95,
     )
     amp = (args.amp or tcfg.get("amp", False)) and device.type == "cuda"
@@ -235,7 +250,8 @@ def main(argv=None):
 
     eval_every = args.eval_every if args.eval_every is not None else tcfg.get("eval_every", 10)
     log_every = tcfg.get("log_every", 50)
-    print(f"training on {len(train_set)} frames ({steps_per_epoch} steps/epoch, batch {batch_size}) "
+    print(f"training on {len(train_set)} frames ({opt_steps_per_epoch} optimizer steps/epoch, batch {batch_size}"
+          f"{f' x {accum} accumulated' if accum > 1 else ''}) "
           f"for epochs {start_epoch + 1}..{epochs} on {device}{' with AMP' if amp else ''}; "
           f"validating on {len(val_set)} frames")
 
@@ -251,6 +267,8 @@ def main(argv=None):
                 break
         t_epoch = time.time()
         t_last = time.time()
+        window = {}                                          # losses of the batches since the last optimizer step
+        optimizer.zero_grad(set_to_none=True)
         for i, batch in enumerate(loader):
             if i >= steps_per_epoch:
                 break
@@ -259,19 +277,24 @@ def main(argv=None):
             loss = losses["loss"]
             if not math.isfinite(loss.item()):
                 raise FloatingPointError(f"non-finite loss at epoch {epoch} step {i}: {loss.item()}")
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
+            scaler.scale(loss / accum).backward()
+            for k, v in losses.items():                      # mean over the accumulated batches, for the log
+                window[k] = window.get(k, 0.0) + float(v.detach()) / accum
+            if (i + 1) % accum and i + 1 < steps_per_epoch:
+                continue
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.get("grad_clip", 10.0))
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
             step += 1
-            if step % log_every == 0 or i == 0:
+            first = i + 1 <= accum
+            means, window = window, {}
+            if step % log_every == 0 or first:
                 rec = {"type": "train", "epoch": epoch + 1, "step": step,
-                       "lr": scheduler.get_last_lr()[0], "grad_norm": float(grad_norm),
-                       **{k: float(v.detach()) for k, v in losses.items()},
-                       "s_per_step": (time.time() - t_last) / (log_every if i else 1)}
+                       "lr": scheduler.get_last_lr()[0], "grad_norm": float(grad_norm), **means,
+                       "s_per_step": (time.time() - t_last) / (1 if first else log_every)}
                 t_last = time.time()
                 log(rec)
                 print(f"epoch {epoch + 1} step {step}: loss={rec['loss']:.4f} cls={rec['cls_loss']:.4f} "
@@ -289,7 +312,8 @@ def main(argv=None):
 
         last = epoch + 1 == epochs
         if (eval_every and (epoch + 1) % eval_every == 0) or last:
-            results, timing = run_validation(model, val_set, cfg_dict, device)
+            results, timing = run_validation(model, val_set, cfg_dict, device,
+                                             num_workers=min(4, loader.num_workers))
             print(format_kitti_results(results))
             rec = {"type": "eval", "epoch": epoch + 1, "step": step, "results": results,
                    "mAP3d_mod_R40": moderate_map(results, "3d"), "mAPbev_mod_R40": moderate_map(results, "bev"),

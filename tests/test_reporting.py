@@ -69,11 +69,29 @@ def test_pipeline_ships_fastest_backend_within_the_accuracy_budget():
         return r
 
     rows = {"torch-cpu": row(600.0), "torch-gpu": row(12.0, 73.1), "trt-fp16": row(9.3, 73.1),
-            "trt-int8": row(9.1, 72.1)}
+            "trt-int8": row(8.1, 72.1)}
     assert pick(rows) == "trt-fp16"                          # INT8 is faster but loses 1.0 Car AP (ADR-004)
-    rows["trt-int8"] = row(9.1, 72.5)
-    assert pick(rows) == "trt-int8"
-    assert pick({k: row(v["end_to_end"]["p50_ms"]) for k, v in rows.items()}) == "trt-int8"   # AP not measured
+    rows["trt-int8"] = row(8.1, 72.5)
+    assert pick(rows) == "trt-int8"                          # within the AP limit and 13% faster
+    rows["trt-int8"] = row(8.9, 72.5)
+    assert pick(rows) == "trt-fp16"                          # within the AP limit but only 4% faster
+    assert pick({k: row(v["end_to_end"]["p50_ms"]) for k, v in rows.items()}) == "trt-fp16"   # AP not measured
+    assert pick({"torch-gpu": row(12.0, 73.1), "trt-fp32": row(11.5, 73.1)}) == "torch-gpu"   # 4%: stays
+
+
+def test_benchmark_report_gives_the_deployed_pipelines_fusion_ap(tmp_path):
+    report = load_script("report")
+    stages = {k: {"p50_ms": 1.0, "p95_ms": 1.2, "p99_ms": 1.4, "mean_ms": 1.0}
+              for k in ("camera", "lidar", "fusion", "tracking", "end_to_end")}
+    stages["end_to_end"]["fps"] = 100.0
+    ap = {"Car": 81.25, "Pedestrian": 51.25, "Cyclist": 55.9}
+    f = tmp_path / "benchmark_GPU.json"
+    f.write_text(json.dumps({"meta": {"gpu": "GPU"}, "results": {"torch-gpu": {}}, "pipeline": {
+        "lidar_backend": "trt-int8", "camera_backend": "TensorRT FP16", "stages": stages,
+        "fusion_ap3d_moderate_R40": {"pytorch_camera": ap, "tensorrt_camera": ap,
+                                     "deployed": {**ap, "Car": 80.9}, "frames": 3769}}}))
+    text = "\n".join(report.benchmark_section([f]))
+    assert "deployed (trt-int8 LiDAR engine and the camera engine) (Car 80.90, Pedestrian 51.25" in text
 
 
 def test_report_collects_result_files(tmp_path):
@@ -120,3 +138,33 @@ def test_collect_results_copies_result_files_without_machine_paths(tmp_path):
     ck = json.loads((dst / "eval" / "val.json").read_text())["checkpoints"]
     assert ck == {"lidar": "$RUNS/pointpillars/pointpillars.pth", "data": "$DATA_ROOT/training",
                   "local": "checkpoints/fusion_head.pth", "other": "best.pt", "relative": "checkpoints/x.pth"}
+
+
+def test_report_nuscenes_section_with_kitti_reference(tmp_path):
+    def kitti(ap):
+        return {m: {c: {d: {"R40": ap, "R11": ap} for d in ("easy", "moderate", "hard")}
+                    for c in ("Car", "Pedestrian", "Cyclist")} for m in ("3d", "bev")}
+
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "eval" / "val.json").write_text(json.dumps({"frames": 3769, "interpolation": "official",
+                                                            "summary": {}, "results": {"lidar_only": kitti(70.0)}}))
+    def nusc(ap):
+        return {"lidar_only": {"classes": {c: {"mAP": ap} for c in ("Car", "Pedestrian")},
+                               "summary": {"mAP": ap, "mATE": 0.5, "mASE": 0.25, "mAOE": 0.75}}}
+
+    for name, ap, size_adapt in (("zero_shot", 2.0, False), ("sizes", 20.0, True), ("loose", 30.0, False)):
+        (tmp_path / "eval" / f"nuscenes_{name}.json").write_text(json.dumps({
+            "dataset": "nuScenes v1.0-mini", "frames": 404, "moderate_gt": {"Car": 900, "Pedestrian": 600, "Cyclist": 20},
+            "sweeps": 1, "align_height": False, "size_adapt": size_adapt,
+            "results": {"lidar_only": kitti(ap)}, "nuscenes_metrics": nusc(ap)}))
+    out = tmp_path / "RESULTS.md"
+    load_script("report").main(["--outputs", str(tmp_path), "--out", str(out)])
+    text = out.read_text()
+    assert "## Generalization — nuScenes-mini" in text and "Car 900, Pedestrian 600, Cyclist 20" in text
+    assert "| KITTI val | reference | lidar_only | 70.00 | 70.00 | 70.00 |" in text
+    assert "| nuScenes-mini | as trained on KITTI | lidar_only | 2.00 | 2.00 | 2.00 |" in text
+    assert "| nuScenes-mini | + boxes scaled to nuScenes' mean sizes | lidar_only | 20.00 |" in text
+    assert "sensor height aligned" not in text                     # that run is missing: row skipped
+    assert "| as trained on KITTI | lidar_only | 2.0 | 2.0 | 2.0 | — | 0.50 | 0.25 | 0.75 |" in text
+    assert "| + boxes scaled to nuScenes' mean sizes | lidar_only | 20.0 |" in text
+    assert "| as trained, loose matching" not in text.split("nuScenes metrics")[1]   # same detections as zero_shot

@@ -131,8 +131,10 @@ class KITTIDataset(_TorchDataset):
             augmentation, so rotated-out objects are not supervised).
         load_image: read the camera image (set False for LiDAR-only training; the
             sample's ``image`` is then ``None``).
-        gt_sampler: optional callable ``(points, boxes, labels) -> (points, boxes,
-            labels)`` applied before the global augmentations (GT-database sampling).
+        gt_sampler: optional callable ``(points, boxes, labels, avoid=...) -> (points,
+            boxes, labels)`` applied before the global augmentations (GT-database
+            sampling); ``avoid`` holds the boxes of labeled non-target objects (Van,
+            Truck, ...) so nothing is pasted over them.
         augment_cfg: keyword arguments for :class:`AugmentationPipeline`.
     """
 
@@ -220,15 +222,19 @@ class KITTIDataset(_TorchDataset):
         Unlike the training targets this keeps ``DontCare`` and non-target classes
         (``Van`` and ``Person_sitting`` are "ignored", not "wrong", for Car and
         Pedestrian). ``boxes_lidar`` is NaN for ``DontCare`` rows, which have no 3D box.
+        ``boxes_camera`` holds the label rows' own camera-frame boxes ``[x, y, z, l, w, h,
+        ry]``, which the evaluator intersects, as the devkit does.
         """
         calib = self.get_calib(frame_id)
         rows = load_kitti_labels(self.label_dir / f"{frame_id}.txt", keep_dontcare=True)
         n = len(rows)
         names = np.array([r.type for r in rows], dtype=object)
         boxes_lidar = np.full((n, 7), np.nan)
+        boxes_camera = np.full((n, 7), np.nan)
         real = names != "DontCare"
         if real.any():
-            boxes_lidar[real] = boxes_camera_to_lidar(np.stack([r.box_cam for r in rows])[real], calib)
+            boxes_camera[real] = np.stack([r.box_cam for r in rows])[real]
+            boxes_lidar[real] = boxes_camera_to_lidar(boxes_camera[real], calib)
         return {
             "frame_id": frame_id,
             "name": names,
@@ -237,6 +243,7 @@ class KITTIDataset(_TorchDataset):
             "alpha": np.array([r.alpha for r in rows], dtype=np.float64),
             "bbox": np.stack([r.bbox2d for r in rows]) if n else np.zeros((0, 4)),
             "boxes_lidar": boxes_lidar,
+            "boxes_camera": boxes_camera,
             "image_shape": self.get_image_shape(frame_id),
         }
 
@@ -251,6 +258,15 @@ class KITTIDataset(_TorchDataset):
         labels = np.array([self.class_to_idx[lbl.type] for lbl in raw], dtype=np.int64)
         return boxes_lidar, labels, raw
 
+    def get_other_boxes_lidar(self, frame_id: str, calib: Calibration) -> np.ndarray:
+        """``(K, 7)`` LiDAR-frame boxes of labeled objects that are not training targets
+        (Van, Truck, Tram, Misc, Person_sitting; not DontCare, which has no 3D box)."""
+        rows = [lbl for lbl in load_kitti_labels(self.label_dir / f"{frame_id}.txt")
+                if lbl.type not in self.class_to_idx]
+        if not rows:
+            return np.zeros((0, 7))
+        return boxes_camera_to_lidar(np.stack([lbl.box_cam for lbl in rows]), calib)
+
     def __getitem__(self, idx: int) -> Dict:
         frame_id = self.frame_ids[idx]
         calib = self.get_calib(frame_id)
@@ -261,7 +277,8 @@ class KITTIDataset(_TorchDataset):
 
         if self.augment:
             if self.gt_sampler is not None:
-                points, boxes_lidar, labels = self.gt_sampler(points, boxes_lidar, labels)
+                points, boxes_lidar, labels = self.gt_sampler(
+                    points, boxes_lidar, labels, avoid=self.get_other_boxes_lidar(frame_id, calib))
             if self._augmenter is not None:
                 pts_aug, boxes_aug = self._augmenter(points[:, :4].astype(np.float64), boxes_lidar)
                 points = pts_aug.astype(np.float32)

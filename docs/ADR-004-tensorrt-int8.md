@@ -28,7 +28,7 @@ cluster:
   The flag + calibrator path is kept for TensorRT ≤ 10 (`build_trt.strongly_typed()` picks).
 - **No Volta / Pascal.** Building on a V100 fails with
   `Assertion SmVersion{0x0705} <= smVersion` — TensorRT 11 needs sm_75+ (Turing or newer). The
-  course GPUs (P100, V100) cannot run it, so the Module 6 benchmark runs on a Turing+ GPU (A100,
+  P100s and V100s of the cluster's `courses-gpu` partition cannot run it, so the Module 6 benchmark runs on a Turing+ GPU (A100,
   L40S, A6000, H100/H200), and its table records which one. INT8 is also only worth measuring
   there: V100 has no INT8 tensor cores.
 
@@ -96,3 +96,44 @@ Final pipeline per frame (FP16 camera and LiDAR engines, stages run one after an
 camera 3.16 ms, LiDAR 11.12, fusion head 1.54, tracking 1.32; end to end 17.40 ms p50,
 18.89 p99, 57.7 FPS. With the PyTorch camera it is 25.9 ms p50, just over the 25 ms budget.
 The FP16 camera engine leaves fusion AP unchanged on the full split (mAP 62.42 with either camera).
+
+## Update: INT8 calibration on the retrained model (December 2026)
+The retrained LiDAR model (ADR-002: deeper backbone, padded grid; trained with point dropout,
+ADR-006) on an RTX A5000, AP on all 3,769 val frames, INT8 head output convolutions in FP16 as
+above:
+
+| LiDAR backend | p50 (ms) | Network p50 (ms) | Car | Pedestrian | Cyclist | Car AP drop |
+|---|---|---|---|---|---|---|
+| PyTorch FP32 | 12.9 | 6.07 | 75.33 | 44.92 | 59.22 | |
+| TensorRT FP32 | 10.0 | 3.23 | 75.34 | 44.89 | 59.22 | +0.01 |
+| TensorRT FP16 | 8.6 | 1.66 | 75.33 | 44.87 | 58.93 | +0.01 |
+| TensorRT INT8, max calibration, 32 frames | 8.3 | 1.23 | 72.98 | 41.78 | 56.07 | −2.35 |
+| TensorRT INT8, max calibration, 128 frames | 8.1 | 1.23 | 72.20 | 41.25 | 58.02 | −3.13 |
+| TensorRT INT8, entropy calibration, 128 frames | 8.8 | 1.24 | 74.68 | 43.33 | 57.68 | −0.65 |
+
+(The INT8 rows are separate runs on a shared node; their end-to-end times vary by about half a
+millisecond between runs, the network times do not.)
+
+**Calibration now uses entropy over 128 frames.** Max calibration sets each range from the
+largest activation it sees, so more frames make it worse, not better; the KL-optimal ranges of
+entropy calibration clip those outliers. The earlier choice of `max` came from 300 val frames,
+which this ADR already found too few to decide on. With entropy, INT8 passes rule 4 (Car −0.65,
+also under 1% of Car AP, 0.75) and saves about 0.4 ms of network time, while Pedestrian and
+Cyclist lose about 1.5 AP each.
+
+**FP16 still ships.** `benchmark.deployable_backend` used to ship the fastest backend within
+the Car limit. In three full benchmark runs of the final model on two nodes of the same
+partition, INT8 was faster than FP16 end to end in two (8.1 vs 8.6 ms, 8.8 vs 9.1 ms) and
+slower in the third (10.3 vs 10.0 ms, on the same node as the second): the network is 0.4 ms
+faster, but pillarization, decoding and NMS run on the host and take most of the time, and the
+difference is within run-to-run variation. "Fastest" thus shipped INT8 in two runs and FP16 in
+the third. The rule now starts from the most precise backend within the Car limit and steps
+down a precision only when that is at least 10% faster end to end, so INT8's accuracy cost
+(−0.65 Car, about −1.5 Pedestrian and Cyclist) is paid only for a real speedup. In all three
+runs it ships TensorRT FP16.
+
+**Final pipeline** (`results/benchmark/`, FP16 engines for LiDAR and camera): camera 3.20 ms,
+LiDAR 11.11, fusion head 1.58, tracking 1.27; 17.45 ms end to end (57.6 FPS), inside every
+budget. Across the three runs (the first with the INT8 LiDAR engine the old rule picked) it
+took 14.0–17.5 ms, with the same network times: the host CPU sets the rest. The deployed engines leave fusion AP at 81.24 / 51.02 / 55.92 against 81.26 /
+51.25 / 55.91 in PyTorch (Car / Pedestrian / Cyclist, all 3,769 val frames).

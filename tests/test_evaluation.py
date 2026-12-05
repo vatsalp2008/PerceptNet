@@ -1,6 +1,7 @@
 """Unit tests for mAP, MOTA/MOTP, and robustness transforms."""
 
 import numpy as np
+import torch
 
 from perceptnet.evaluation.kitti_eval import average_precision, eval_kitti_3d
 from perceptnet.evaluation.robustness_study import (
@@ -133,3 +134,27 @@ def test_add_lidar_noise_preserves_intensity():
     assert noisy.shape == pts.shape
     assert np.allclose(noisy[:, 3], 1.0)                      # intensity untouched
     assert not np.allclose(noisy[:, :3], 1.0)                 # xyz jittered
+
+
+def test_predict_dataset_workers_give_identical_results(tmp_path):
+    """Loading frames in DataLoader workers changes speed, not results."""
+    from pathlib import Path
+
+    from perceptnet.data.kitti_dataset import KITTIDataset
+    from perceptnet.evaluation.runner import predict_dataset
+
+    ds = KITTIDataset(Path(__file__).parent / "fixtures" / "mini_kitti", load_image=False)
+
+    def fake_predict(sample):                     # a deterministic function of the frame's cloud
+        pts = sample["points"]
+        box = torch.tensor([[float(pts[:, 0].mean()), float(pts[:, 1].mean()), -1.0, 3.9, 1.6, 1.56, 0.0]])
+        return {"boxes": box, "scores": torch.tensor([0.9]), "labels": torch.tensor([0])}
+
+    a = predict_dataset(fake_predict, ds, ("Car", "Pedestrian", "Cyclist"), num_workers=0, log_every=0)
+    b = predict_dataset(fake_predict, ds, ("Car", "Pedestrian", "Cyclist"), num_workers=2, log_every=0,
+                        save_dir=tmp_path)
+    for ga, gb in zip(a[0], b[0]):
+        assert ga["frame_id"] == gb["frame_id"] and np.allclose(ga["bbox"], gb["bbox"])
+    for da, db in zip(a[1], b[1]):
+        assert np.allclose(da["boxes_lidar"], db["boxes_lidar"]) and np.allclose(da["score"], db["score"])
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"{f}.txt" for f in ds.frame_ids)

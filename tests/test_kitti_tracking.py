@@ -130,3 +130,35 @@ def test_plot_tracks_keeps_tracks_the_mot_metrics_count(tmp_path):
     kept = mod.load_results(tmp_path / "0000.txt", {"car", "pedestrian"}, thr, min_frames=3)
     assert sorted(kept) == [1, 4]
     assert sorted(mod.load_results(tmp_path / "0000.txt", {"car"})) == [1, 2, 3]   # no filter by default
+
+
+def test_render_tracks_video_frames(tmp_path):
+    """Tracks render as projected 3D boxes in their track colour, next to a bird's-eye view."""
+    make_sequence(tmp_path, n_frames=3)
+    tr = tmp_path / "training"
+    (tr / "calib" / "0000.txt").write_text((tr / "calib" / "0000.txt").read_text() + "Tr_imu_velo 1 0 0 0 0 1 0 0 0 0 1 0\n")
+    row = np.zeros(30)
+    row[:3] = 49.0, 8.4, 110.0
+    (tr / "oxts").mkdir()
+    np.savetxt(tr / "oxts" / "0000.txt", np.stack([row] * 3))
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "scripts" / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    load("track").main(["--root", str(tmp_path), "--seqs", "0", "--oracle", "--classes", "Car",
+                        "--out", str(tmp_path / "mot.json"), "--save-dir", str(tmp_path / "res")])
+    video = load("render_tracks_video")
+    video.main(["--root", str(tmp_path), "--seq", "0", "--results", str(tmp_path / "res"), "--classes", "car",
+                "--min-frames", "1", "--frames-dir", str(tmp_path / "frames")])
+    frames = sorted((tmp_path / "frames").glob("*.png"))
+    assert len(frames) == 3
+    img = cv2.imread(str(frames[1]))
+    canvas = video.BevCanvas(375)
+    assert img.shape == (375, 1242 + canvas.w, 3)            # camera view + bird's-eye panel
+    ids = {int(line.split()[1]) for line in (tmp_path / "res" / "0000.txt").read_text().splitlines()}
+    for tid in ids:                                           # every track drawn in its colour, on both panels
+        mask = np.all(img == np.array(video.track_color(tid), np.uint8), axis=2)
+        assert mask[:, :1242].any() and mask[:, 1242:].any()

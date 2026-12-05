@@ -118,3 +118,34 @@ def test_2d_metric_and_dontcare_suppression():
         d["bbox"][1] = [700.0, 100.0, 780.0, 180.0]                       # now outside -> real FP
     res = kitti_eval(gts, dts, classes=["Car"], metrics=("2d",), interpolation="exact")
     assert res["2d"]["Car"]["moderate"]["R40"] < 60
+
+
+def test_camera_frame_boxes_are_intersected_when_present():
+    """With camera-frame boxes on both sides the evaluator intersects those, as the devkit
+    does; the LiDAR-frame boxes are then not used at all."""
+    gts, dts = many_frames(n=60)
+    for g, d in zip(gts, dts):
+        # camera-frame label rows [x, y (bottom), z, l, w, h, ry] that match exactly
+        g["boxes_camera"] = np.array([[1.0, 1.7, 10.0, 3.9, 1.6, 1.56, 0.3]] * len(g["name"]))
+        d["boxes_camera"] = g["boxes_camera"][:1].repeat(len(d["name"]), axis=0)
+        d["boxes_lidar"] = d["boxes_lidar"] + np.array([5.0, 0, 0, 0, 0, 0, 0])   # far off: unused
+    res = kitti_eval(gts, dts, classes=["Car"], metrics=("bev", "3d"))
+    assert res["3d"]["Car"]["moderate"]["R40"] == pytest.approx(100.0)
+    for d in dts:
+        del d["boxes_camera"]                                    # falls back to the LiDAR boxes
+    assert kitti_eval(gts, dts, classes=["Car"], metrics=("3d",))["3d"]["Car"]["moderate"]["R40"] == 0.0
+
+
+def test_camera_frame_map_is_rigid_and_matches_the_lidar_convention():
+    from perceptnet.evaluation.kitti_eval import camera_boxes_upright
+    from perceptnet.geometry.iou import iou_3d
+
+    cam = np.array([[2.0, 1.65, 20.0, 4.0, 1.7, 1.5, 0.4], [2.3, 1.60, 20.2, 3.8, 1.6, 1.4, 0.5]])
+    up = camera_boxes_upright(cam)
+    # KITTI's LiDAR convention: x forward = camera z, y left = -camera x, yaw = -ry - pi/2,
+    # z of the box center = height above the bottom face
+    np.testing.assert_allclose(up[0], [20.0, -2.0, -1.65 + 0.75, 4.0, 1.7, 1.5, -0.4 - np.pi / 2])
+    # a rigid motion of both boxes leaves their IoU unchanged
+    shifted = cam + np.array([3.0, -0.5, 7.0, 0, 0, 0, 0])
+    assert iou_3d(up[:1], up[1:])[0, 0] == pytest.approx(iou_3d(camera_boxes_upright(shifted[:1]),
+                                                                camera_boxes_upright(shifted[1:]))[0, 0])

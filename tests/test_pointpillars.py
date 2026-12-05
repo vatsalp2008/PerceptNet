@@ -110,6 +110,53 @@ def test_backbone_output_channels():
     assert out.shape[1] == 384
 
 
+def test_padded_backbone_crops_to_half_resolution():
+    torch.manual_seed(0)
+    bb = Backbone2D(8, layer_nums=(1, 1, 1), pad_multiple=8).eval()
+    x = torch.rand(1, 8, 20, 18)                     # not multiples of 8, like the spec's 500-row grid
+    out = bb(x)
+    assert out.shape == (1, 384, 10, 9)
+    # identical to running the explicitly zero-padded 24 x 24 input and cropping
+    bb.pad_multiple = 0
+    ref = bb(torch.nn.functional.pad(x, (0, 6, 0, 4)))[..., :10, :9]
+    assert torch.allclose(out, ref, atol=1e-6)
+
+
+def test_padding_changes_nothing_on_a_multiple_of_8():
+    torch.manual_seed(0)
+    bb = Backbone2D(8, layer_nums=(1, 1, 1), pad_multiple=8).eval()
+    x = torch.rand(1, 8, 24, 16)
+    out = bb(x)
+    bb.pad_multiple = 0
+    assert torch.allclose(out, bb(x), atol=1e-6)
+
+
+def test_backbone_layer_nums_set_block_depth():
+    convs = lambda block: sum(isinstance(m, torch.nn.Conv2d) for m in block)   # noqa: E731
+    bb = Backbone2D(64, layer_nums=(3, 5, 5))
+    assert [convs(bb.block1), convs(bb.block2), convs(bb.block3)] == [4, 6, 6]
+    assert [convs(b) for b in (Backbone2D(64).block1, Backbone2D(64).block2)] == [3, 5]   # legacy default
+
+
+def test_pfn_center_z_feature_and_unmasked_padding():
+    cfg = small_cfg(pfn_center_z=True, pfn_mask_after_relu=False, pillar_feat_channels=2)
+    pfn = PillarFeatureNet(cfg).eval()
+    assert pfn.linear.in_features == 10
+    with torch.no_grad():
+        pfn.linear.weight.zero_()
+        pfn.linear.weight[0, 9] = 1.0                # channel 0 reads z minus the pillar center z
+        pfn.linear.weight[1, 0] = -1.0               # channel 1 is negative for every real point
+        pfn.norm.bias[1] = 0.5                       # ... but 0.5 for padded slots
+    pts = torch.tensor([[5.0, 0.1, 0.5, 0.3], [5.05, 0.12, -0.5, 0.3]])
+    voxels, coords, num_points = points_to_pillars(pts, cfg)
+    out = pfn(voxels, coords, num_points)
+    # z range [-3, 1] with 4 m pillars: center z = -1, so the higher point is 1.5 above it
+    assert torch.allclose(out[0, 0], torch.tensor(1.5))
+    assert torch.allclose(out[0, 1], torch.tensor(0.5))   # padded slots count in the max, as in OpenPCDet
+    cfg.pfn_mask_after_relu = True
+    assert torch.allclose(pfn(voxels, coords, num_points)[0, 1], torch.tensor(0.0))
+
+
 def test_anchor_head_channels():
     cfg = small_cfg()
     head = AnchorHead(384, cfg)

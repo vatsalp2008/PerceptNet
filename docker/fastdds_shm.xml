@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Fast DDS profile for replaying KITTI bags on one host (ADR-007): shared memory only, with
+     segments large enough for whole 1.4 MB images and 2 MB scans. Over UDP each such message is
+     cut into dozens of datagrams; under load one is dropped now and then, and a reliable reader
+     then holds every later message of that topic until the resend arrives, so one sensor stream
+     falls seconds behind the other. Use with FASTRTPS_DEFAULT_PROFILES_FILE=docker/fastdds_shm.xml
+     (and without ROS_LOCALHOST_ONLY, which would replace these transports). -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_large</transport_id>
+      <type>SHM</type>
+      <segment_size>33554432</segment_size>
+      <maxMessageSize>8388608</maxMessageSize>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="shm_only" is_default_profile="true">
+    <rtps>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <userTransports>
+        <transport_id>shm_large</transport_id>
+      </userTransports>
+    </rtps>
+  </participant>
+</profiles>

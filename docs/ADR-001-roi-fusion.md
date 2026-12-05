@@ -37,9 +37,10 @@ Same checkpoint after 400 steps, 300 val frames, Moderate 3D mAP: geometric 50.8
 49.24; Car +3.5, Pedestrian +3.5, Cyclist −2.1), head-only scores 44.00, first-stage scores
 with refined boxes 48.05. `scripts/evaluate.py --score-fusion` reproduces the comparison.
 
-## Update: KITTI results (December 2026)
+## Update: KITTI results, first models (December 2026)
 Full val split (3,769 frames), Moderate 3D AP R40. The second stage trained for 20 epochs on
-the frozen branches (PointPillars, 80 epochs; YOLO v8m fine-tuned on KITTI 2D boxes):
+the frozen branches (the first PointPillars, 80 epochs; YOLO v8m fine-tuned on KITTI 2D boxes;
+the final models are at the end of this ADR):
 
 | Second stage | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
@@ -62,3 +63,39 @@ the frozen branches (PointPillars, 80 epochs; YOLO v8m fine-tuned on KITTI 2D bo
   is weakest on this class (2D AP 52.9, vs 95.8 for cars), and the train split holds only 734
   cyclists (2,207 pedestrians, 14,351 cars). Keeping the first stage's output for cyclists would recover the loss on val, but a
   per-class choice made on val would be fit to val; it needs a held-out split first.
+
+## Update: a class-weighted loss does not bring the cyclists back (December 2026)
+On the retrained LiDAR model (ADR-002, trained with point dropout, ADR-006) the second stage
+again lifts Car and Pedestrian and costs Cyclist: 81.25 / 51.25 / 55.92 against 75.33 / 44.91 /
+59.22 for LiDAR only (training-time validation on the full val split). One explanation is that
+the head, which sees few cyclists, is under-confident on them, and the geometric mean then drops
+them below the score threshold or behind a pedestrian in class-agnostic NMS. A second stage
+trained with each class's positives weighted by the square root of its rarity against cars
+(binary cross-entropy `pos_weight` 1 / 2.5 / 4.4, `train.pos_weight` in `configs/fusion.yaml`),
+and also on thinned scans (`--point-dropout 0.5 0.6`), did worse on every class:
+
+| Second stage | Car | Pedestrian | Cyclist | mAP |
+|---|---|---|---|---|
+| default (unweighted) | 81.25 | 51.25 | 55.92 | 62.81 |
+| class-weighted positives + thinned scans | 81.10 | 48.28 | 52.29 | 60.56 |
+
+The run changed two things, so it shows only that the two together make things worse, not
+which one does. The default stays unweighted (`pos_weight: null`), and the per-class fallback
+above still needs a held-out split before it can be tested fairly.
+
+## Update: final models (December 2026)
+The default second stage on the final LiDAR model (ADR-002, trained with point dropout,
+ADR-006), full val split, Moderate 3D AP R40 (`results/eval/`):
+
+| Second stage | Car | Pedestrian | Cyclist | mAP |
+|---|---|---|---|---|
+| none (LiDAR only) | 75.33 | 44.91 | 59.22 | 59.82 |
+| trained without images | 74.43 | 47.02 | 60.24 | 60.56 |
+| **with images, geometric score fusion (default)** | **81.25** | **51.25** | 55.92 | **62.81** |
+| with images, first-stage scores (box refinement only) | 79.98 | 43.79 | 57.76 | 60.51 |
+| with images, head scores only | 79.23 | 49.97 | 51.77 | 60.33 |
+
+The pattern of the first models holds: without the image the second stage adds 0.7 mAP, with
+it 3.0; box refinement carries Car (75.3 to 80.0 with the LiDAR scores kept), re-scoring carries
+Pedestrian, and the geometric mean beats either score alone. Cyclists still lose 3.3 AP, and
+10.4 at IoU 0.25, so fusion drops cyclists that LiDAR-only finds, not only loosens their boxes.

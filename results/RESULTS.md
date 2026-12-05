@@ -9,35 +9,35 @@ _3769 val frames, official interpolation; camera: best.pt on 3769 frames._
 | Setting | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
 | Camera only (2D AP, YOLO v8m) | 95.82 | 68.86 | 52.93 | 72.54 |
-| LiDAR only (3D AP) | 73.12 | 44.45 | 58.10 | 58.56 |
-| **Fusion (3D AP)** | 81.00 | 50.87 | 55.36 | 62.41 |
-| Δ fusion − LiDAR | +7.88 | +6.42 | -2.74 | +3.86 |
-| Fusion head, camera removed at test time (3D AP) | 73.17 | 45.79 | 57.92 | 58.96 |
-| Second stage trained without camera (ablation, 3D AP) | 73.20 | 45.81 | 58.89 | 59.30 |
+| LiDAR only (3D AP) | 75.33 | 44.91 | 59.22 | 59.82 |
+| **Fusion (3D AP)** | 81.25 | 51.25 | 55.92 | 62.81 |
+| Δ fusion − LiDAR | +5.92 | +6.33 | -3.31 | +2.98 |
+| Fusion head, camera removed at test time (3D AP) | 75.22 | 45.38 | 59.51 | 60.03 |
+| Second stage trained without camera (ablation, 3D AP) | 74.43 | 47.02 | 60.24 | 60.56 |
 | Camera only, monocular 3D fallback (3D AP) | 0.14 | 0.60 | 0.25 | 0.33 |
 
 Loose matching (Car 0.5, Pedestrian 0.25, Cyclist 0.25), 3D AP R40, Moderate:
 
 | Setting | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
-| LiDAR only | 93.80 | 64.72 | 74.39 | 77.64 |
-| Fusion | 94.94 | 73.32 | 64.47 | 77.58 |
-| Camera only (monocular fallback) | 8.00 | 14.99 | 6.81 | 9.93 |
+| LiDAR only | 93.91 | 63.18 | 74.14 | 77.08 |
+| Fusion | 94.87 | 73.71 | 63.70 | 77.42 |
+| Camera only (monocular fallback) | 7.98 | 14.99 | 6.81 | 9.93 |
 
 ### Per difficulty (AP R40)
 
 | Model | Metric | Car E / M / H | Pedestrian E / M / H | Cyclist E / M / H |
 |---|---|---|---|---|
-| lidar_only | 3D | 83.7 / 73.1 / 70.1 | 51.4 / 44.4 / 40.5 | 76.3 / 58.1 / 54.5 |
-| lidar_only | BEV | 91.5 / 87.0 / 84.7 | 57.7 / 50.2 / 46.5 | 81.2 / 63.5 / 59.5 |
-| fusion | 3D | 87.9 / 81.0 / 76.2 | 58.3 / 50.9 / 46.2 | 79.0 / 55.4 / 51.6 |
-| fusion | BEV | 91.9 / 88.2 / 85.4 | 64.5 / 56.4 / 52.2 | 83.0 / 58.3 / 54.5 |
-| fusion_no_camera | 3D | 84.0 / 73.2 / 70.1 | 53.1 / 45.8 / 41.4 | 76.4 / 57.9 / 54.4 |
-| fusion_no_camera | BEV | 91.4 / 86.8 / 84.6 | 60.1 / 52.0 / 47.8 | 82.3 / 63.5 / 59.5 |
+| lidar_only | 3D | 84.7 / 75.3 / 72.6 | 51.4 / 44.9 / 41.0 | 76.7 / 59.2 / 55.4 |
+| lidar_only | BEV | 91.3 / 87.4 / 84.9 | 56.2 / 49.9 / 46.2 | 80.7 / 64.3 / 60.2 |
+| fusion | 3D | 87.7 / 81.3 / 76.1 | 59.1 / 51.2 / 46.0 | 78.5 / 55.9 / 52.0 |
+| fusion | BEV | 91.7 / 88.0 / 85.0 | 65.2 / 57.6 / 52.8 | 81.1 / 58.4 / 54.3 |
+| fusion_no_camera | 3D | 84.6 / 75.2 / 72.4 | 52.0 / 45.4 / 41.2 | 77.3 / 59.5 / 55.7 |
+| fusion_no_camera | BEV | 91.3 / 87.3 / 84.6 | 58.8 / 51.8 / 48.1 | 81.0 / 64.4 / 60.2 |
 | camera_only | 3D | 0.2 / 0.1 / 0.1 | 0.8 / 0.6 / 0.6 | 0.6 / 0.2 / 0.2 |
 | camera_only | BEV | 0.6 / 0.4 / 0.4 | 1.2 / 1.0 / 0.8 | 1.1 / 0.5 / 0.5 |
 
-Inference time in the evaluation loop (incl. data on GPU, decode, NMS): lidar_only 17 ms/frame, fusion 32 ms/frame, fusion_no_camera 18 ms/frame, camera_only 110 ms/frame.
+Inference time in the evaluation loop (incl. data on GPU, decode, NMS): lidar_only 41 ms/frame, fusion 53 ms/frame, fusion_no_camera 32 ms/frame, camera_only 114 ms/frame.
 
 ### Where the fusion gain comes from (3D AP R40, Moderate)
 
@@ -45,10 +45,10 @@ _Same LiDAR proposals, same refined boxes; only the score that ranks them change
 
 | Second-stage scoring | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
-| none: LiDAR boxes and scores (LiDAR only) | 73.12 | 44.45 | 58.10 | 58.56 |
-| LiDAR scores, refined boxes | 79.84 | 44.65 | 56.30 | 60.26 |
-| fusion-head scores, refined boxes | 78.12 | 48.60 | 51.34 | 59.35 |
-| geometric mean of both, refined boxes (default, geometric) | 81.00 | 50.87 | 55.36 | 62.41 |
+| none: LiDAR boxes and scores (LiDAR only) | 75.33 | 44.91 | 59.22 | 59.82 |
+| LiDAR scores, refined boxes | 79.98 | 43.79 | 57.76 | 60.51 |
+| fusion-head scores, refined boxes | 79.23 | 49.97 | 51.77 | 60.33 |
+| geometric mean of both, refined boxes (default, geometric) | 81.25 | 51.25 | 55.92 | 62.81 |
 
 ## Inference benchmark — PointPillars, single frame
 
@@ -56,28 +56,28 @@ _Same LiDAR proposals, same refined boxes; only the score that ranks them change
 
 | Metric | torch-cpu | torch-gpu | trt-fp32 | trt-fp16 | trt-int8 |
 |---|---|---|---|---|---|
-| Latency p50 (ms) | 688.8 | 12.6 | 10.9 | 9.4 | 9.2 |
-| Latency p95 (ms) | 744.3 | 13.9 | 12.2 | 10.7 | 10.5 |
-| Latency p99 (ms) | 766.6 | 14.4 | 12.7 | 11.2 | 11.0 |
-| FPS | 1.4 | 78.5 | 90.7 | 104.9 | 107.3 |
-| Backbone+head p50 (ms) | 563.49 | 4.65 | 3.01 | 1.50 | 1.15 |
-| 3D AP Car Mod. (R40) | — | 73.12 | 73.12 | 73.13 | 72.11 |
-| 3D mAP Mod. (R40) | — | 58.46 | 58.47 | 58.45 | 57.99 |
-| Car AP drop vs FP32 | — | +0.00 | +0.00 | +0.01 | -1.00 |
-| mAP drop vs FP32 | — | +0.00 | +0.02 | -0.01 | -0.46 |
+| Latency p50 (ms) | 768.8 | 13.5 | 10.6 | 9.1 | 8.8 |
+| Latency p95 (ms) | 826.6 | 14.6 | 11.6 | 10.3 | 9.9 |
+| Latency p99 (ms) | 838.9 | 15.0 | 12.1 | 10.7 | 10.3 |
+| FPS | 1.3 | 73.7 | 93.6 | 108.1 | 112.2 |
+| Backbone+head p50 (ms) | 664.20 | 6.15 | 3.26 | 1.70 | 1.25 |
+| 3D AP Car Mod. (R40) | — | 75.33 | 75.34 | 75.31 | 74.68 |
+| 3D mAP Mod. (R40) | — | 59.82 | 59.82 | 59.77 | 58.56 |
+| Car AP drop vs FP32 | — | +0.00 | +0.01 | -0.01 | -0.65 |
+| mAP drop vs FP32 | — | +0.00 | -0.01 | -0.05 | -1.26 |
 
-Full pipeline per frame, stage by stage (each stage synchronized; camera and LiDAR could overlap on separate streams). LiDAR backend: trt-fp16 (fastest GPU backend whose Car Moderate 3D AP is within 1.0 of PyTorch FP32).
+Full pipeline per frame, stage by stage (each stage synchronized; camera and LiDAR could overlap on separate streams). LiDAR backend: trt-fp16 (most precise GPU backend whose Car Moderate 3D AP is within 1.0 of PyTorch FP32; a less precise one within that limit replaces it only when at least 10% faster end to end).
 
 | Stage | p50 (ms) | p95 (ms) | p99 (ms) | spec budget (ms) |
 |---|---|---|---|---|
-| Camera branch (YOLO v8m FPN, TensorRT FP16) | 3.16 | 3.49 | 3.98 | < 5 |
-| LiDAR branch (trt-fp16) | 11.12 | 12.36 | 12.76 | < 15 |
-| Fusion head (ROI + MLP + re-scoring) | 1.54 | 1.70 | 1.86 | < 5 with tracking |
-| Tracking (AB3DMOT, per class) | 1.32 | 2.36 | 2.53 | (in the fusion budget) |
-| **End-to-end (sequential)** | 17.40 | 18.54 | 18.89 | < 25 |
-| FPS (end-to-end, mean) | 57.7 | | | > 40 |
+| Camera branch (YOLO v8m FPN, TensorRT FP16) | 3.20 | 3.22 | 3.24 | < 5 |
+| LiDAR branch (trt-fp16) | 11.11 | 12.16 | 12.61 | < 15 |
+| Fusion head (ROI + MLP + re-scoring) | 1.58 | 1.74 | 1.84 | < 5 with tracking |
+| Tracking (AB3DMOT, per class) | 1.27 | 2.34 | 2.46 | (in the fusion budget) |
+| **End-to-end (sequential)** | 17.45 | 18.34 | 18.88 | < 25 |
+| FPS (end-to-end, mean) | 57.6 | | | > 40 |
 
-Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 81.01, Pedestrian 50.90, Cyclist 55.35) vs the TensorRT FP16 camera (Car 81.00, Pedestrian 50.88, Cyclist 55.40).
+Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 81.26, Pedestrian 51.25, Cyclist 55.91) vs the TensorRT FP16 camera (Car 81.24, Pedestrian 51.26, Cyclist 55.90); deployed (trt-fp16 LiDAR engine and the camera engine) (Car 81.24, Pedestrian 51.02, Cyclist 55.92).
 
 ## Modality robustness — KITTI val (3D AP R40, Moderate)
 
@@ -85,18 +85,48 @@ _3769 val frames; every corruption is seeded per frame, so models see identical 
 
 | Scenario | Model | Car | Pedestrian | Cyclist | mAP (Mod.) | vs full |
 |---|---|---|---|---|---|---|
-| full | lidar_only | 73.12 | 44.45 | 58.10 | 58.56 |  |
-| full | fusion | 81.00 | 50.87 | 55.36 | 62.41 |  |
-| camera_dropout | lidar_only | 73.12 | 44.45 | 58.10 | 58.56 | +0.00 (+0%) |
-| camera_dropout | fusion | 73.17 | 45.79 | 57.92 | 58.96 | -3.45 (-6%) |
-| lidar_drop_50 | lidar_only | 65.43 | 37.77 | 37.16 | 46.79 | -11.77 (-20%) |
-| lidar_drop_50 | fusion | 75.17 | 41.91 | 41.99 | 53.02 | -9.39 (-15%) |
-| lidar_drop_90 | lidar_only | 24.63 | 7.15 | 0.22 | 10.67 | -47.89 (-82%) |
-| lidar_drop_90 | fusion | 39.29 | 13.57 | 1.70 | 18.19 | -44.22 (-71%) |
-| camera_dropout+lidar_drop_50 | lidar_only | 65.43 | 37.77 | 37.16 | 46.79 | -11.77 (-20%) |
-| camera_dropout+lidar_drop_50 | fusion | 65.28 | 37.82 | 37.82 | 46.97 | -15.44 (-25%) |
-| lidar_missing | lidar_only | 0.00 | 0.00 | 0.00 | 0.00 | -58.56 (-100%) |
-| lidar_missing | fusion | 0.14 | 0.60 | 0.25 | 0.33 | -62.08 (-99%) |
+| full | lidar_only | 75.33 | 44.91 | 59.22 | 59.82 |  |
+| full | fusion | 81.25 | 51.25 | 55.92 | 62.81 |  |
+| camera_dropout | lidar_only | 75.33 | 44.91 | 59.22 | 59.82 | +0.00 (+0%) |
+| camera_dropout | fusion | 75.22 | 45.38 | 59.51 | 60.03 | -2.77 (-4%) |
+| lidar_drop_50 | lidar_only | 69.67 | 41.17 | 48.44 | 53.09 | -6.73 (-11%) |
+| lidar_drop_50 | fusion | 77.49 | 47.76 | 49.44 | 58.23 | -4.57 (-7%) |
+| lidar_drop_90 | lidar_only | 38.63 | 11.81 | 2.71 | 17.72 | -42.10 (-70%) |
+| lidar_drop_90 | fusion | 50.00 | 20.70 | 11.04 | 27.25 | -35.56 (-57%) |
+| camera_dropout+lidar_drop_50 | lidar_only | 69.67 | 41.17 | 48.44 | 53.09 | -6.73 (-11%) |
+| camera_dropout+lidar_drop_50 | fusion | 69.19 | 39.86 | 48.43 | 52.49 | -10.31 (-16%) |
+| lidar_missing | lidar_only | 0.00 | 0.00 | 0.00 | 0.00 | -59.82 (-100%) |
+| lidar_missing | fusion | 0.14 | 0.60 | 0.25 | 0.33 | -62.48 (-99%) |
+
+## Generalization — nuScenes-mini, zero-shot (3D AP R40, Moderate)
+
+_404 keyframes of nuScenes v1.0-mini: the front camera's field of view, KITTI's classes and difficulty rules (Moderate objects: Car 923, Pedestrian 601, Cyclist 23). Nothing is trained or tuned on nuScenes; Cyclist has too few objects to be more than indicative._
+
+| Data | Setting | Model | Car | Pedestrian | Cyclist |
+|---|---|---|---|---|---|
+| KITTI val | reference | lidar_only | 75.33 | 44.91 | 59.22 |
+| KITTI val | reference | fusion | 81.25 | 51.25 | 55.92 |
+| nuScenes-mini | as trained on KITTI | lidar_only | 2.63 | 1.48 | 0.00 |
+| nuScenes-mini | as trained on KITTI | fusion | 7.36 | 3.74 | 2.50 |
+| nuScenes-mini | sensor height aligned + 3 LiDAR sweeps | lidar_only | 3.95 | 7.54 | 0.02 |
+| nuScenes-mini | sensor height aligned + 3 LiDAR sweeps | fusion | 8.29 | 10.89 | 0.71 |
+| nuScenes-mini | + boxes scaled to nuScenes' mean sizes | lidar_only | 4.64 | 9.22 | 2.35 |
+| nuScenes-mini | + boxes scaled to nuScenes' mean sizes | fusion | 5.87 | 12.37 | 12.14 |
+| nuScenes-mini | as trained, loose matching (IoU 0.5 / 0.25 / 0.25) | lidar_only | 30.48 | 10.34 | 0.28 |
+| nuScenes-mini | as trained, loose matching (IoU 0.5 / 0.25 / 0.25) | fusion | 41.95 | 18.77 | 2.81 |
+
+### The same detections, nuScenes metrics
+
+_nuScenes' own definitions: AP from matching by center distance (averaged over 0.5 / 1 / 2 / 4 m), and the errors of the matches at 2 m: ATE translation (m), ASE 1 − IoU of the sizes, AOE heading (rad). On KITTI's classes in the front camera's view; objects no sensor point hit, and those beyond 50 m (cars) or 40 m, are not counted. No velocity or attributes are predicted, so no NDS._
+
+| Setting | Model | mAP | Car | Pedestrian | Cyclist | mATE (m) | mASE | mAOE (rad) |
+|---|---|---|---|---|---|---|---|---|
+| as trained on KITTI | lidar_only | 11.3 | 28.2 | 5.6 | 0.0 | 0.23 | 0.40 | 1.00 |
+| as trained on KITTI | fusion | 16.6 | 39.2 | 8.9 | 1.7 | 0.33 | 0.42 | 1.13 |
+| sensor height aligned + 3 LiDAR sweeps | lidar_only | 19.3 | 30.6 | 20.6 | 6.8 | 0.30 | 0.37 | 0.85 |
+| sensor height aligned + 3 LiDAR sweeps | fusion | 31.0 | 40.7 | 27.9 | 24.4 | 0.25 | 0.37 | 0.80 |
+| + boxes scaled to nuScenes' mean sizes | lidar_only | 19.3 | 30.6 | 20.6 | 6.8 | 0.30 | 0.29 | 0.85 |
+| + boxes scaled to nuScenes' mean sizes | fusion | 31.0 | 40.7 | 27.9 | 24.4 | 0.25 | 0.30 | 0.80 |
 
 ## Tracking — KITTI tracking val (AB3DMOT's 11 sequences)
 
@@ -106,25 +136,25 @@ _AB3DMOT KITTI 3D MOT (3D IoU >= 0.25); MOTA etc. at the best track-score thresh
 
 | Class | sAMOTA | AMOTA | AMOTP | MOTA | MOTP | IDS | FRAG | MT | ML | Recall | Prec. |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Car | 93.79 | 46.17 | 79.80 | 87.22 | 80.24 | 0 | 86 | 83.2 | 2.7 | 92.8 | 96.0 |
-| Pedestrian | 80.83 | 34.07 | 50.95 | 74.47 | 61.21 | 3 | 326 | 61.3 | 7.0 | 80.0 | 94.0 |
-| Cyclist | 68.67 | 25.23 | 52.54 | 61.80 | 74.21 | 0 | 14 | 82.1 | 7.1 | 65.3 | 95.8 |
+| Car | 91.88 | 44.63 | 77.65 | 87.16 | 80.50 | 1 | 61 | 83.8 | 5.9 | 91.1 | 97.5 |
+| Pedestrian | 80.44 | 33.81 | 51.76 | 74.90 | 61.75 | 3 | 302 | 64.8 | 7.7 | 80.2 | 94.3 |
+| Cyclist | 68.53 | 25.08 | 52.68 | 61.20 | 75.47 | 0 | 8 | 78.6 | 17.9 | 62.9 | 98.4 |
 
 ### LiDAR-only detections
 
 | Class | sAMOTA | AMOTA | AMOTP | MOTA | MOTP | IDS | FRAG | MT | ML | Recall | Prec. |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Car | 93.32 | 45.28 | 80.28 | 86.26 | 78.27 | 3 | 42 | 89.7 | 4.9 | 93.8 | 94.5 |
-| Pedestrian | 78.60 | 30.47 | 55.80 | 64.43 | 61.63 | 4 | 242 | 71.8 | 16.9 | 85.2 | 80.9 |
-| Cyclist | 85.91 | 39.14 | 69.22 | 75.52 | 65.61 | 0 | 24 | 96.4 | 0.0 | 94.9 | 83.3 |
+| Car | 92.26 | 44.06 | 80.48 | 85.46 | 79.29 | 0 | 31 | 89.2 | 8.1 | 91.7 | 95.5 |
+| Pedestrian | 78.87 | 26.52 | 56.18 | 63.00 | 61.91 | 4 | 223 | 67.6 | 20.4 | 82.7 | 81.3 |
+| Cyclist | 84.42 | 30.67 | 68.92 | 64.91 | 73.90 | 0 | 5 | 89.3 | 7.1 | 70.5 | 93.5 |
 
 ### LiDAR-only detections, no ego-motion compensation (ablation)
 
 | Class | sAMOTA | AMOTA | AMOTP | MOTA | MOTP | IDS | FRAG | MT | ML | Recall | Prec. |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Car | 92.64 | 44.38 | 79.41 | 84.52 | 77.54 | 103 | 141 | 86.5 | 5.4 | 93.3 | 94.5 |
-| Pedestrian | 78.17 | 25.44 | 55.58 | 61.45 | 61.34 | 167 | 358 | 60.6 | 18.3 | 80.8 | 82.6 |
-| Cyclist | 81.01 | 13.21 | 70.09 | 63.58 | 64.92 | 86 | 105 | 89.3 | 0.0 | 93.8 | 80.1 |
+| Car | 91.59 | 42.78 | 79.47 | 84.12 | 77.66 | 80 | 117 | 91.4 | 4.3 | 93.0 | 94.2 |
+| Pedestrian | 77.90 | 24.77 | 56.28 | 62.32 | 61.43 | 164 | 350 | 67.6 | 15.5 | 82.8 | 82.0 |
+| Cyclist | 79.97 | 27.01 | 68.04 | 55.93 | 73.94 | 69 | 72 | 75.0 | 7.1 | 65.6 | 94.4 |
 
 ### Ground-truth boxes as detections (tracker upper bound)
 

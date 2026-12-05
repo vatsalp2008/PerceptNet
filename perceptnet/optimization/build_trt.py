@@ -155,15 +155,17 @@ def calibration_batches(model, point_clouds: Iterable["torch.Tensor"]) -> List["
 HIGH_PRECISION_PREFIXES = ("/head/",)
 
 
-def quantize_onnx_int8(onnx_path: str, output_path: str, calibration_bev, method: str = "max",
+def quantize_onnx_int8(onnx_path: str, output_path: str, calibration_bev, method: str = "entropy",
                        keep_high_precision=HIGH_PRECISION_PREFIXES) -> str:
     """Insert INT8 Q/DQ nodes with NVIDIA ModelOpt (explicit quantization for TensorRT >= 10).
 
     ``calibration_bev`` is an ``(N, C, H, W)`` float32 array of BEV pseudo-images from
     training frames. Nodes whose names start with ``keep_high_precision`` stay FP16: by
     default the detection head's output convolutions. Quantizing them took Car 3D AP
-    (IoU 0.7, the most localization-sensitive metric) from 65 to 13 on 300 val frames;
-    with them in FP16 and ``max`` calibration INT8 matched FP32 (ADR-004).
+    (IoU 0.7, the most localization-sensitive metric) from 65 to 13 on 300 val frames.
+    ``method``: ``entropy`` (KL-optimal ranges, which clip rare outliers; TensorRT's own
+    calibrator) or ``max``. On the full val split ``max`` cost 2.4-3.1 Car AP and
+    ``entropy`` 0.65 (ADR-004).
     """
     import numpy as np
     import onnx

@@ -46,9 +46,14 @@ def test_tracks_to_dicts_list():
 # PointCloud2 / Image payload decoding (no rclpy)
 # --------------------------------------------------------------------------- #
 from perceptnet.ros2.conversions import (  # noqa: E402
+    Mailbox,
+    StampBuffer,
+    format_pairing,
+    format_stages,
     image_msg_to_rgb,
     pointcloud2_to_xyzi,
     rgb_to_tensor,
+    uint8_payload,
     xyzi_to_pointcloud2_fields,
 )
 
@@ -74,8 +79,77 @@ def test_image_decoding_bgr_and_row_padding():
     padded = np.zeros((4, 16), dtype=np.uint8)
     padded[:, :15] = bgr.reshape(4, 15)
     assert np.array_equal(image_msg_to_rgb("bgr8", 4, 5, 16, padded.tobytes()), rgb)
+    assert image_msg_to_rgb("rgb8", 4, 5, 15, rgb.tobytes()).flags.writeable      # its own copy
     t = rgb_to_tensor(rgb)
     assert t.shape == (3, 4, 5) and float(t.max()) <= 1.0
+
+
+def test_uint8_payload_is_a_byte_array_the_decoders_read_back():
+    # message fields take array.array('B') without rclpy's per-element check of bytes
+    rgb = np.random.default_rng(0).integers(0, 255, (4, 5, 3), dtype=np.uint8)
+    payload = uint8_payload(rgb[..., ::-1])                  # a non-contiguous view
+    assert payload.typecode == "B" and len(payload) == rgb.size
+    assert np.array_equal(image_msg_to_rgb("bgr8", 4, 5, 15, payload), rgb)
+    pts = np.random.default_rng(1).random((10, 4)).astype(np.float32)
+    fields, step, data = xyzi_to_pointcloud2_fields(pts)
+    assert np.array_equal(pointcloud2_to_xyzi(fields, step, uint8_payload(data)), pts)
+
+
+def test_format_stages_names_each_stage():
+    assert format_stages([2.4, 21.0, 1.5, 3.2]) == "2 ms input, 21 ms model, 2 ms tracking + objects, 3 ms debug image"
+
+
+def test_format_pairing_counts_scans_with_an_image():
+    assert format_pairing([0.0, -3.0, float("nan"), 1.0]) == "camera image paired with 3/4 scans (|skew| max 3 ms)"
+    assert format_pairing([float("nan")]) == "camera image paired with 0/1 scans"
+    assert format_pairing([0.0, 100.0, 300.0, -80.0]) == (
+        "camera image paired with 1/4 scans (|skew| max 0 ms); nearest image for the rest +100 ms (median)")
+
+
+def test_stamp_buffer_pairs_by_time_within_the_skew_gate():
+    buf = StampBuffer(maxlen=3, max_skew_ns=50)
+    assert buf.nearest(100) == (None, None)                  # nothing buffered yet
+    for t in (100, 200, 300, 400):
+        buf.add(t, f"image {t}")
+    assert len(buf) == 3                                     # the oldest was dropped
+    assert buf.nearest(310) == ("image 300", -10)
+    assert buf.nearest(240) == ("image 200", -40)
+    assert buf.nearest(100) == (None, 100)                   # nearest is 100 ns away: rejected
+
+
+def test_mailbox_hands_over_the_newest_item_and_counts_the_skipped():
+    import threading
+
+    box = Mailbox()
+    assert box.get(timeout=0.01) is None                     # nothing yet: times out
+    for scan in ("scan 1", "scan 2", "scan 3"):              # the worker was busy for three scans
+        box.put(scan)
+    assert box.get() == "scan 3" and box.skipped == 2
+    threading.Timer(0.05, box.put, args=("scan 4",)).start()
+    assert box.get(timeout=2.0) == "scan 4"                  # a waiting worker wakes up for it
+    threading.Timer(0.05, box.close).start()
+    assert box.get() is None                                 # closing wakes it to stop
+    box.put("scan 5")
+    assert box.get() is None                                 # closed for good
+
+
+def test_stamp_buffer_waits_briefly_for_the_item_stamped_with_the_scan():
+    import threading
+    import time
+
+    ms = 1_000_000
+    buf = StampBuffer(max_skew_ns=50 * ms)
+    buf.add(0, "image 0")
+    threading.Timer(0.05, buf.add, args=(100 * ms, "image 1")).start()
+    t0 = time.monotonic()
+    assert buf.nearest(100 * ms, wait_s=2.0) == ("image 1", 0)   # the scan's own image, not image 0
+    assert time.monotonic() - t0 < 1.5                            # returned as soon as it arrived
+    t0 = time.monotonic()
+    assert buf.nearest(200 * ms, wait_s=0.05) == (None, -100 * ms)  # it never comes: gives up
+    assert time.monotonic() - t0 >= 0.04
+    t0 = time.monotonic()
+    assert buf.nearest(5000 * ms, wait_s=2.0) == (None, -4900 * ms)  # camera down for seconds: no wait
+    assert time.monotonic() - t0 < 1.0
 
 
 def test_pose_matrix_roundtrip_and_ego_motion():

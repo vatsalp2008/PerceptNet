@@ -48,6 +48,19 @@ class PointPillarsConfig:
     # from 0/pi, where KITTI headings cluster, so boxes rarely sit on the boundary.
     dir_offset: float = 0.78539
     num_dir_bins: int = 2
+    # Details where PointPillars implementations differ. The defaults reproduce the first
+    # PerceptNet model; configs/kitti_pointpillars.yaml selects the values of the paper
+    # and OpenPCDet's reference implementation (ADR-002).
+    backbone_layer_nums: Sequence[int] = (2, 4, 4)   # 3x3 convs after each block's strided conv
+    # Pad the pseudo-image to a multiple of this before the backbone, so every up-sampled
+    # branch lands exactly on the first block's grid (8 = the backbone's total stride). 0
+    # resizes the branches instead, which shifts the deepest features when the grid is
+    # not a multiple of 8 (the spec's 80 m y-range gives 500 pillars).
+    bev_pad_multiple: int = 0
+    pfn_center_z: bool = False         # add the point's z offset from the pillar center (10 features)
+    pfn_mask_after_relu: bool = True   # zero padded slots after the ReLU (False: as OpenPCDet)
+    norm_eps: float = 1e-5             # BatchNorm eps / momentum (OpenPCDet: 1e-3 / 0.01)
+    norm_momentum: float = 0.1
 
     @property
     def grid_size(self):
@@ -137,14 +150,16 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
 
 
 class PillarFeatureNet(nn.Module):
-    """Augment per-point features to 9-d, run a PointNet MLP, max-pool per pillar."""
+    """Augment per-point features to 9-d (10-d with ``pfn_center_z``), run a PointNet
+    MLP, max-pool per pillar."""
 
     def __init__(self, cfg: PointPillarsConfig):
         super().__init__()
         self.cfg = cfg
-        in_ch = cfg.num_point_features + 5          # + xc,yc,zc (cluster) + xp,yp (center)
+        # + xc,yc,zc (cluster) + xp,yp (center) [+ zp]
+        in_ch = cfg.num_point_features + 5 + int(cfg.pfn_center_z)
         self.linear = nn.Linear(in_ch, cfg.pillar_feat_channels, bias=False)
-        self.norm = nn.BatchNorm1d(cfg.pillar_feat_channels)
+        self.norm = nn.BatchNorm1d(cfg.pillar_feat_channels, eps=cfg.norm_eps, momentum=cfg.norm_momentum)
 
     def forward(self, voxels: torch.Tensor, coords: torch.Tensor, num_points: torch.Tensor) -> torch.Tensor:
         cfg = self.cfg
@@ -164,17 +179,20 @@ class PillarFeatureNet(nn.Module):
         x0, y0 = cfg.pc_range[0], cfg.pc_range[1]
         cx = coords[:, 1].float() * vx + vx / 2 + x0
         cy = coords[:, 0].float() * vy + vy / 2 + y0
-        f_center = torch.stack(
-            [voxels[:, :, 0] - cx[:, None], voxels[:, :, 1] - cy[:, None]], dim=2
-        )
+        center = [voxels[:, :, 0] - cx[:, None], voxels[:, :, 1] - cy[:, None]]
+        if cfg.pfn_center_z:
+            cz = cfg.pc_range[2] + cfg.voxel_size[2] / 2
+            center.append(voxels[:, :, 2] - cz)
+        f_center = torch.stack(center, dim=2)
 
-        features = torch.cat([voxels, f_cluster, f_center], dim=2)   # (P, T, 9)
+        features = torch.cat([voxels, f_cluster, f_center], dim=2)   # (P, T, 9 or 10)
         features = features * valid[..., None]                       # zero padded points
 
         x = self.linear(features)                                    # (P, T, C)
         x = self.norm(x.transpose(1, 2)).transpose(1, 2)
         x = F.relu(x)
-        x = x * valid[..., None]                                     # re-mask after activation
+        if cfg.pfn_mask_after_relu:
+            x = x * valid[..., None]                                 # re-mask after activation
         return x.max(dim=1).values                                   # (P, C)
 
 
@@ -192,45 +210,60 @@ def scatter_to_bev(pillar_features: torch.Tensor, coords: torch.Tensor, batch_id
 # --------------------------------------------------------------------------- #
 # 3. Backbone
 # --------------------------------------------------------------------------- #
-def _conv_block(in_ch, out_ch, num_conv, stride):
+def _conv_block(in_ch, out_ch, num_extra, stride, eps=1e-5, momentum=0.1):
+    """A strided 3x3 conv followed by ``num_extra`` 3x3 convs, each with BN + ReLU."""
     layers = [nn.Conv2d(in_ch, out_ch, 3, stride=stride, padding=1, bias=False),
-              nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True)]
-    for _ in range(num_conv - 1):
+              nn.BatchNorm2d(out_ch, eps=eps, momentum=momentum), nn.ReLU(inplace=True)]
+    for _ in range(num_extra):
         layers += [nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False),
-                   nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True)]
+                   nn.BatchNorm2d(out_ch, eps=eps, momentum=momentum), nn.ReLU(inplace=True)]
     return nn.Sequential(*layers)
 
 
-def _deconv_block(in_ch, out_ch, stride):
+def _deconv_block(in_ch, out_ch, stride, eps=1e-5, momentum=0.1):
     return nn.Sequential(
         nn.ConvTranspose2d(in_ch, out_ch, stride, stride=stride, bias=False),
-        nn.BatchNorm2d(out_ch), nn.ReLU(inplace=True),
+        nn.BatchNorm2d(out_ch, eps=eps, momentum=momentum), nn.ReLU(inplace=True),
     )
 
 
 class Backbone2D(nn.Module):
     """SECOND/SSD-style top-down backbone with upsampled multi-scale concatenation.
 
-    The upsampled branches are resized to the first branch's resolution before
-    concatenation, so the module is robust to any input grid size (avoids the
-    classic PointPillars off-by-one between down/up sampling).
+    Three blocks at strides 2, 4 and 8, each a strided conv plus ``layer_nums[i]`` more
+    3x3 convs (the paper and OpenPCDet use 3, 5, 5), up-sampled back to stride 2 and
+    concatenated. With ``pad_multiple=8`` the input is zero-padded to a multiple of 8, so
+    all three branches come out on exactly the same grid, and the output is cropped back
+    to ``ceil(H / 2) x ceil(W / 2)``. With ``pad_multiple=0`` the deeper branches are
+    resized to the first one's grid instead, which misaligns them by up to a cell or two
+    when the input is not a multiple of 8.
     """
 
-    def __init__(self, in_channels: int = 64):
+    def __init__(self, in_channels: int = 64, layer_nums: Sequence[int] = (2, 4, 4), pad_multiple: int = 0,
+                 eps: float = 1e-5, momentum: float = 0.1):
         super().__init__()
-        self.block1 = _conv_block(in_channels, 64, num_conv=3, stride=2)
-        self.block2 = _conv_block(64, 128, num_conv=5, stride=2)
-        self.block3 = _conv_block(128, 256, num_conv=5, stride=2)
-        self.up1 = _deconv_block(64, 128, stride=1)
-        self.up2 = _deconv_block(128, 128, stride=2)
-        self.up3 = _deconv_block(256, 128, stride=4)
+        n1, n2, n3 = layer_nums
+        self.pad_multiple = int(pad_multiple)
+        self.block1 = _conv_block(in_channels, 64, n1, stride=2, eps=eps, momentum=momentum)
+        self.block2 = _conv_block(64, 128, n2, stride=2, eps=eps, momentum=momentum)
+        self.block3 = _conv_block(128, 256, n3, stride=2, eps=eps, momentum=momentum)
+        self.up1 = _deconv_block(64, 128, stride=1, eps=eps, momentum=momentum)
+        self.up2 = _deconv_block(128, 128, stride=2, eps=eps, momentum=momentum)
+        self.up3 = _deconv_block(256, 128, stride=4, eps=eps, momentum=momentum)
         self.out_channels = 384
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        H, W = x.shape[-2:]
+        if self.pad_multiple:
+            m = self.pad_multiple
+            x = F.pad(x, (0, (-W) % m, 0, (-H) % m))          # zeros beyond the far x / y edges
         x1 = self.block1(x)
         x2 = self.block2(x1)
         x3 = self.block3(x2)
         u1 = self.up1(x1)
+        if self.pad_multiple:
+            out = torch.cat([u1, self.up2(x2), self.up3(x3)], dim=1)
+            return out[..., : (H + 1) // 2, : (W + 1) // 2]
         size = u1.shape[-2:]
         u2 = F.interpolate(self.up2(x2), size=size, mode="bilinear", align_corners=False)
         u3 = F.interpolate(self.up3(x3), size=size, mode="bilinear", align_corners=False)
@@ -369,7 +402,9 @@ class PointPillars(nn.Module):
         super().__init__()
         self.cfg = cfg or PointPillarsConfig()
         self.pfn = PillarFeatureNet(self.cfg)
-        self.backbone = Backbone2D(self.cfg.pillar_feat_channels)
+        c = self.cfg
+        self.backbone = Backbone2D(c.pillar_feat_channels, layer_nums=c.backbone_layer_nums,
+                                   pad_multiple=c.bev_pad_multiple, eps=c.norm_eps, momentum=c.norm_momentum)
         self.head = AnchorHead(self.backbone.out_channels, self.cfg)
         # Optional replacement for backbone + head (e.g. a TensorRT engine, ADR-004):
         # a callable ``bev (B, C, ny, nx) -> {cls_preds, box_preds, dir_preds,
