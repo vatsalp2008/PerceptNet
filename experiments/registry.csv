@@ -1,5 +1,5 @@
 run,phase,model,recipe,train_split,eval_split,seed,status,dev_car,dev_ped,dev_cyc,dev_map,notes
-B1-pp-b2-train-s0,B1,pp,b2,train,val,0,evaluated,,,,,val AP 65.21 / 38.56 / 51.78
+B1-pp-b2-train-s0,B1,pp,b2,train,val,0,done,,,,,val AP 78.33 / 51.10 / 66.49 (epoch 80; parity diagnostic)
 B1-pp-p0-core-s0,B1,pp,p0,train_core,dev,0,done,62.39,44.82,73.57,60.26,
 B1-pp-p0-core-s1,B1,pp,p0,train_core,dev,1,done,63.88,43.25,76.01,61.05,
 B1-pp-p1-core-s0,B1,pp,p1,train_core,dev,0,done,72.46,50.67,74.89,66.01,

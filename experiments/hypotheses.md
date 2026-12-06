@@ -32,6 +32,13 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 - **Parity** = within 1.0 / 1.5 / 2.0 AP of the reference weights' 78.41 / 51.42 / 62.90.
 - If the bundle does not help *and* parity fails: stop GPU work and debug targets and losses
   against OpenPCDet on fixed frames.
+- **Outcome (2026-12-06): parity holds.**
+  - Val, last epoch: 78.33 / 51.10 / 66.49 (Car / Ped / Cyc), against the reference weights'
+    78.41 / 51.42 / 62.90.
+  - Car and Pedestrian are within the band; Cyclist is 3.6 above the reference.
+  - With OpenPCDet's geometry the code reaches the reference model, so the spec-geometry model's
+    remaining gap comes from the spec's settings (range, caps, post-processing), which stay.
+  - The training job also scored val every 10 epochs; only the last epoch is reported.
 
 ## B3 — point dropout (PD-safe), and F1 — 32-beam simulation
 - P3 = P1 + point dropout (0.5, 0.6) with boxes thinned below `min_points` ignored; P4 = P3 +

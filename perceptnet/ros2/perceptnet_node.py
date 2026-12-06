@@ -165,8 +165,9 @@ class PerceptNetNode(Node):
         """Two predictions on a synthetic frame before the node reports ready, so CUDA context
         creation, moving the camera network to the GPU, lazy kernel loading and TensorRT
         execution contexts happen now instead of stalling the first real scans. The synthetic
-        scan holds no objects, so the score threshold is lifted for it: the camera, ROIAlign
-        and the fusion head only run when there are proposals."""
+        scan holds no objects, so the score threshold is lifted for it, and the second stage also
+        runs on synthetic proposals (an end-to-end LiDAR engine keeps its own threshold): the
+        camera, ROIAlign and the fusion head only run when there are proposals."""
         image = torch.zeros(3, 375, 1242)
         pts = torch.zeros((2000, 4), device=self.device)
         pts[:, 0] = torch.linspace(5.0, 60.0, 2000, device=self.device)        # inside the BEV range
@@ -181,6 +182,8 @@ class PerceptNetNode(Node):
                         self.model.predict(None, image, self.calib, modality="camera_only")
                 elif self.use_fusion and self.calib is not None:
                     self.model.predict(pts, image, self.calib, modality="fusion", image_shape=(375, 1242))
+                    # and the second stage, which an end-to-end engine never reaches on an empty scan
+                    self.model.warm_up_second_stage(image, self.calib, (375, 1242))
                 else:
                     self.model.predict(pts, modality="lidar_only")
             if not self.camera_only:

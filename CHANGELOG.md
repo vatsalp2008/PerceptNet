@@ -45,13 +45,18 @@ released weights are listed with the release that ships them.
 
 ### Changed
 
-- **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 20 ms per scan (23 ms p99), or
-  25 ms with a viewer, down from 30 (41) in 1.0.0 ([ADR-007](docs/ADR-007-ros2.md)). The changes:
+- **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 13 ms per scan (16 ms p99) with
+  the end-to-end LiDAR engine, or 19 ms (23) with a viewer, down from 30 (41) in 1.0.0
+  ([ADR-007](docs/ADR-007-ros2.md)). With the network-only engine it takes 20 ms (23). The node
+  changes:
   - scans cropped to the camera's view on the GPU;
   - the camera network on a second CUDA stream;
   - one copy back of the detections;
   - debug image and markers only for subscribers;
   - a warm-up through the whole scan path.
+
+  - the second stage warmed up on synthetic proposals, so the first real scan does not stall
+    with an engine that keeps its own score threshold.
 
   Each change was verified to leave the tracks bit-identical.
 - **Which LiDAR precision ships:** a lower precision now has to stay within 1 AP of FP32 on every

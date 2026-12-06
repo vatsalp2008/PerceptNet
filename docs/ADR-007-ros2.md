@@ -151,3 +151,32 @@ and NMS as TensorRT plugins (plan P3).
 **On a CPU-only Docker host** (Apple Silicon, the final LiDAR-only model, the 60 local frames
 of tracking sequence 0001): about 425–460 ms per scan, so the node keeps up with about 2 Hz.
 At 1x it processed 15 scans and skipped 45, at 2x 7 and 53.
+
+## Update: one LiDAR engine (December 2026)
+
+The plugins of ADR-010 put pillarization, decoding, NMS and the fusion head's features into one
+TensorRT engine; the node uses it when given one (`lidar_engine`, recognized by its sidecar).
+Drive 0015, fusion, RTX A5000, FP16 engines for LiDAR and camera:
+
+| LiDAR engine | Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
+|---|---|---|---|---|---|
+| one engine, points to detections | – | 1x | 367 / 9 | 13 / 16 ms | 3 / 8 / 3 / 0 ms |
+| one engine, points to detections | – | 2x | 356 / 20 | 12 / 17 ms | 3 / 7 / 3 / 0 ms |
+| one engine, points to detections | ✓ | 1x | 366 / 10 | 19 / 23 ms | 3 / 8 / 3 / 5 ms |
+| network only (above) | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
+
+The model stage fell from 14 to 8 ms, and host synchronizations from 17 to 7 per scan (offline,
+`scripts/benchmark.py --node`).
+
+**A warm-up gap.** The first replay with the engine stalled for 25 s on an early scan. It
+processed 27 scans and skipped 233. The warm-up lowered the model's score threshold so that an
+empty synthetic scan would still produce proposals and reach ROIAlign and the fusion head. An
+engine keeps the threshold it was built with, so the warm-up scan gave no proposals, and the first
+real scan with detections paid the second stage's one-time GPU set-up. The second process in the
+same job stalled only 1.4 s, as a compile cache would explain.
+`PerceptNet.warm_up_second_stage()` now runs the second stage on synthetic proposals in front of
+the camera during the warm-up, and the replays above show no stall.
+
+**The tracker.** A batched implementation (`tracker_backend: batched`) gives the same tracks. With
+the drive's object counts it is slower than the reference, 2.26 against 1.48 ms per scan, so the
+reference stays the default.

@@ -355,3 +355,21 @@ def test_policy_selection_on_synthetic_caches(tmp_path):
     assert report["chosen"]["Cyclist"] == "passthrough"
     final = report["chosen_policy_scores"]["full"]
     assert final["fusion"]["Cyclist"] == final["lidar_only"]["Cyclist"]      # exactly LiDAR-only
+
+
+def test_second_stage_warm_up_reaches_roialign_and_the_head():
+    # an end-to-end LiDAR engine keeps its own score threshold, so a synthetic scan gives no
+    # proposals; the node warms the second stage up on synthetic ones instead
+    calls = []
+
+    class StubCamera:
+        def features_from_tensor(self, image):
+            calls.append(tuple(image.shape))
+            return {"p3": torch.zeros(1, 64, 47, 156)}
+
+    net = PerceptNet(PointPillars(small_cfg()).eval(), fusion_head=ROIFusionHead().eval(), camera_branch=StubCamera())
+    head_calls = []
+    net.fusion.register_forward_hook(lambda m, i, o: head_calls.append(len(i[0])))
+    net.warm_up_second_stage(torch.zeros(3, 375, 1242), make_calib(), (375, 1242))
+    assert calls == [(3, 375, 1242)] and head_calls == [8]
+    PerceptNet(PointPillars(small_cfg()).eval()).warm_up_second_stage(torch.zeros(3, 375, 1242), make_calib(), (375, 1242))

@@ -335,6 +335,29 @@ class PerceptNet:
         labels = torch.where(passed, lidar_labels, labels)
         return {"boxes": out_boxes, "scores": scores, "labels": labels}
 
+    @torch.no_grad()
+    def warm_up_second_stage(self, image, calib: Calibration, image_shape) -> None:
+        """Run the second stage once on synthetic proposals in front of the camera: ROI projection,
+        ROIAlign, the fusion head and its decoding. Their one-time GPU set-up (kernel loading,
+        cuBLAS handles) then happens here, not on the first real scan with detections. An end-to-end
+        LiDAR engine has its score threshold built in, so a synthetic scan gives it no proposals and
+        a warm-up through predict() never reaches the second stage."""
+        if self.fusion is None or self.camera is None or calib is None:
+            return
+        dev, n = self.device, 8
+        boxes = torch.zeros((n, 7), device=dev)
+        boxes[:, 0] = torch.linspace(8.0, 40.0, n, device=dev)
+        boxes[:, 1] = torch.linspace(-3.0, 3.0, n, device=dev)
+        boxes[:, 2] = -0.8
+        boxes[:, 3:6] = torch.tensor([3.9, 1.6, 1.56], device=dev)
+        C = self.cfg.num_classes
+        proposals = {"boxes": boxes, "scores": torch.full((n,), 0.5, device=dev),
+                     "labels": torch.zeros(n, dtype=torch.long, device=dev),
+                     "class_probs": torch.full((n, C), 1.0 / C, device=dev),
+                     "features": torch.zeros((n, self.fusion.lidar_proj.in_features), device=dev)}
+        roi_feats, valid = self.image_features(image, calib, boxes, image_shape)
+        self.decode_refined(proposals, self.refine(proposals, roi_feats, valid), camera_used=True)
+
     # ------------------------------------------------------------------ #
     @torch.no_grad()
     def camera_only(self, image, calib: Calibration, conf: float = 0.05) -> dict:

@@ -260,15 +260,22 @@ subscribers standing in for RViz):
 
 | GPU, backend | Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
 |---|---|---|---|---|---|
-| RTX A5000, TensorRT FP16 | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
-| RTX A5000, TensorRT FP16 | – | 2x | 356 / 20 | 20 / 24 ms | 3 / 14 / 2 / 0 ms |
-| RTX A5000, TensorRT FP16 | ✓ | 1x | 368 / 8 | 25 / 32 ms | 3 / 15 / 3 / 5 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 367 / 9 | 13 / 16 ms | 3 / 8 / 3 / 0 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | – | 2x | 356 / 20 | 12 / 17 ms | 3 / 7 / 3 / 0 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | ✓ | 1x | 366 / 10 | 19 / 23 ms | 3 / 8 / 3 / 5 ms |
+| RTX A5000, TensorRT FP16, network-only engine | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
+| RTX A5000, TensorRT FP16, network-only engine | ✓ | 1x | 368 / 8 | 25 / 32 ms | 3 / 15 / 3 / 5 ms |
 | V100, PyTorch | – | 1x | 367 / 9 | 36 / 39 ms | 3 / 31 / 3 / 0 ms |
 | V100, PyTorch | ✓ | 1x | 366 / 10 | 41 / 47 ms | 2 / 31 / 3 / 5 ms |
 | V100, PyTorch | ✓ | 2x | 355 / 21 | 38 / 43 ms | 2 / 28 / 3 / 5 ms |
 
 - **The node keeps up with the 10 Hz sensor, and with 2x, on both GPUs**, fusing every scan with
   its own camera image. Every skipped scan falls among the first 50, while the stream starts.
+- **One LiDAR engine took 7 ms off every scan.** With pillarization, decoding and NMS inside the
+  TensorRT engine (ADR-010), the model stage went from 14 to 8 ms per scan, and the node from 20
+  to 13 ms (16 ms p99). The node's warm-up also runs the second stage on synthetic proposals:
+  an engine keeps its own score threshold, so the empty warm-up scan no longer reaches ROIAlign
+  and the fusion head, and the first real scan paid their set-up (25 s on a fresh node).
 - **The host was the bottleneck, not the model.** The same replay first took 46 ms per scan on
   the A5000 (76 ms p99), and the model 19 of it. Most of the rest came from two thread pools on
   the job's six CPUs: after each NumPy matrix product OpenBLAS's threads kept spinning, and
@@ -400,7 +407,7 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
 | Camera-only fallback — monocular geometric lifting of YOLO boxes (Module 4) | CPU/GPU | ✅ tested; used when LiDAR is missing (`camera_only`, or automatically by `fusion` on an empty cloud); a simple geometric baseline: 0.3 3D mAP at the official IoU |
 | Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ on the 11 KITTI tracking val sequences with fused detections: MOTA 87.2 / 74.9 / 61.2, 1 / 3 / 0 ID switches |
 | ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ one LiDAR engine from points to detections, with pillarization, decoding and NMS as TensorRT plugins that match the PyTorch code exactly (ADR-010): 2.1 ms per frame in FP16 on an RTX A5000 (TensorRT 11.5), plus a YOLO backbone + neck FP16 engine; FP32 / FP16 / INT8 built and measured, FP16 ships (INT8 loses 1.5 AP on pedestrians and cyclists, ADR-004); full pipeline 8.6 ms, within every per-stage budget |
-| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay and with 2x on an RTX A5000 with TensorRT (20 ms per scan, 25 with a viewer) and a V100 with PyTorch (36 ms); `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
+| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay and with 2x on an RTX A5000 with TensorRT (13 ms per scan, 19 with a viewer) and a V100 with PyTorch (36 ms); `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
 | Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol), zero-shot nuScenes with nuScenes' metrics | CPU | ✅ implemented + tested; KITTI AP cross-checked against KITTI's devkit, MOT against AB3DMOT's script |
 
 ---
