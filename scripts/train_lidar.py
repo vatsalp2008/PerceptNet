@@ -39,15 +39,16 @@ from perceptnet.data.kitti_dataset import EpochSampler, KITTIDataset, read_split
 from perceptnet.data.road_plane import load_road_planes  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
-from perceptnet.models.lidar_branch import PointPillars  # noqa: E402
 from perceptnet.models.losses import PointPillarsLoss  # noqa: E402
 from perceptnet.models.perceptnet import PerceptNet  # noqa: E402
 from perceptnet.training import (  # noqa: E402
     PointPillarsTargetCollator,
     build_assigner,
+    build_lidar_model,
     build_pointpillars_config,
     file_sha256,
     lidar_training_step,
+    model_type,
     load_checkpoint,
     restore_rng_state,
     rng_state,
@@ -62,7 +63,7 @@ FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Train PointPillars on KITTI")
+    p = argparse.ArgumentParser(description="Train the LiDAR detector (PointPillars or CenterPillar) on KITTI")
     p.add_argument("--config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
     p.add_argument("--data-root", default=None, help="override dataset.root")
     p.add_argument("--checkpoint-dir", default=None, help="override train.checkpoint_dir")
@@ -193,7 +194,14 @@ def main(argv=None):
     if args.smoke or args.fixture:
         batch_size = min(batch_size, len(train_set))
     workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
-    collator = PointPillarsTargetCollator(pp_cfg, build_assigner(cfg_dict.get("assigner"), pp_cfg))
+    center = model_type(cfg_dict["model"]) == "centerpillar"
+    if center:                              # CenterPillar (plan A2): heatmap targets, its own loss
+        from perceptnet.models.center_losses import CenterPillarLoss, center_training_step
+        from perceptnet.models.center_targets import CenterTargetCollator
+
+        collator = CenterTargetCollator(pp_cfg)
+    else:
+        collator = PointPillarsTargetCollator(pp_cfg, build_assigner(cfg_dict.get("assigner"), pp_cfg))
     # (epoch, index) keys: the data each epoch sees depends only on the seed (ADR-009)
     loader = DataLoader(
         train_set, batch_size=batch_size, sampler=EpochSampler(len(train_set), args.seed, shuffle=not args.smoke),
@@ -202,8 +210,13 @@ def main(argv=None):
         persistent_workers=workers > 0, worker_init_fn=worker_init_fn,
     )
 
-    model = PointPillars(pp_cfg).to(device)
-    loss_fn = PointPillarsLoss(num_classes=pp_cfg.num_classes, **cfg_dict.get("loss", {}))
+    model = build_lidar_model(cfg_dict["model"], **overrides).to(device)
+    if center:
+        loss_fn = CenterPillarLoss(pp_cfg, **cfg_dict.get("loss", {})).to(device)
+        training_step = center_training_step
+    else:
+        loss_fn = PointPillarsLoss(num_classes=pp_cfg.num_classes, **cfg_dict.get("loss", {}))
+        training_step = lidar_training_step
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
@@ -211,14 +224,16 @@ def main(argv=None):
         print("[smoke] one LiDAR training step on the mini-KITTI fixture")
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
         batch = next(iter(loader))
-        losses = lidar_training_step(model, batch, loss_fn, device)
+        losses = training_step(model, batch, loss_fn, device)
         opt.zero_grad()
         losses["loss"].backward()
         opt.step()
-        npos = int((batch["cls_targets"] >= 0).sum())
-        print(f"[smoke] loss={losses['loss'].item():.4f} (cls={losses['cls_loss'].item():.4f} "
-              f"box={losses['box_loss'].item():.4f} dir={losses['dir_loss'].item():.4f}); "
-              f"{npos} positive anchors")
+        parts = " ".join(f"{k.replace('_loss', '')}={v.item():.4f}" for k, v in losses.items() if k != "loss")
+        if center:
+            what = f"{int(sum(batch[k].sum() for k in batch if k.startswith('mask_')))} object centers"
+        else:
+            what = f"{int((batch['cls_targets'] >= 0).sum())} positive anchors"
+        print(f"[smoke] loss={losses['loss'].item():.4f} ({parts}); {what}")
         print("[smoke] OK - data -> targets -> forward -> loss -> backward -> step")
         return
 
@@ -310,7 +325,7 @@ def main(argv=None):
             if i >= steps_per_epoch:
                 break
             with torch.autocast(device_type=device.type, enabled=amp):
-                losses = lidar_training_step(model, batch, loss_fn, device)
+                losses = training_step(model, batch, loss_fn, device)
             loss = losses["loss"]
             if not math.isfinite(loss.item()):
                 raise FloatingPointError(f"non-finite loss at epoch {epoch} step {i}: {loss.item()}")

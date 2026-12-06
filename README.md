@@ -418,7 +418,7 @@ configs/           kitti_pointpillars.yaml · fusion.yaml · ros2.yaml · diagno
 experiments/       hypotheses, run registry and val ledger of the experiment protocol (ADR-009)
 results/           measured results: the JSON behind the README tables + RESULTS.md (`make results`)
 tests/             unit tests + tests/fixtures/mini_kitti (committed, runs with zero download)
-docs/              ADR-001 … ADR-011, MODEL_CARD (released weights), architecture, figures
+docs/              ADR-001 … ADR-012, MODEL_CARD (released weights), architecture, figures
 csrc/              TensorRT plugins (C++/CUDA, `make plugins`; ADR-010)
 docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node) · perceptnet_ros2_cuda.def (node on
                    GPU clusters, Apptainer) · ros2_bag.sh (record / replay KITTI drives as ROS 2 bags) ·
@@ -440,6 +440,7 @@ docker/            Dockerfile.cuda (training) · Dockerfile.ros2 (node) · perce
 9. [ADR-009 — Experiment protocol: choose on a held-out dev split, report on val once](docs/ADR-009-experiment-protocol.md)
 10. [ADR-010 — Pre- and post-processing as TensorRT plugins](docs/ADR-010-trt-plugins.md)
 11. [ADR-011 — Releasing model weights](docs/ADR-011-release.md)
+12. [ADR-012 — CenterPillar, a second LiDAR detector for small objects](docs/ADR-012-centerpillar.md)
 
 The released weights are described in the [model card](docs/MODEL_CARD.md); changes per
 release are in the [changelog](CHANGELOG.md).

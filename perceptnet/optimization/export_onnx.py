@@ -21,25 +21,52 @@ from perceptnet.models.lidar_branch import PointPillars
 OUTPUT_NAMES = ("cls_preds", "box_preds", "dir_preds", "bev_features")
 
 
+def dense_output_names(model, with_features: bool = True) -> list:
+    """The dense part's outputs, named as ``model.dense`` names them: a TensorRT engine of it
+    returns the same dict. PointPillars: ``cls_preds, box_preds, dir_preds[, bev_features]``;
+    CenterPillar: ``bev_features`` and each group's ``heatmap_g, reg_g, iou_g``."""
+    if hasattr(model, "groups"):                       # CenterPillar
+        return ["bev_features"] + [f"{k}_{g}" for g in range(len(model.groups)) for k in ("heatmap", "reg", "iou")]
+    return list(OUTPUT_NAMES if with_features else OUTPUT_NAMES[:3])
+
+
 class BackboneHead(nn.Module):
     """ONNX-friendly wrapper: BEV pseudo-image in, head maps (+ backbone features) out.
 
     ``with_features`` adds the backbone output, which the fusion head samples per
     proposal, so a TensorRT engine can stand in for the whole dense part of the model.
+    For CenterPillar the outputs are its :meth:`dense` dict in :func:`dense_output_names`' order.
+    The modules keep their names (``/backbone/...``, ``/head/...``; CenterPillar's ``/stem/``,
+    ``/up/``, ``/fuse/``, ``/heads.N/``), which the INT8 recipe selects layers by.
     """
 
     def __init__(self, model: PointPillars, with_features: bool = False):
         super().__init__()
+        self.names = dense_output_names(model, with_features)
         self.backbone = model.backbone
-        self.head = model.head
-        self.with_features = with_features
+        self.center = hasattr(model, "groups")
+        if self.center:
+            self.groups = model.groups
+            self.heads = model.heads
+            if model.needs_hires:
+                self.stem, self.up, self.fuse = model.stem, model.up, model.fuse
+        else:
+            self.head = model.head
 
     def forward(self, bev: torch.Tensor):
         feats = self.backbone(bev)
-        out = self.head(feats)
-        if self.with_features:
-            return out["cls_preds"], out["box_preds"], out["dir_preds"], feats
-        return out["cls_preds"], out["box_preds"], out["dir_preds"]
+        if not self.center:
+            out = self.head(feats)
+            out["bev_features"] = feats
+        else:                                          # CenterPillar.dense, on the same modules
+            out = {"bev_features": feats}
+            hires = None
+            if hasattr(self, "stem"):
+                ny, nx = bev.shape[-2:]
+                hires = self.fuse(torch.cat([self.stem(bev), self.up(feats)[..., :ny, :nx]], dim=1))
+            for g, ((_, stride), head) in enumerate(zip(self.groups, self.heads)):
+                out[f"heatmap_{g}"], out[f"reg_{g}"], out[f"iou_{g}"] = head(hires if stride == 1 else feats)
+        return tuple(out[n] for n in self.names)
 
 
 class HalfBackboneHead(BackboneHead):
@@ -75,7 +102,7 @@ def export_backbone_head(
     nx, ny = grid_size or model.cfg.grid_size
     dummy = torch.randn(1, model.cfg.pillar_feat_channels, ny, nx, device=next(wrapper.parameters()).device)
 
-    names = list(OUTPUT_NAMES if with_features else OUTPUT_NAMES[:3])
+    names = dense_output_names(model, with_features)
     dynamic_axes = {n: {0: "batch"} for n in ["bev"] + names} if dynamic_batch else None
     kwargs = dict(
         opset_version=opset,
@@ -100,7 +127,7 @@ def verify_onnx(onnx_path: str, model: PointPillars, grid_size: Optional[Tuple[i
     import onnxruntime as ort
 
     sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
-    with_features = len(sess.get_outputs()) == 4
+    with_features = "bev_features" in [o.name for o in sess.get_outputs()]
     wrapper = BackboneHead(model, with_features).eval()
     nx, ny = grid_size or model.cfg.grid_size
     dummy = torch.randn(1, model.cfg.pillar_feat_channels, ny, nx)

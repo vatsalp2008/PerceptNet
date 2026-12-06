@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Sequence
 import torch
 
 from perceptnet.models.lidar_branch import (
+    PointPillars,
     PointPillarsConfig,
     anchor_class_ids,
     feature_map_size,
@@ -27,9 +28,31 @@ from perceptnet.models.target_assigner import AnchorTargetAssigner
 
 
 def build_pointpillars_config(model_cfg: dict, **overrides) -> PointPillarsConfig:
-    """Build a :class:`PointPillarsConfig` from a YAML dict (lists -> tuples)."""
-    merged = {**model_cfg, **overrides}
+    """Build the detector's config from a YAML ``model:`` dict (lists -> tuples): a
+    :class:`PointPillarsConfig`, or with ``type: centerpillar`` a ``CenterPillarConfig``."""
+    if model_type(model_cfg) == "centerpillar":
+        from perceptnet.models.centerpillar import build_centerpillar_config
+
+        return build_centerpillar_config(model_cfg, **overrides)
+    merged = {k: v for k, v in {**model_cfg, **overrides}.items() if k != "type"}
     return PointPillarsConfig(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in merged.items()})
+
+
+def model_type(model_cfg: dict) -> str:
+    kind = str((model_cfg or {}).get("type", "pointpillars")).lower()
+    if kind not in ("pointpillars", "centerpillar"):
+        raise ValueError(f"model.type must be pointpillars or centerpillar, got {kind!r}")
+    return kind
+
+
+def build_lidar_model(model_cfg: dict, **overrides):
+    """The LiDAR detector the ``model:`` section describes (untrained)."""
+    cfg = build_pointpillars_config(model_cfg, **overrides)
+    if model_type(model_cfg) == "centerpillar":
+        from perceptnet.models.centerpillar import CenterPillar
+
+        return CenterPillar(cfg)
+    return PointPillars(cfg)
 
 
 def build_assigner(assigner_cfg: dict, cfg: PointPillarsConfig) -> AnchorTargetAssigner:

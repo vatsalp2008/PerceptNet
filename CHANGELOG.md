@@ -28,6 +28,11 @@ released weights are listed with the release that ships them.
   arrays (`perceptnet/tracking/batched.py`, `scripts/track.py --tracker-backend`). It stays opt-in
   until it is checked on every KITTI tracking sequence.
 - **Mixed-precision INT8:** `scripts/benchmark.py --int8-keep-fp16` keeps more layers in FP16.
+- **CenterPillar** ([ADR-012](docs/ADR-012-centerpillar.md), not yet trained): a second LiDAR
+  detector aimed at pedestrians and cyclists (`model.type: centerpillar`,
+  `configs/kitti_centerpillar.yaml`). It keeps PointPillars' pillars and backbone and adds
+  CenterPoint-style center heads, with pedestrians and cyclists on a stride-1 path.
+  `scripts/train_lidar.py`, evaluation and `PerceptNet` take either detector.
 - **Per-class fusion policies:** `class_policy` in `configs/fusion.yaml`, chosen on dev with
   `scripts/cache_fusion_outputs.py` and `scripts/select_fusion_policy.py`.
 - **Comparing runs:** a paired drive-level bootstrap of two arms' dev results

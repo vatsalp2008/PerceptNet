@@ -218,22 +218,15 @@ def quantize_onnx_int8(onnx_path: str, output_path: str, calibration_bev, method
     """
     import numpy as np
     import onnx
-    import onnxruntime
     from modelopt.onnx.quantization import quantize
-
-    if hasattr(onnxruntime, "preload_dlls"):
-        # CUDA and cuDNN from the NVIDIA pip packages PyTorch uses: without them on the library path
-        # the CUDA provider fails to load and calibration falls back to the CPU (minutes, not seconds)
-        try:
-            onnxruntime.preload_dlls()
-        except Exception:                     # calibration still works on the CPU
-            pass
 
     exclude = [n.name for n in onnx.load(str(onnx_path)).graph.node
                if any(n.name.startswith(p) for p in keep_high_precision)] or None
     # Calibrate with ONNX Runtime on CUDA (CPU fallback); ModelOpt's default list also tries
     # the TensorRT provider, which fails on GPUs TensorRT does not support. Layers left
-    # unquantized run in FP16 (ModelOpt's default high-precision type).
+    # unquantized run in FP16 (ModelOpt's default high-precision type). With onnxruntime-gpu
+    # 1.32 the CUDA provider needs CUDA 13, newer than drivers for CUDA 12.3 support, so on such
+    # nodes calibration runs on the CPU (about 10 minutes for 128 KITTI frames).
     quantize(onnx_path=str(onnx_path), quantize_mode="int8",
              calibration_data={"bev": np.ascontiguousarray(calibration_bev, dtype=np.float32)},
              calibration_method=method, calibration_eps=["cuda:0", "cpu"], nodes_to_exclude=exclude,

@@ -17,10 +17,14 @@
 #   p3  p1 + point dropout (half the scenes, up to 60% of points) with over-thinned objects
 #       turned into ignore regions ("PD-safe")
 #   p4  p3 + beam simulation on a quarter of the scenes (32 / 21 of 64 rings; plan A5)
-# Runs land in $RUNS/<run> with run = <phase>-pp-<arm>-<split>-s<seed> (phase B1, or B3 for p3 / p4).
+#   c1  CenterPillar (configs/kitti_centerpillar.yaml, plan A2) with p1's data recipe, the arm it is
+#       compared with (gate C3: two seeds, 80 epochs)
+#   c1s c1 for 20 epochs, one seed (gate C2: does it train at all)
+# Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
+# A2 for the CenterPillar arms (model cp; pp otherwise).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4 or b2}; shift
+ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1 or c1s}; shift
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -60,12 +64,17 @@ case $ARM in
   p1) SPLIT=core; SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
   p3) SPLIT=core; SETS=("${CORE[@]}" "${BUNDLE[@]}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
   p4) SPLIT=core; SETS=("${CORE[@]}" "${BUNDLE[@]}" "${PDSAFE[@]}" "${BEAMS[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
+  c1|c1s) SPLIT=core; CONFIG=configs/kitti_centerpillar.yaml
+      # p1's data recipe (its loss and PFN settings belong to the anchor model or are in the config)
+      SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]:0:4}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl)
+      [ "$ARM" = c1s ] && SETS+=(train.epochs=20) ;;
   b2) SPLIT=train; CONFIG=configs/diagnostics/openpcdet_geometry.yaml
       SETS=("${BUNDLE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
   *) echo "unknown arm $ARM" >&2; exit 2 ;;
 esac
-PHASE=B1; case $ARM in p3|p4) PHASE=B3 ;; esac     # b2 kept the B1 prefix of its first submission
-RUN=$PHASE-pp-$ARM-$SPLIT-s$SEED
+PHASE=B1; MODEL=pp
+case $ARM in p3|p4) PHASE=B3 ;; c1|c1s) PHASE=A2; MODEL=cp ;; esac   # b2 kept the B1 prefix of its first submission
+RUN=$PHASE-$MODEL-$ARM-$SPLIT-s$SEED
 export RUN EXTRA="--seed $SEED --config $CONFIG --set ${SETS[*]}"
 echo "$RUN: $EXTRA"
 bash cluster/explorer/launch.sh cluster/explorer/train_lidar.sbatch -J "pn_${ARM}s${SEED}" "$@"

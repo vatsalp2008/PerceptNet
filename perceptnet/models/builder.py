@@ -23,10 +23,11 @@ from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
 
 
 def build_lidar(lidar_cfg: dict, checkpoint=None, device="cpu", **overrides) -> PointPillars:
-    """PointPillars from the ``model:`` section, optionally loading weights (eval mode)."""
-    from perceptnet.training import build_pointpillars_config, load_model_weights
+    """The LiDAR detector of the ``model:`` section (``type: pointpillars``, the default, or
+    ``centerpillar``), optionally loading weights (eval mode)."""
+    from perceptnet.training import build_lidar_model, load_model_weights
 
-    model = PointPillars(build_pointpillars_config(lidar_cfg["model"], **overrides))
+    model = build_lidar_model(lidar_cfg["model"], **overrides)
     if checkpoint is not None:
         if not Path(checkpoint).exists():
             raise FileNotFoundError(f"LiDAR checkpoint not found: {checkpoint}")

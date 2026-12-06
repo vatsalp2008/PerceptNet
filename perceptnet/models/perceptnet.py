@@ -200,6 +200,10 @@ class PerceptNet:
         points = torch.as_tensor(points, dtype=torch.float32)
         if self.lidar_engine is not None:
             return self._propose_engine(points)
+        if hasattr(self.lidar, "detect"):               # a detector with its own decoding (CenterPillar)
+            return self.lidar.detect(points.to(self.device), score_threshold=self.score_threshold,
+                                     nms_iou=self.nms_iou, nms_pre=self.nms_pre, max_detections=self.max_detections,
+                                     rotated_nms=self.rotated_nms, class_agnostic=self.class_agnostic_nms)
         out = self.lidar([points])
         cls, box, dirs, H, W = flatten_head(out, self.cfg)
         anchors = self._get_anchors(H, W, cls.device)
