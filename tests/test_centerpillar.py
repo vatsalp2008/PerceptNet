@@ -172,3 +172,23 @@ def test_pointpillars_onnx_keeps_the_layer_names_the_int8_recipe_selects(tmp_pat
     path = export_backbone_head(model.eval(), str(tmp_path / "pp.onnx"), with_features=True)
     nodes = [n.name for n in onnx.load(path).graph.node]
     assert any(n.startswith(HIGH_PRECISION_PREFIXES[0]) for n in nodes) and any(n.startswith("/backbone/block1/") for n in nodes)
+
+
+def test_ignored_objects_are_neither_positives_nor_negatives():
+    cfg = small_cfg()
+    # the pedestrian thinned by point dropout becomes an ignore region (ADR-006)
+    keep = LABELS != 1
+    t = center_targets(BOXES[keep], LABELS[keep], cfg, ignore_boxes=BOXES[~keep], ignore_labels=LABELS[~keep])
+    ped = 0                                                     # the pedestrian's channel in group 1
+    assert t[1]["mask"].sum() == 1 and (t[1]["heatmap"][ped] == 0).all()
+    zero = t[1]["heatmap_weight"][ped] == 0
+    assert zero.sum() >= 25 and (t[1]["heatmap_weight"][1] == 1).all()    # cyclists unaffected
+    assert (t[0]["heatmap_weight"] == 1).all()
+    plain = center_targets(BOXES[keep], LABELS[keep], cfg)
+    assert (plain[1]["heatmap_weight"] == 1).all()
+    # the loss skips the ignored cells
+    from perceptnet.models.center_losses import focal_heatmap_loss
+    logits = torch.zeros(1, 2, *t[1]["heatmap"].shape[1:])
+    heat = torch.as_tensor(t[1]["heatmap"])[None]
+    w = torch.as_tensor(t[1]["heatmap_weight"])[None]
+    assert focal_heatmap_loss(logits, heat, weight=w) < focal_heatmap_loss(logits, heat)

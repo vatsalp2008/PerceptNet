@@ -20,6 +20,8 @@
 #   c1  CenterPillar (configs/kitti_centerpillar.yaml, plan A2) with p1's data recipe, the arm it is
 #       compared with (gate C3: two seeds, 80 epochs)
 #   c1s c1 for 20 epochs, one seed (gate C2: does it train at all)
+#   c3  CenterPillar with p3's data recipe (PD-safe point dropout; thinned objects become ignore
+#       regions of its heatmaps), for when p3 is the chosen PointPillars recipe
 #   h0  fusion head, current recipe, on LIDAR_RUN (default the P1 train_core model) and the YOLO
 #       fine-tuned on train_core (plan A3)
 #   h1  h0 + point dropout in the head's training scans, jitter only from boxes with >= 5 points
@@ -27,7 +29,7 @@
 # A2 for the CenterPillar arms (model cp; pp otherwise).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, h0 or h1}; shift
+ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0 or h1}; shift
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -81,12 +83,14 @@ case $ARM in
       # p1's data recipe (its loss and PFN settings belong to the anchor model or are in the config)
       SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]:0:4}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl)
       [ "$ARM" = c1s ] && SETS+=(train.epochs=20) ;;
+  c3) SPLIT=core; CONFIG=configs/kitti_centerpillar.yaml
+      SETS=("${CORE[@]}" "${BUNDLE[@]:0:4}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
   b2) SPLIT=train; CONFIG=configs/diagnostics/openpcdet_geometry.yaml
       SETS=("${BUNDLE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
   *) echo "unknown arm $ARM" >&2; exit 2 ;;
 esac
 PHASE=B1; MODEL=pp
-case $ARM in p3|p4) PHASE=B3 ;; c1|c1s) PHASE=A2; MODEL=cp ;; esac   # b2 kept the B1 prefix of its first submission
+case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; esac   # b2 kept the B1 prefix of its first submission
 RUN=$PHASE-$MODEL-$ARM-$SPLIT-s$SEED
 export RUN EXTRA="--seed $SEED --config $CONFIG --set ${SETS[*]}"
 echo "$RUN: $EXTRA"

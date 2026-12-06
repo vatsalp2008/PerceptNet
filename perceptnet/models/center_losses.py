@@ -18,13 +18,18 @@ from torch import nn
 from perceptnet.models.centerpillar import CenterPillarConfig
 
 
-def focal_heatmap_loss(logits: torch.Tensor, target: torch.Tensor, alpha: float = 2.0, beta: float = 4.0) -> torch.Tensor:
-    """CenterNet's penalty-reduced focal loss, summed (normalize outside)."""
+def focal_heatmap_loss(logits: torch.Tensor, target: torch.Tensor, alpha: float = 2.0, beta: float = 4.0,
+                       weight=None) -> torch.Tensor:
+    """CenterNet's penalty-reduced focal loss, summed (normalize outside); ``weight`` per cell
+    (0 around ignored objects)."""
     p = torch.sigmoid(logits.float()).clamp(1e-4, 1 - 1e-4)
     pos = target.eq(1).float()
     pos_loss = torch.log(p) * (1 - p).pow(alpha) * pos
     neg_loss = torch.log(1 - p) * p.pow(alpha) * (1 - target).pow(beta) * (1 - pos)
-    return -(pos_loss.sum() + neg_loss.sum())
+    loss = pos_loss + neg_loss
+    if weight is not None:
+        loss = loss * weight
+    return -loss.sum()
 
 
 def gather_cells(maps: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
@@ -67,8 +72,10 @@ class CenterPillarLoss(nn.Module):
             reg_t = batch[f"reg_{g}"].to(dev, non_blocking=True)
             box_t = batch[f"box_{g}"].to(dev, non_blocking=True)
             n = mask.sum().clamp(min=1.0)
+            weight = batch.get(f"heatmap_weight_{g}")
+            weight = None if weight is None else weight.to(dev, non_blocking=True)
             total["heatmap_loss"] = total["heatmap_loss"] + focal_heatmap_loss(out[f"heatmap_{g}"], heat_t,
-                                                                               self.alpha, self.beta) / n
+                                                                               self.alpha, self.beta, weight) / n
             reg = gather_cells(out[f"reg_{g}"].float(), index)                       # (B, K, 8)
             l1 = (reg - reg_t).abs() * self.code_weights.to(dev) * mask[..., None]
             total["reg_loss"] = total["reg_loss"] + l1.sum() / n
