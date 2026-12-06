@@ -92,3 +92,23 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - FP16: 2.06 ms.
 
   The owner chose FP16, and the deploy rule now bounds every class (ADR-004).
+
+## A4 — tracker settings per class
+- **Rule** (the plan's):
+  - tune on the 10 non-val tracking sequences within the spec (association 3D IoU 0.1, max age 3);
+  - take the simplest setting within 0.5 MOTA of the best;
+  - check it with each sequence held out in turn.
+
+  Accept on the 11 val sequences once, with the final models' detections: Pedestrian MOTA > 75,
+  Car ≥ spec − 0.5, at most 5 more ID switches per class.
+- **First tuning (2026-12-05, v1.0.0's fused detections).** Written after the run.
+
+  | Class | Chosen | MOTA, tuning sequences (chosen / spec) | Held out in turn (chosen / spec) |
+  |---|---|---|---|
+  | Car | the spec's settings | 87.4 / 87.4 | 88.9 / 88.9 |
+  | Pedestrian | coast 2 frames | 81.2 / 77.3 | 60.4 / 66.1 |
+  | Cyclist | coast 1 frame | 80.2 / 77.1 | 80.8 / 78.3 |
+
+  Pedestrian's choice fails the held-out check, so it stays at the spec's settings. The `tuned`
+  profile in `configs/tracking.yaml` holds the result provisionally until the final models'
+  detections are tuned the same way.

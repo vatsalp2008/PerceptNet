@@ -7,3 +7,8 @@ profiles:
     default: {iou_threshold: 0.1, max_age: 3, min_hits: 1}
   tuned:                      # chosen on the ten tuning sequences (scripts/tune_tracker.py), within the spec's
     default: {iou_threshold: 0.1, max_age: 3, min_hits: 1}   # gate and max age; filled in by the tuner
+    # Provisional, from v1.0.0's fused detections (2026-12-05); retuned on the final models' detections.
+    # Car: the spec's settings were best. Pedestrian: coasting 2 frames won on the tuning sequences
+    # (MOTA 81.2 vs 77.3) but lost when each sequence was held out (60.4 vs 66.1), so it stays spec.
+    classes:
+      Cyclist: {coast_frames: 1, coast_decay: 0.5}   # 80.2 vs 77.1; held-out sequences 80.8 vs 78.3
