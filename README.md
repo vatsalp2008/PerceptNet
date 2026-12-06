@@ -28,8 +28,9 @@ renders the whole drive.*
 >
 > **Met:** fusion beats LiDAR-only by +3.0 mAP (Car +5.9, Pedestrian +6.3); LiDAR-only Car
 > reaches 75.3 (> 75); with half the LiDAR points dropped, fusion loses 7% of its mAP (< 8%);
-> the full pipeline runs in 17.5 ms (57.6 FPS) on an RTX A5000, inside every per-stage budget;
-> TensorRT INT8 stays within the 1-point Car limit (FP16 ships: INT8 is not reliably faster);
+> the full pipeline runs in 8.6 ms (117.7 FPS) on an RTX A5000, inside every per-stage budget,
+> with the whole LiDAR stage in one TensorRT engine (2.1 ms); FP16 ships (INT8 is 20% faster but
+> loses about 1.5 AP on pedestrians and cyclists);
 > the ROS 2 node keeps up with the 10 Hz sensor, fusing each scan with its own camera image;
 > the tracker keeps 0–4 ID switches per class.
 >
@@ -138,41 +139,42 @@ reference.
 ### Inference — RTX A5000, TensorRT 11.5
 
 The RTX A5000 is an Ampere GA102 GPU, like the spec's reference RTX 3080. PointPillars on its
-own, pillarization through NMS, one frame at a time: 50 warm-up and 500 timed runs over 50
-val frames (20 runs on the CPU); AP on all 3,769 val frames.
+own, points to detections, one frame at a time: 50 warm-up and 500 timed runs over 50 val frames;
+AP on all 3,769 val frames
+([`results/benchmark/benchmark_e2e_NVIDIA_RTX_A5000.json`](results/benchmark/benchmark_e2e_NVIDIA_RTX_A5000.json)).
 
-| Metric | PyTorch CPU | PyTorch GPU | TRT FP32 | **TRT FP16** | TRT INT8 |
+| Metric | PyTorch GPU | TRT FP16, network only | TRT FP32, one engine | **TRT FP16, one engine** | TRT INT8, one engine |
 |---|---|---|---|---|---|
-| Latency p50 (ms) | 768.8 | 13.5 | 10.6 | **9.1** | 8.8 |
-| Latency p99 (ms) | 838.9 | 15.0 | 12.1 | **10.7** | 10.3 |
-| FPS | 1.3 | 73.7 | 93.6 | **108.1** | 112.2 |
-| Backbone + head p50 (ms) | 664.20 | 6.15 | 3.26 | **1.70** | 1.25 |
-| 3D AP Car Mod. (R40) | — | 75.33 | 75.34 | **75.31** | 74.68 |
-| Δ Car AP vs PyTorch FP32 | — | — | +0.01 | **−0.01** | −0.65 |
-| Δ mAP vs PyTorch FP32 | — | — | −0.01 | **−0.05** | −1.26 |
+| Latency p50 (ms) | 15.5 | 11.0 | 3.7 | **2.1** | 1.6 |
+| Latency p99 (ms) | 17.3 | 12.5 | 3.8 | **2.2** | 1.7 |
+| FPS | 64.3 | 90.1 | 268.5 | **476.5** | 614.3 |
+| 3D AP Car / Ped / Cyc (Mod., R40) | 75.33 / 44.92 / 59.22 | 75.33 / 44.87 / 58.93 | 75.34 / 44.88 / 59.23 | **75.31 / 44.89 / 59.11** | 74.68 / 43.33 / 57.69 |
 
-INT8 (entropy calibration) stays within the spec's 1-point Car limit (−0.65) but is only 0.3 ms
-faster end to end here, and was 0.3 ms slower in an earlier run on the same node: the network
-takes 1.7 ms of FP16's 9.1, and pillarization, decoding and NMS run on the host CPU. FP16 ships
-([ADR-004](docs/ADR-004-tensorrt-int8.md)).
+**One engine** runs the whole LiDAR stage in TensorRT: pillarization, the network, decoding, NMS and
+the fusion head's features. The pre- and post-processing are TensorRT plugins that reproduce the
+PyTorch code exactly on every val frame ([ADR-010](docs/ADR-010-trt-plugins.md)). With the
+network-only engine, pillarization, decoding and NMS still run in PyTorch, partly on the CPU.
+
+FP16 ships. INT8 is 20% faster, but a lower precision must stay within 1 AP of FP32 on every class,
+and INT8 loses about 1.5 on pedestrians and cyclists ([ADR-004](docs/ADR-004-tensorrt-int8.md)).
+The v1.0.0 measurements with the network-only engines, PyTorch on the CPU (769 ms per frame)
+included, are in [`results/RESULTS.md`](results/RESULTS.md).
 
 Full pipeline with the TensorRT FP16 engines, one frame at a time (20 warm-up and 300 timed runs
 over 50 val frames, a CUDA sync around each stage):
 
 | Stage | p50 (ms) | p99 (ms) | Spec budget (ms) |
 |---|---|---|---|
-| Camera: YOLO v8m backbone + FPN | 3.20 | 3.24 | < 5 |
-| LiDAR: PointPillars, decoding, NMS, proposal features | 11.11 | 12.61 | < 15 |
-| Fusion head: ROI projection, ROIAlign, MLP, re-scoring | 1.58 | 1.84 | < 5 with tracking |
-| Tracking: AB3DMOT, three classes | 1.27 | 2.46 | |
-| **End to end, stages in sequence** | **17.45** | **18.88** | **< 25** |
-| FPS (mean) | **57.6** | | > 40 |
+| Camera: YOLO v8m backbone + FPN | 3.27 | 4.16 | < 5 |
+| LiDAR: one engine, points to detections and features | 2.11 | 2.18 | < 15 |
+| Fusion head: ROI projection, ROIAlign, MLP, re-scoring | 1.72 | 2.01 | < 5 with tracking |
+| Tracking: AB3DMOT, three classes | 1.20 | 2.17 | |
+| **End to end, stages in sequence** | **8.58** | **10.00** | **< 25** |
+| FPS (mean) | **117.7** | | > 40 |
 
-With the PyTorch camera the pipeline takes 26.4 ms (38.2 FPS). The deployed engines leave fusion
-AP where it was: 81.24 / 51.02 / 55.92 against 81.26 / 51.25 / 55.91 in PyTorch (Car /
-Pedestrian / Cyclist). Times depend on the host: across three runs on two nodes (one with the
-INT8 LiDAR engine) the pipeline took 14.0–17.5 ms, while the LiDAR network's own time stayed
-at 1.2–1.7 ms; pillarization, decoding, NMS and the image upload run on or from the CPU.
+The pipeline took 17.45 ms (57.6 FPS) with the network-only LiDAR engine. The deployed engines
+leave fusion AP where it was: 81.25 / 51.42 / 55.92 against 81.26 / 51.25 / 55.91 in PyTorch
+(Car / Pedestrian / Cyclist).
 
 ### Modality robustness — KITTI val, Moderate 3D AP (R40)
 
@@ -397,7 +399,7 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
 | Fusion — ROI fusion head + training loop (Module 4) | CPU test / GPU train | ✅ trained 20 epochs on the frozen branches: 3D AP 81.3 / 51.3 / 55.9; refines the LiDAR proposals' boxes and re-scores them (geometric mean, ADR-001) |
 | Camera-only fallback — monocular geometric lifting of YOLO boxes (Module 4) | CPU/GPU | ✅ tested; used when LiDAR is missing (`camera_only`, or automatically by `fusion` on an empty cloud); a simple geometric baseline: 0.3 3D mAP at the official IoU |
 | Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ on the 11 KITTI tracking val sequences with fused detections: MOTA 87.2 / 74.9 / 61.2, 1 / 3 / 0 ID switches |
-| ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ LiDAR engines FP32 / FP16 / INT8 (ModelOpt Q/DQ, head kept FP16) and a YOLO backbone + neck FP16 engine, built and benchmarked on an RTX A5000 (TensorRT 11.5); FP16 ships (INT8 stays within the accuracy limit but is not reliably faster); full pipeline 17.5 ms, within every per-stage budget (ADR-004) |
+| ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ one LiDAR engine from points to detections, with pillarization, decoding and NMS as TensorRT plugins that match the PyTorch code exactly (ADR-010): 2.1 ms per frame in FP16 on an RTX A5000 (TensorRT 11.5), plus a YOLO backbone + neck FP16 engine; FP32 / FP16 / INT8 built and measured, FP16 ships (INT8 loses 1.5 AP on pedestrians and cyclists, ADR-004); full pipeline 8.6 ms, within every per-stage budget |
 | ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay and with 2x on an RTX A5000 with TensorRT (20 ms per scan, 25 with a viewer) and a V100 with PyTorch (36 ms); `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
 | Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol), zero-shot nuScenes with nuScenes' metrics | CPU | ✅ implemented + tested; KITTI AP cross-checked against KITTI's devkit, MOT against AB3DMOT's script |
 

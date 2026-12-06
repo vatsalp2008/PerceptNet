@@ -152,7 +152,8 @@ def benchmark_section(files) -> list:
     for f in files:
         d = _load(f)
         m = d.get("meta", {})
-        out += [f"**{m.get('gpu')}** — torch {m.get('torch')}, TensorRT {m.get('tensorrt', '—')}; latency over "
+        title = f", {m['title']}" if m.get("title") else ""
+        out += [f"**{m.get('gpu')}{title}** — torch {m.get('torch')}, TensorRT {m.get('tensorrt', '—')}; latency over "
                 f"{m.get('frames_latency')} val frames, AP on {m.get('eval_frames') or 'no'} val frames.", "",
                 bench.format_table(d["results"], CLASSES), ""]
         if d.get("pipeline"):
