@@ -19,7 +19,7 @@ import torch
 
 from perceptnet.models.fusion import ROIFusionHead
 from perceptnet.models.lidar_branch import PointPillars
-from perceptnet.models.perceptnet import PerceptNet
+from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
 
 
 def build_lidar(lidar_cfg: dict, checkpoint=None, device="cpu", **overrides) -> PointPillars:
@@ -195,4 +195,7 @@ def build_perceptnet(
         lidar, post, fusion_head=head, camera_branch=camera, fpn_level=cam_level,
         fpn_stride=fusion_cfg.get("camera", {}).get("fpn_stride", 8),
         score_fusion=fusion_cfg["fusion"].get("score_fusion", "geometric"),
+        class_policy=parse_class_policy(fusion_cfg["fusion"].get("class_policy"),
+                                        list(lidar_cfg.get("dataset", {}).get("classes", ("Car", "Pedestrian", "Cyclist")))),
+        no_camera=fusion_cfg["fusion"].get("no_camera", "head"),
     )

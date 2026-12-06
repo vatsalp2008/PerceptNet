@@ -15,7 +15,7 @@ printf '{"commit": "%s", "dirty": %s}\n' "$(git rev-parse HEAD)" \
 rsync -az --delete \
     --exclude '.git/' --exclude '.venv/' --exclude '.venv-cluster/' --exclude '__pycache__/' \
     --exclude '.pytest_cache/' --exclude '*.egg-info/' --exclude '.DS_Store' \
-    --exclude '/data/' --exclude '/outputs/' --exclude '/checkpoints/' --exclude '/mlruns/' \
+    --exclude '/data/' --exclude '/outputs/' --exclude '/checkpoints/' --exclude '/mlruns/' --exclude '/build/' \
     --exclude '/logs/' --exclude '.claude/' ${LOCAL_ONLY[@]+"${LOCAL_ONLY[@]}"} \
     ./ "$HOST:$DEST/"
 echo "synced to $HOST:$DEST"

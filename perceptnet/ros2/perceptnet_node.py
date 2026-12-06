@@ -35,6 +35,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rclpy
@@ -57,7 +58,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.builder import build_perceptnet
 from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
-                                         pose_to_matrix, uint8_payload)
+                                         pose_to_matrix, uint8_payload, xyzi_to_pointcloud2_fields)
 from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, stamp_ns
 from perceptnet.utils import get_device, limit_cpu_threads
 
@@ -83,6 +84,7 @@ class PerceptNetNode(Node):
             "camera_topic": "/sensor/camera/image_raw", "lidar_topic": "/sensor/lidar/points",
             "objects_topic": "/perception/objects", "markers_topic": "/perception/markers",
             "camera_debug_topic": "/perception/camera_debug", "publish_debug_image": True,
+            "debug_image_every_n": 1,                      # draw the debug image on every n-th scan
             "odom_topic": "",
             "lidar_engine": "", "camera_engine": "",       # TensorRT engines (scripts/benchmark.py builds them)
             "max_sync_skew_ms": 50.0, "sync_wait_ms": 20.0,  # image <-> scan pairing (ADR-005)
@@ -125,6 +127,7 @@ class PerceptNetNode(Node):
         self.images = StampBuffer(maxlen=10, max_skew_ns=int(self.max_skew_ms * 1e6))
         self.sync_wait_s = float(P("sync_wait_ms")) / 1000.0
         self.publish_debug = bool(P("publish_debug_image"))
+        self.debug_every_n = max(1, int(P("debug_image_every_n")))
         # decoding, pairing, detection, tracking and drawing (ROS-free, perceptnet/ros2/pipeline.py)
         self.processor = ScanProcessor(self.model, self.calib, self.modality, conf=self.conf,
                                        track_iou_threshold=float(P("track_iou_threshold")),
@@ -178,6 +181,17 @@ class PerceptNetNode(Node):
                     self.model.predict(pts, image, self.calib, modality="fusion", image_shape=(375, 1242))
                 else:
                     self.model.predict(pts, modality="lidar_only")
+            if not self.camera_only:
+                # the per-scan code around the model too (decoding, the camera-view crop on the GPU,
+                # the copy back), through a throw-away processor so no track survives the warm-up
+                fields, step, data = xyzi_to_pointcloud2_fields(pts.cpu().numpy())
+                scan = SimpleNamespace(fields=fields, point_step=step, data=data, is_bigendian=False,
+                                       header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0)))
+                proc = ScanProcessor(self.model, self.calib, self.modality, conf=0.0, draw_debug=False,
+                                     device=self.device)
+                proc.image_shape = (375, 1242)
+                for _ in range(2):
+                    proc.process_scan(scan)
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
         except Exception as exc:                                                # never block startup
@@ -246,12 +260,16 @@ class PerceptNetNode(Node):
         self._worker.join()
 
     def _process_image(self, msg: Image):
+        self.processor.draw_debug = self.publish_debug and self.pub_debug.get_subscription_count() > 0
         result = self.processor.process_image(msg)
         if result is not None:
             self._publish_result(result, msg.header)
 
     def _process_scan(self, msg: PointCloud2):
         t0 = time.perf_counter()
+        # the debug image costs a copy, the drawing and a 1.4 MB message: only for a viewer
+        self.processor.draw_debug = (self.publish_debug and self.pub_debug.get_subscription_count() > 0
+                                     and len(self._frame_ms) % self.debug_every_n == 0)
         result = self.processor.process_scan(msg)
         if result is None:                             # empty scan
             return
@@ -283,6 +301,7 @@ class PerceptNetNode(Node):
     # ------------------------------------------------------------------ #
     def _publish(self, track_dicts, header):
         det_array = Detection3DArray(header=header)
+        markers = self.pub_markers.get_subscription_count() > 0       # RViz boxes only for a viewer
         marker_array = MarkerArray()
         clear = Marker(header=header, ns="perceptnet", action=Marker.DELETEALL)
         marker_array.markers.append(clear)
@@ -298,6 +317,8 @@ class PerceptNetNode(Node):
             hyp.hypothesis.score = d["score"]
             det.results.append(hyp)
             det_array.detections.append(det)
+            if not markers:
+                continue
 
             r, g, b = COLORS[d["label"] % len(COLORS)]
             box = Marker(header=header, ns="perceptnet", id=2 * d["id"], type=Marker.CUBE, action=Marker.ADD)
@@ -315,7 +336,8 @@ class PerceptNetNode(Node):
             marker_array.markers += [box, text]
 
         self.pub_objects.publish(det_array)
-        self.pub_markers.publish(marker_array)
+        if markers:
+            self.pub_markers.publish(marker_array)
 
     def _publish_debug_image(self, bgr, header, image_frame=None):
         msg = Image(header=Header(stamp=header.stamp, frame_id=image_frame or "camera"))

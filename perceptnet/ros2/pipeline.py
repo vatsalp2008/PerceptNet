@@ -23,6 +23,7 @@ import numpy as np
 import torch
 
 from perceptnet import profiling
+from perceptnet.data.calibration import fov_mask_torch
 from perceptnet.ros2.conversions import (EgoMotion, StampBuffer, image_msg_to_rgb, pointcloud2_to_xyzi,
                                          rgb_to_tensor, tracks_to_dicts)
 from perceptnet.tracking.tracker import Tracker
@@ -81,6 +82,7 @@ class ScanProcessor:
         self.images, self.ego, self.sync_wait_s = images, ego, float(sync_wait_s)
         self.draw_debug = bool(draw_debug)
         self.device = torch.device(device) if device is not None else model.device
+        self.gpu_fov_crop = True                 # on CUDA: crop to the camera's view on the GPU (plan P2)
         ids = itertools.count()
         self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
                                  id_source=ids) for _ in CLASS_NAMES]
@@ -109,13 +111,22 @@ class ScanProcessor:
                     self.image_shape = rgb.shape[:2]
                 t = _lap(st, "image_decode", t)
             shape = rgb.shape[:2] if rgb is not None else self.image_shape
-            if self.calib is not None and shape is not None:
-                # restrict to the camera FOV, as in training (KITTI labels only cover it)
-                _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], shape)
-                pts = pts[mask]
-            t = _lap(st, "fov_crop", t)
-            points = torch.from_numpy(pts).to(self.device)
-            t = _lap(st, "upload", t)
+            crop = self.calib is not None and shape is not None
+            if crop and self.gpu_fov_crop and self.device.type == "cuda":
+                # restrict to the camera FOV, as in training (KITTI labels only cover it), on the GPU
+                points = torch.from_numpy(pts).to(self.device)
+                t = _lap(st, "upload", t)
+                points = points[fov_mask_torch(self.calib, points, shape)]
+                n_points = len(points)
+                t = _lap(st, "fov_crop", t)
+            else:
+                if crop:
+                    _, _, mask = self.calib.project_lidar_to_image(pts[:, :3], shape)
+                    pts = pts[mask]
+                n_points = len(pts)
+                t = _lap(st, "fov_crop", t)
+                points = torch.from_numpy(pts).to(self.device)
+                t = _lap(st, "upload", t)
             if self.use_fusion and rgb is not None:
                 with profiling.stage("image_tensor"):
                     image = rgb_to_tensor(rgb)
@@ -128,7 +139,7 @@ class ScanProcessor:
             _lap(st, "model", t)
             tracks = self._track(out, stamp, st)
             debug = self._draw(rgb, tracks, st)
-        result = ScanResult(tracks, len(pts), st, skew, image_frame, debug)
+        result = ScanResult(tracks, n_points, st, skew, image_frame, debug)
         if rec is not None:
             result.model_ms, result.model_gpu_ms = rec.host_ms(), rec.gpu_ms()
         return result
@@ -151,10 +162,12 @@ class ScanProcessor:
     # ------------------------------------------------------------------ #
     def _track(self, out: dict, stamp: int, st: dict) -> List[dict]:
         t = time.perf_counter()
-        keep = out["scores"] >= self.conf
-        boxes = out["boxes"][keep].detach().cpu().numpy()
-        scores = out["scores"][keep].detach().cpu().numpy()
-        labels = out["labels"][keep].detach().cpu().numpy()
+        # one device-to-host copy of boxes, scores and labels (labels are small integers: exact
+        # as floats), filtered on the host
+        packed = torch.cat([out["boxes"].detach().float(), out["scores"].detach().float()[:, None],
+                            out["labels"].detach()[:, None].float()], 1).cpu().numpy()
+        keep = packed[:, 7] >= self.conf
+        boxes, scores, labels = packed[keep, :7], packed[keep, 7], packed[keep, 8].astype(np.int64)
         t = _lap(st, "d2h", t)
         ego_T = self.ego.step(stamp, self.sync_wait_s) if self.ego is not None else None
         tracks = []

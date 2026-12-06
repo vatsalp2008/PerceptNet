@@ -15,7 +15,8 @@
     fusion_checkpoint: "checkpoints/fusion/fusion_head.pth"
     camera_weights: ""             # default: fusion.yaml camera.weights
     calib_file: "tests/fixtures/mini_kitti/training/calib/000000.txt"   # KITTI calib for projection
-    publish_debug_image: true
+    publish_debug_image: true      # drawn only while something subscribes to camera_debug_topic
+    debug_image_every_n: 1         # ... and then on every n-th scan
     odom_topic: ""                 # nav_msgs/Odometry of the LiDAR for ego-motion compensation ("" = off);
                                    # the launch file sets it when replaying a KITTI tracking sequence
     max_sync_skew_ms: 50.0         # fuse a scan with the image nearest its stamp only within this (ADR-005)

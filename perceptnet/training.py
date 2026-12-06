@@ -188,11 +188,13 @@ def rng_state() -> dict:
 
 
 def restore_rng_state(state: Optional[dict]) -> None:
+    """Restore :func:`rng_state`. Checkpoints are loaded with ``map_location`` on the training
+    device, which moves these byte tensors there too; the setters take CPU byte tensors."""
     if not state:
         return
-    torch.set_rng_state(state["torch"])
+    torch.set_rng_state(torch.as_tensor(state["torch"]).to("cpu", torch.uint8))
     if "cuda" in state and torch.cuda.is_available() and len(state["cuda"]) == torch.cuda.device_count():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch.cuda.set_rng_state_all([torch.as_tensor(s).to("cpu", torch.uint8) for s in state["cuda"]])
 
 
 def load_model_weights(path, model, map_location="cpu"):

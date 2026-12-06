@@ -17,6 +17,7 @@ whole block.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections import Counter
 from types import SimpleNamespace
@@ -57,19 +58,22 @@ def drive_messages(seq, frame: int, stamp_ns: int):
 
 def run_node_benchmark(model, seq, modality: str = "fusion", passes: int = 3, warmup: int = 20,
                        draw_debug: bool = True, conf: float = 0.5, sync_scans: int = 20,
-                       max_frames: int = 0, engines=()) -> dict:
+                       max_frames: int = 0, engines=(), gpu_fov_crop: bool = True) -> dict:
     """Per-stage latency of the node's work on ``seq`` (:class:`KittiTrackingSequence` with
     ``fov_only=False``). Returns percentiles per stage, per node log group and in total."""
     frames = [f for f in seq.frames if seq.has_points(f)]
     if max_frames:
         frames = frames[:max_frames]
     rows, groups, model_host, model_gpu, totals, pass_of = [], [], [], [], [], []
+    digest = hashlib.sha256()                    # every track of the first pass: equal outputs, equal digest
     stamp = 1_000_000_000
 
     def processor():
-        return ScanProcessor(model, seq.calib, modality, conf=conf, images=StampBuffer(max_skew_ns=50_000_000),
+        proc = ScanProcessor(model, seq.calib, modality, conf=conf, images=StampBuffer(max_skew_ns=50_000_000),
                              ego=EgoMotion() if seq.poses is not None else None, sync_wait_s=0.0,
                              draw_debug=draw_debug)
+        proc.gpu_fov_crop = gpu_fov_crop
+        return proc
 
     for p in range(passes):
         proc = processor()                       # tracks start afresh on every pass over the drive
@@ -84,6 +88,10 @@ def run_node_benchmark(model, seq, modality: str = "fusion", passes: int = 3, wa
             t0 = time.perf_counter()
             res = proc.process_scan(scan)
             total = 1000.0 * (time.perf_counter() - t0)
+            if p == 0 and res is not None:
+                for t in sorted(res.tracks, key=lambda d: d["id"]):
+                    digest.update(np.asarray([t["id"], t["label"], t["score"], *t["center"], *t["size"],
+                                              t["orientation"]["z"], t["orientation"]["w"]], dtype=np.float64).tobytes())
             if res is None or (p == 0 and i < warmup):                  # the node warms up before scans
                 continue
             rows.append(res.stages_ms)
@@ -123,6 +131,7 @@ def run_node_benchmark(model, seq, modality: str = "fusion", passes: int = 3, wa
         "model_gpu_ms": profiling.summarize(model_gpu) if model_gpu else None,
         "pass_median_ms": pass_medians,
         "stalled_passes": [p for p, m in enumerate(pass_medians) if abs(m - typical) > 0.2 * typical],
+        "tracks_sha256": digest.hexdigest(),
         "syncs_per_scan": (sum(syncs.values()) / n_sync) if n_sync else None,
         "sync_sites": dict(syncs.most_common(20)),
         "environment": profiling.environment(engines),

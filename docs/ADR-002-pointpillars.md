@@ -55,6 +55,14 @@ Not a cause: the pillar caps. Across 800 val and train frames the most non-empty
 in one frame is 9,417, so the spec's 12,000 cap never triggers, and the 100-point cap
 touches under 1% of points. The spec's range, caps and anchors are unchanged.
 
+Pasting objects adds pillars, so the cap was checked again on augmented training frames
+(`scripts/pillar_stats.py`, 600 train_core frames x 3 epochs each). It still never binds. With
+the first models' GT sampling the median is 5,624 pillars, the 99th percentile 9,084 and the
+maximum 9,897. With the parity bundle's sampling, which always draws its 15 candidates per
+class, the figures are 6,254, 9,265 and 10,029. The clean val frames peak at 8,706. Training
+therefore keeps densest-first selection: random selection was planned only for caps binding
+on more than 0.5% of frames.
+
 **Result.** Retrained with these changes (80 epochs, the same recipe), the LiDAR model scores
 75.56 / 46.87 / 58.27, up from 73.13 / 44.40 / 58.10 (both as the devkit scores them): +2.4
 Car, +2.5 Pedestrian, +0.2 Cyclist. That clears the spec's Car target (> 75) but leaves 3-5

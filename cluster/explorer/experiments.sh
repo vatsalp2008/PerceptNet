@@ -37,7 +37,7 @@ if [ "$ARM" = prep ]; then
 fi
 if [ "$ARM" = rings ]; then
   # laser rings of every database object, from the scans' order (perceptnet/data/lidar_rings.py)
-  sbatch -p courses -c 2 --mem=12G -t 03:00:00 -J pn_rings -o logs/pn_rings_%j.out "$@" --wrap '
+  sbatch -p courses -c 2 --mem=32G -t 03:00:00 -J pn_rings -o logs/pn_rings_%j.out "$@" --wrap '
     source cluster/explorer/common.sh
     python scripts/create_gt_database.py --data-root "$DATA_ROOT" --split train_core --v2 --add-rings > logs/rings_core_v2.log 2>&1 &
     python scripts/create_gt_database.py --data-root "$DATA_ROOT" --split train --v2 --add-rings > logs/rings_train_v2.log 2>&1 &

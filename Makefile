@@ -50,6 +50,9 @@ need = @test -f $(1) || { echo "$(1) not found: run 'make weights' for the relea
 weights: ## download the released weights into checkpoints/, SHA-256 verified (licenses: docs/MODEL_CARD.md)
 	$(PY) scripts/download_weights.py
 
+plugins: ## build PerceptNet's TensorRT plugin library (needs nvcc; build/trt_plugins/, plan P3)
+	PYTHON=$(PY) csrc/trt_plugins/build.sh
+
 engines: ## build TensorRT engines for the checkpoints in ENGINE_DIR (CUDA + TensorRT; specific to this GPU)
 	$(call need,$(LIDAR_CKPT))
 	$(PY) scripts/build_engines.py --lidar-checkpoint $(LIDAR_CKPT) \
@@ -161,6 +164,6 @@ clean: ## remove caches / build artifacts
 	rm -rf .pytest_cache .coverage htmlcov build dist *.egg-info outputs
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
-.PHONY: help setup data test test-all test-network weights engines gt-database train-lidar train-lidar-smoke overfit \
+.PHONY: help setup data test test-all test-network weights plugins engines gt-database train-lidar train-lidar-smoke overfit \
 	train-camera train-fusion train-fusion-smoke evaluate evaluate-nuscenes evaluate-smoke benchmark robustness track track-plot video report results \
 	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean

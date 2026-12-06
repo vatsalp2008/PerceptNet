@@ -11,7 +11,9 @@
 #      FUSION_RUN, CAMERA_WEIGHTS; ENGINES: a TensorRT engine dir from benchmark.sbatch (the node
 #      then runs LIDAR_ENGINE, by default the FP16 engine that ADR-004's rule ships, and the FP16
 #      camera engine; TensorRT 11 needs compute capability 7.5+), unset for PyTorch;
-#      RATES (default "1.0 2.0"); SIF (the image); DDS_PROFILE (default docker/fastdds_shm.xml).
+#      RATES (default "1.0 2.0"); SIF (the image); DDS_PROFILE (default docker/fastdds_shm.xml);
+#      VIEWER=1 subscribes to the debug image and markers during the replay, as RViz would (without
+#      a subscriber the node draws neither).
 #SBATCH --job-name=pn_ros2
 #SBATCH --partition=courses-gpu
 #SBATCH --gres=gpu:1
@@ -54,9 +56,9 @@ else DDS_ENV=(ROS_LOCALHOST_ONLY=1); fi
 echo "DDS: ${DDS_ENV[*]}"
 for rate in ${RATES:-1.0 2.0}; do
   apptainer exec --nv --bind /scratch --pwd "$REPO" "$SIF" \
-      env "${DDS_ENV[@]}" ROS_DOMAIN_ID=$((SLURM_JOB_ID % 100)) OPENBLAS_NUM_THREADS=1 \
+      env "${DDS_ENV[@]}" ROS_DOMAIN_ID=$((SLURM_JOB_ID % 100)) OPENBLAS_NUM_THREADS=1 VIEWER="${VIEWER:-}" \
       bash docker/ros2_bag.sh replay "$LBAG" "$CALIB" "$rate" "${P[@]}" 2>&1 \
-      | grep -E "perceptnet_node up|backbone|not found|unavailable|scans processed|image paired|replayed|Error|error" || true
+      | grep -E "perceptnet_node up|backbone|not found|unavailable|scans processed|image paired|replayed|viewer:|Error|error" || true
   out=$(dirname "$BAG")/replays/$SLURM_JOB_ID          # this job's results, next to the original bag
   mkdir -p "$out"
   cp -r "${LBAG}_perception_${rate}x" "${LBAG}_perception_${rate}x.log" "$out/"

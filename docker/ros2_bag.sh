@@ -47,13 +47,22 @@ case $cmd in
     done
     ros2 bag record -o "$out" /perception/objects > "/tmp/record_$$.log" 2>&1 &
     rec=$!
+    viewers=()
+    if [ -n "${VIEWER:-}" ]; then          # stand-ins for RViz: subscribe to the debug image and markers
+      ros2 topic hz /perception/camera_debug > "$out.debug_hz.log" 2>&1 & viewers+=($!)
+      ros2 topic hz /perception/markers > "$out.markers_hz.log" 2>&1 & viewers+=($!)
+    fi
     sleep 3
     t0=$(date +%s.%N)
     ros2 bag play "$bag" --rate "$rate"
     t1=$(date +%s.%N)
     sleep 5                                    # frames still in the node finish
     kill -INT $rec; wait $rec || true
+    for v in "${viewers[@]}"; do kill -INT "$v" 2>/dev/null; wait "$v" 2>/dev/null || true; done
     kill -INT $node; wait $node || true
+    if [ -n "${VIEWER:-}" ]; then
+      echo "viewer: debug image $(grep -o "average rate: [0-9.]*" "$out.debug_hz.log" | tail -1)"
+    fi
     grep -E "perceptnet_node up|backbone|not found|unavailable|scans processed|image paired|Traceback|Error" "$log" || true
     scans=$(count "$bag" /sensor/lidar/points); results=$(count "$out" /perception/objects)
     secs=$(python3 -c "print(f'{$t1 - $t0:.1f}')")

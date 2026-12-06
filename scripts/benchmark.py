@@ -158,6 +158,10 @@ def main(argv=None):
     node.add_argument("--node-warmup", type=int, default=20, help="first scans left out of the timing")
     node.add_argument("--no-debug-image", action="store_true", help="skip drawing the debug image")
     node.add_argument("--profile", action="store_true", help="also time the model's own stages (host + GPU)")
+    node.add_argument("--cpu-fov-crop", action="store_true",
+                      help="crop scans to the camera view on the CPU (NumPy), not the GPU")
+    node.add_argument("--no-camera-overlap", action="store_true",
+                      help="run the camera on the default stream after the LiDAR stage (the old order)")
     node.add_argument("--threads-as-is", action="store_true",
                       help="keep the default thread pools (the node caps BLAS at one thread; this measures without)")
     args = p.parse_args(argv)
@@ -333,6 +337,7 @@ def node_mode(args) -> dict:
     device = get_device()
     model = build_perceptnet(lcfg, fcfg, args.lidar_checkpoint, args.fusion_checkpoint if fusion else None,
                              use_camera=fusion, camera_weights=args.camera_weights, device=device)
+    model.overlap_camera = not args.no_camera_overlap
     engines = []
     if args.lidar_engine:
         from perceptnet.optimization.trt_runtime import TRTBackboneHead
@@ -344,12 +349,16 @@ def node_mode(args) -> dict:
         engines.append(args.camera_engine)
     seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=False)
     result = run_node_benchmark(model, seq, modality, passes=args.passes, warmup=args.node_warmup,
-                                draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines)
+                                draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines,
+                                gpu_fov_crop=not args.cpu_fov_crop)
     result.update({"lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
                    "fusion_checkpoint": args.fusion_checkpoint and Path(args.fusion_checkpoint).name,
                    "lidar_engine": args.lidar_engine and Path(args.lidar_engine).name,
                    "camera_engine": args.camera_engine and Path(args.camera_engine).name})
+    result["camera_overlap"] = model.overlap_camera
+    result["gpu_fov_crop"] = not args.cpu_fov_crop
     print(format_node_table(result))
+    print(f"tracks digest {result['tracks_sha256'][:16]} (camera overlap {'on' if model.overlap_camera else 'off'})")
     detail = describe_model_stages(result)
     if detail:
         print("\n" + detail)

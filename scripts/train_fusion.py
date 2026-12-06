@@ -38,6 +38,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.augmentation import drop_points_random  # noqa: E402
+from perceptnet.data.gt_sampling import points_in_boxes  # noqa: E402
 from perceptnet.data.kitti_dataset import EpochSampler, KITTIDataset, frame_number, read_split  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
@@ -156,8 +157,12 @@ def main(argv=None):
     def frame_loss(sample, camera_on: bool, gen=None):
         with torch.no_grad():
             props = model.propose(sample["points"].to(device))
-            extra = jitter_boxes(sample["boxes_3d"].to(device), tgt.get("gt_jitter", 0),
-                                 tgt.get("jitter_std", [0.25] * 7), gen)
+            gt = sample["boxes_3d"]
+            if tgt.get("jitter_min_points", 0) > 0 and len(gt):
+                # jittered copies only around objects the (possibly thinned) scan still shows (plan A3)
+                inside = points_in_boxes(sample["points"].numpy()[:, :3], gt.numpy()).sum(0)
+                gt = gt[torch.from_numpy(inside >= tgt["jitter_min_points"])]
+            extra = jitter_boxes(gt.to(device), tgt.get("gt_jitter", 0), tgt.get("jitter_std", [0.25] * 7), gen)
             boxes = torch.cat([props["boxes"], extra], 0)
             feats = torch.cat([props["features"], gather_bev_features(props["bev_features"], extra, lidar.cfg)], 0)
             roi = valid = None

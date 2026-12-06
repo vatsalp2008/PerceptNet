@@ -71,6 +71,27 @@ def flatten_head(out: dict, cfg):
 
 
 SCORE_FUSION = ("geometric", "head", "first_stage")
+BOX_SOURCES = ("refined", "lidar")
+PASSTHROUGH = "passthrough"
+
+
+def parse_class_policy(policy: Optional[dict], classes) -> Optional[dict]:
+    """``{class index: {"score": ..., "box": ...} | "passthrough"}`` from a config's
+    ``class_policy`` keyed by class name (None: one ``score_fusion`` for every class)."""
+    if not policy:
+        return None
+    out = {}
+    for name, spec in policy.items():
+        if name not in classes:
+            raise KeyError(f"class_policy names {name!r}, not one of {list(classes)}")
+        if spec == PASSTHROUGH:
+            out[classes.index(name)] = PASSTHROUGH
+            continue
+        score, box = spec.get("score", "geometric"), spec.get("box", "refined")
+        if score not in SCORE_FUSION or box not in BOX_SOURCES or set(spec) - {"score", "box"}:
+            raise ValueError(f"class_policy {name}: {spec} (score in {SCORE_FUSION}, box in {BOX_SOURCES})")
+        out[classes.index(name)] = {"score": score, "box": box}
+    return out
 
 
 class PerceptNet:
@@ -105,10 +126,16 @@ class PerceptNet:
         fpn_stride: int = 8,
         score_fusion: str = "geometric",
         top_k: Optional[int] = None,
+        class_policy: Optional[dict] = None,
+        no_camera: str = "head",
     ):
         if score_fusion not in SCORE_FUSION:
             raise ValueError(f"score_fusion must be one of {SCORE_FUSION}, got {score_fusion!r}")
+        if no_camera not in ("head", "lidar"):
+            raise ValueError(f"no_camera must be 'head' or 'lidar', got {no_camera!r}")
         self.score_fusion = score_fusion
+        self.class_policy = class_policy        # parse_class_policy's output, or None
+        self.no_camera = no_camera
         self.lidar = lidar_model
         self.fusion = fusion_head
         self.camera = camera_branch
@@ -121,7 +148,9 @@ class PerceptNet:
         self.class_agnostic_nms = class_agnostic_nms
         self.fpn_level = fpn_level
         self.fpn_stride = fpn_stride
+        self.overlap_camera = True     # on CUDA, run the camera on a side stream during the LiDAR stage
         self._anchors = {}
+        self._side_stream = None
 
     @classmethod
     def from_config(cls, lidar_model, post_cfg: Optional[dict] = None, **kwargs) -> "PerceptNet":
@@ -168,17 +197,39 @@ class PerceptNet:
     # ------------------------------------------------------------------ #
     # Stage 2: camera ROI features + fusion head
     # ------------------------------------------------------------------ #
-    def image_features(self, image, calib: Calibration, boxes: torch.Tensor, image_shape=None):
+    def camera_features(self, image) -> dict:
+        """Start the camera network on ``image``; :meth:`image_features` takes the result.
+
+        On CUDA (with ``overlap_camera``) it runs on a side stream after the work already
+        queued, so it overlaps with whatever the default stream does next (the LiDAR stage in
+        :meth:`predict`); its outputs are the same as on the default stream.
+        """
+        dev = self.device
+        if not (self.overlap_camera and dev.type == "cuda"):
+            with stage("camera"):
+                return {"fmap": self.camera.features_from_tensor(image)[self.fpn_level], "stream": None}
+        if self._side_stream is None:
+            self._side_stream = torch.cuda.Stream(device=dev)
+        self._side_stream.wait_stream(torch.cuda.current_stream(dev))
+        with stage("camera"), torch.cuda.stream(self._side_stream):
+            fmap = self.camera.features_from_tensor(image)[self.fpn_level]
+        return {"fmap": fmap, "stream": self._side_stream}
+
+    def image_features(self, image, calib: Calibration, boxes: torch.Tensor, image_shape=None, camera=None):
         """ROIAligned camera features for each box: ``(roi_feats (N,C,r,r), valid (N,))``.
 
         ``image`` is the dataset's ``(3, H, W)`` RGB float tensor; ``valid`` is False for
         boxes that do not project into the image (their features are zero-filled).
+        ``camera``: the image's :meth:`camera_features`, if already started.
         """
         if image_shape is None:
             image_shape = tuple(torch.as_tensor(image).shape[-2:])
-        with stage("camera"):
-            fpn = self.camera.features_from_tensor(image)
-        fmap = fpn[self.fpn_level]
+        camera = camera if camera is not None else self.camera_features(image)
+        fmap = camera["fmap"]
+        if camera["stream"] is not None:                  # wait for the side stream, keep its output alive
+            main = torch.cuda.current_stream(fmap.device)
+            main.wait_stream(camera["stream"])
+            fmap.record_stream(main)
         with stage("roi"):
             rois, valid = boxes_lidar_to_image_rois(boxes.detach().cpu().numpy(), calib, image_shape)
             roi_size = self.fusion.roi_size if self.fusion is not None else 7
@@ -193,23 +244,52 @@ class PerceptNet:
             return self.fusion(proposals["features"], roi_feats, camera_available=camera_available,
                                image_valid=image_valid)
 
-    def decode_refined(self, proposals: dict, fused: dict, score_fusion: Optional[str] = None) -> dict:
-        """Apply the head's re-scoring (see ``score_fusion``) and box residuals."""
+    def decode_refined(self, proposals: dict, fused: dict, score_fusion: Optional[str] = None,
+                       class_policy="default", camera_used: bool = True) -> dict:
+        """Apply the head's re-scoring and box residuals.
+
+        Without a class policy every class is scored by ``score_fusion`` and gets the refined
+        box. A class policy (:func:`parse_class_policy`) sets, per class, the score
+        (``geometric`` / ``head`` / ``first_stage``) and the box (``refined`` / ``lidar``) that a
+        detection of that class gets. A ``passthrough`` class keeps its LiDAR proposals exactly
+        (box, score, label) and no other proposal can be relabelled into it, so the fused
+        output of that class is the LiDAR-only one. With ``camera_used=False`` and
+        ``no_camera="lidar"`` every proposal passes through.
+        """
         boxes = proposals["boxes"]
-        if len(boxes) == 0:
+        policy = getattr(self, "class_policy", None) if class_policy == "default" else class_policy
+        if len(boxes) == 0 or (not camera_used and getattr(self, "no_camera", "head") == "lidar"):
             return {"boxes": boxes, "scores": proposals["scores"], "labels": proposals["labels"]}
-        mode = score_fusion or getattr(self, "score_fusion", "geometric")
         head = torch.sigmoid(fused["cls_logits"])
         first = proposals.get("class_probs")
-        if first is None or mode == "head":
-            probs = head
-        elif mode == "first_stage":
-            probs = first.to(head.dtype)
-        else:
-            probs = torch.sqrt(first.to(head.dtype).clamp(min=0) * head)
-        scores, labels = probs.max(dim=1)
+
+        def probs_for(mode):
+            if first is None or mode == "head":
+                return head
+            if mode == "first_stage":
+                return first.to(head.dtype)
+            return torch.sqrt(first.to(head.dtype).clamp(min=0) * head)
+
         refined = decode_box_predictions(fused["box_refine"], boxes)
-        return {"boxes": refined, "scores": scores, "labels": labels}
+        if not policy:
+            scores, labels = probs_for(score_fusion or getattr(self, "score_fusion", "geometric")).max(dim=1)
+            return {"boxes": refined, "scores": scores, "labels": labels}
+        # per class: column c of the score matrix comes from class c's score mode
+        default = {"score": score_fusion or getattr(self, "score_fusion", "geometric"), "box": "refined"}
+        n_cls = head.shape[1]
+        specs = [policy.get(c, default) for c in range(n_cls)]
+        cache = {}
+        probs = torch.stack([cache.setdefault(s["score"], probs_for(s["score"]))[:, c] if s != PASSTHROUGH
+                             else torch.full_like(head[:, c], -1.0) for c, s in enumerate(specs)], 1)
+        scores, labels = probs.max(dim=1)                 # passthrough classes never win (score -1)
+        use_lidar_box = torch.tensor([s == PASSTHROUGH or s["box"] == "lidar" for s in specs], device=boxes.device)
+        out_boxes = torch.where(use_lidar_box[labels][:, None], boxes, refined)
+        lidar_labels = proposals["labels"]
+        passed = torch.tensor([s == PASSTHROUGH for s in specs], device=boxes.device)[lidar_labels]
+        out_boxes = torch.where(passed[:, None], boxes, out_boxes)
+        scores = torch.where(passed, proposals["scores"].to(scores.dtype), scores)
+        labels = torch.where(passed, lidar_labels, labels)
+        return {"boxes": out_boxes, "scores": scores, "labels": labels}
 
     # ------------------------------------------------------------------ #
     @torch.no_grad()
@@ -261,6 +341,10 @@ class PerceptNet:
             with stage("camera_only"):
                 return self.camera_only(image, calib)
 
+        camera_used = self.camera is not None and image is not None and calib is not None
+        camera = None
+        if camera_used and modality == "fusion" and self.fusion is not None:
+            camera = self.camera_features(image)         # needs no proposals: overlaps the LiDAR stage
         with stage("propose"):
             proposals = self.propose(points)
         if modality == "lidar_only" or self.fusion is None:
@@ -268,14 +352,13 @@ class PerceptNet:
                     "labels": proposals["labels"], "modality": "lidar_only",
                     "camera_used": False, "proposals": proposals}
 
-        camera_used = self.camera is not None and image is not None and calib is not None
         roi_feats = valid = None
         with stage("fusion"):
             if camera_used and len(proposals["boxes"]) > 0:
-                roi_feats, valid = self.image_features(image, calib, proposals["boxes"], image_shape)
+                roi_feats, valid = self.image_features(image, calib, proposals["boxes"], image_shape, camera=camera)
             fused = self.refine(proposals, roi_feats, valid)
             with stage("refine_decode"):
-                out = self.decode_refined(proposals, fused)
+                out = self.decode_refined(proposals, fused, camera_used=roi_feats is not None)
         out.update({"modality": "fusion", "camera_used": camera_used, "proposals": proposals,
                     "cls_logits": fused["cls_logits"], "box_refine": fused["box_refine"]})
         return out

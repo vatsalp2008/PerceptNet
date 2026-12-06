@@ -112,6 +112,12 @@ def mota(track, seqs, detectors, gts, cls, cfg) -> list:
     return per_seq + [eval_kitti_mot(gts, trk, cls.lower())["MOTA"]]
 
 
+def finite_mean(values) -> float:
+    """Mean over the sequences where the class appears (MOTA is undefined without its objects)."""
+    v = [x for x in values if np.isfinite(x)]
+    return float(np.mean(v)) if v else float("nan")
+
+
 def choose(results: list) -> int:
     """Index of the simplest setting within TOLERANCE MOTA points of the best (pooled MOTA)."""
     best = max(r["mota"] for r in results)
@@ -145,16 +151,19 @@ def main(argv=None):
         # leave one sequence out: choose on the other sequences, score on the held-out one
         loso, loso_spec = [], []
         for k in range(len(seqs) if len(seqs) > 1 else 0):
-            held = [{**r, "mota": float(np.mean([v for j, v in enumerate(r["per_seq"]) if j != k]))} for r in results]
+            if not np.isfinite(spec["per_seq"][k]):
+                continue                               # no object of this class in the held-out sequence
+            held = [{**r, "mota": finite_mean(v for j, v in enumerate(r["per_seq"]) if j != k)} for r in results]
             loso.append(results[choose(held)]["per_seq"][k])
             loso_spec.append(spec["per_seq"][k])
         chosen = results[i]
         tuned[cls] = {k: v for k, v in chosen["config"].items() if v != TrackerConfig().to_dict().get(k)}
         report[cls] = {"chosen": chosen["config"], "mota": chosen["mota"], "spec_mota": spec["mota"],
-                       "loso_mota": float(np.mean(loso)) if loso else None,
-                       "loso_spec_mota": float(np.mean(loso_spec)) if loso else None,
+                       "loso_mota": finite_mean(loso) if loso else None,
+                       "loso_spec_mota": finite_mean(loso_spec) if loso else None,
+                       "candidates": [{k: r[k] for k in ("config", "complexity", "mota", "per_seq")} for r in results],
                        "matched_detections_for_noise": noise["matched"], "tried": len(results)}
-        loso_text = (f"; leave-one-sequence-out {100 * np.mean(loso):.2f} (spec {100 * np.mean(loso_spec):.2f})"
+        loso_text = (f"; leave-one-sequence-out {100 * finite_mean(loso):.2f} (spec {100 * finite_mean(loso_spec):.2f})"
                      if loso else "")
         print(f"{cls}: MOTA {100 * chosen['mota']:.2f} (spec {100 * spec['mota']:.2f}){loso_text}; "
               f"chosen {tuned[cls] or 'the spec'}")

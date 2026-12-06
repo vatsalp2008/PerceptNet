@@ -111,6 +111,43 @@ With both, the bag replay:
 Both GPUs now keep up at 2x, and the p99 is within 11 ms of the median: the tail came from the
 same contention. The skipped scans fall among the first, while the node warms up.
 
+Then the rest of the host work. Each change was checked for identical output: a digest of every
+track on the whole drive, offline, before and after.
+
+- **Camera-view crop on the GPU.** The scan is uploaded whole and cropped there in float64,
+  with the same steps as NumPy. On all 224,870,497 points of three drives the two masks agree
+  exactly. Offline: 5.8 → 1.1 ms.
+- **Camera beside the LiDAR stage.** The camera network needs no proposals, so it starts first on
+  a second CUDA stream, and ROI pooling waits for it. Offline it saves only 0.5 ms; the LiDAR
+  stage spends most of its time in host synchronizations, not on the GPU.
+- **One copy back.** Boxes, scores and labels come back to the host in one transfer, with the
+  score filter applied there, instead of a masked selection and three copies.
+- **Viewer-only drawing.** The debug image (copy, drawing, a 1.4 MB message) and the RViz markers
+  are built only while something subscribes to them; `debug_image_every_n` thins the image
+  further.
+- **Warm-up through the scan path.** Two synthetic scans go through the whole per-scan path
+  before the node reports ready, not only through the model. That brought the first 50 scans'
+  p99 down from 343 ms to 51–89 ms.
+
+The replay, without and with a viewer (`VIEWER=1`: two subscribers standing in for RViz):
+
+| GPU, backend | Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
+|---|---|---|---|---|---|
+| RTX A5000, TensorRT FP16 | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
+| RTX A5000, TensorRT FP16 | – | 2x | 356 / 20 | 20 / 24 ms | 3 / 14 / 2 / 0 ms |
+| RTX A5000, TensorRT FP16 | ✓ | 1x | 368 / 8 | 25 / 32 ms | 3 / 15 / 3 / 5 ms |
+| RTX A5000, TensorRT FP16 | ✓ | 2x | 355 / 21 | 25 / 31 ms | 3 / 14 / 3 / 5 ms |
+| V100, PyTorch | – | 1x | 367 / 9 | 36 / 39 ms | 3 / 31 / 3 / 0 ms |
+| V100, PyTorch | – | 2x | 355 / 21 | 35 / 39 ms | 3 / 30 / 3 / 0 ms |
+| V100, PyTorch | ✓ | 1x | 366 / 10 | 41 / 47 ms | 2 / 31 / 3 / 5 ms |
+| V100, PyTorch | ✓ | 2x | 355 / 21 | 38 / 43 ms | 2 / 28 / 3 / 5 ms |
+
+No scan is skipped after the first 50. At 2x about 21 scans are skipped in every setting, even
+when the node takes 20 ms per 50 ms scan period, so they come from the stream's start rather than
+from the node. Fourteen of the A5000's 20 ms are the model, mostly decoding and NMS in many small
+GPU steps with host synchronizations (17 per scan). That is the next step: pillarization, decode
+and NMS as TensorRT plugins (plan P3).
+
 **On a CPU-only Docker host** (Apple Silicon, the final LiDAR-only model, the 60 local frames
 of tracking sequence 0001): about 425–460 ms per scan, so the node keeps up with about 2 Hz.
 At 1x it processed 15 scans and skipped 45, at 2x 7 and 53.

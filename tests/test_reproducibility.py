@@ -115,3 +115,21 @@ def test_config_overrides_parse_yaml_and_reject_typos():
         apply_overrides(cfg, ["los.box_weight=1.0"])                     # typo in a section
     with pytest.raises(ValueError):
         apply_overrides(cfg, ["loss.box_weight"])
+
+
+def test_rng_state_restores_after_loading_onto_another_device(tmp_path):
+    """Training loads checkpoints with map_location on its device; the RNG state comes along."""
+    import pytest
+
+    from perceptnet.training import restore_rng_state, rng_state
+
+    device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else None)
+    if device is None:
+        pytest.skip("needs a second device to move the state to")
+    torch.manual_seed(123)
+    torch.save({"rng": rng_state()}, tmp_path / "s.pth")
+    expected = torch.rand(3)
+    state = torch.load(tmp_path / "s.pth", map_location=device)["rng"]
+    assert state["torch"].device.type == device                    # what resuming used to trip over
+    restore_rng_state(state)
+    assert torch.equal(torch.rand(3), expected)

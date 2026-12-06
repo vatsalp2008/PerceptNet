@@ -127,6 +127,28 @@ class Calibration:
         return uv[mask], depth[mask], mask
 
 
+def fov_mask_torch(calib: "Calibration", points, image_shape):
+    """:meth:`Calibration.project_lidar_to_image`'s mask, computed with torch where ``points``
+    are (the GPU for the ROS node, plan P2): the same float64 steps (LiDAR -> rectified camera ->
+    image, depth > 1e-3, inside ``(height, width)``). GPU and CPU matrix products may round the
+    last bit differently, so a point exactly on the image border can differ; measured, see
+    ``scripts/benchmark.py --node --cpu-fov-crop``."""
+    import torch
+
+    pts = torch.as_tensor(points)
+    dev = pts.device
+    m1 = torch.as_tensor(calib.R0_4x4 @ calib.V2C_4x4, dtype=torch.float64, device=dev)   # as numpy's chain
+    p2 = torch.as_tensor(calib.P2, dtype=torch.float64, device=dev)
+    ones = torch.ones((len(pts), 1), dtype=torch.float64, device=dev)
+    rect = (m1 @ torch.cat([pts[:, :3].double(), ones], 1).T).T[:, :3]
+    img = (p2 @ torch.cat([rect, ones], 1).T).T
+    depth = img[:, 2]
+    safe = torch.where(depth.abs() < 1e-6, torch.full_like(depth, 1e-6), depth)
+    u, v = img[:, 0] / safe, img[:, 1] / safe
+    h, w = image_shape[:2]
+    return (depth > 1e-3) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+
+
 def boxes_camera_to_lidar(boxes_cam: np.ndarray, calib: Calibration) -> np.ndarray:
     """Convert KITTI camera-frame boxes to the canonical LiDAR box format.
 

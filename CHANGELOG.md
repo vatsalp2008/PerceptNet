@@ -51,8 +51,16 @@ Licenses, data, limitations and checksums: [docs/MODEL_CARD.md](docs/MODEL_CARD.
 - **TensorRT pin:** `requirements-gpu.txt` pins TensorRT 11.5 (`tensorrt-cu12==11.5.0.63`) and
   ModelOpt 0.48, the versions behind the measured results.
 - **Docker mounts:** the ROS 2 container mounts `checkpoints/` where the node looks for it.
-- **ROS 2 node speed:** the node gives NumPy's BLAS one thread, and it decodes scans in place.
-  On an RTX A5000 a bag replay now takes 30 ms per scan (41 ms p99), down from 46 (76), and the
-  node keeps up at twice the recorded rate on an A5000 and a V100 ([ADR-007](docs/ADR-007-ros2.md)).
-  Its per-scan work lives in `perceptnet/ros2/pipeline.py`, timed offline by
-  `scripts/benchmark.py --node` with stage clocks from `perceptnet/profiling.py`.
+- **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 20 ms per scan (23 ms p99), or
+  25 ms with a viewer, down from 46 (76). The node keeps up at twice the recorded rate on an
+  A5000 and a V100 ([ADR-007](docs/ADR-007-ros2.md)). The changes:
+  - one BLAS thread;
+  - scans decoded in place and cropped to the camera's view on the GPU;
+  - the camera network on a second CUDA stream;
+  - one copy back of the detections;
+  - debug image and markers only for subscribers;
+  - a warm-up through the whole scan path.
+
+  Each change was verified to leave the tracks bit-identical. The per-scan work lives in
+  `perceptnet/ros2/pipeline.py`, timed offline by `scripts/benchmark.py --node` with stage
+  clocks from `perceptnet/profiling.py`.

@@ -224,3 +224,118 @@ def test_camera_weights_follow_the_fusion_checkpoint(tmp_path):
     with pytest.warns(UserWarning, match="not the ones"):
         assert resolve_camera_weights("yolov8m.pt", {"camera_weights": str(best)}) == "yolov8m.pt"  # explicit wins
     # (tests/test_weights.py covers hashes, the lookup order and the missing-weights error)
+
+
+# --------------------------------------------------------------------------- #
+# Per-class fusion policy (plan A3)
+# --------------------------------------------------------------------------- #
+def _proposals_and_head(seed=0, n=40):
+    g = torch.Generator().manual_seed(seed)
+    first = torch.rand(n, 3, generator=g)
+    props = {"boxes": torch.rand(n, 7, generator=g) * 10, "class_probs": first,
+             "scores": first.max(1).values, "labels": first.argmax(1)}
+    fused = {"cls_logits": torch.randn(n, 3, generator=g), "box_refine": torch.randn(n, 7, generator=g) * 0.1}
+    return props, fused
+
+
+def test_no_policy_is_the_old_scoring():
+    from perceptnet.models.perceptnet import PerceptNet
+
+    props, fused = _proposals_and_head()
+    out = PerceptNet.decode_refined(None, props, fused, "geometric", class_policy=None)
+    probs = torch.sqrt(props["class_probs"] * torch.sigmoid(fused["cls_logits"]))
+    assert torch.equal(out["scores"], probs.max(1).values) and torch.equal(out["labels"], probs.argmax(1))
+
+
+def test_passthrough_class_equals_lidar_only_exactly():
+    from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
+
+    props, fused = _proposals_and_head()
+    policy = parse_class_policy({"Cyclist": "passthrough"}, ["Car", "Pedestrian", "Cyclist"])
+    out = PerceptNet.decode_refined(None, props, fused, "geometric", class_policy=policy)
+    cyc_in, cyc_out = props["labels"] == 2, out["labels"] == 2
+    assert torch.equal(cyc_in, cyc_out)                                   # nobody relabelled into or out of it
+    assert torch.equal(out["boxes"][cyc_out], props["boxes"][cyc_in])
+    assert torch.equal(out["scores"][cyc_out], props["scores"][cyc_in])
+    assert not torch.equal(out["boxes"][~cyc_out], props["boxes"][~cyc_in])   # the others are refined
+
+
+def test_per_class_scores_and_lidar_boxes():
+    from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
+
+    props, fused = _proposals_and_head()
+    policy = parse_class_policy({"Car": {"score": "first_stage", "box": "lidar"},
+                                 "Pedestrian": {"score": "head"}}, ["Car", "Pedestrian", "Cyclist"])
+    out = PerceptNet.decode_refined(None, props, fused, "geometric", class_policy=policy)
+    head = torch.sigmoid(fused["cls_logits"])
+    cols = torch.stack([props["class_probs"][:, 0], head[:, 1],
+                        torch.sqrt(props["class_probs"][:, 2] * head[:, 2])], 1)
+    assert torch.equal(out["labels"], cols.argmax(1)) and torch.allclose(out["scores"], cols.max(1).values)
+    car = out["labels"] == 0
+    assert torch.equal(out["boxes"][car], props["boxes"][car])            # LiDAR box for cars
+
+
+def test_no_camera_can_pass_every_proposal_through():
+    from perceptnet.models.perceptnet import PerceptNet
+
+    props, fused = _proposals_and_head()
+    net = PerceptNet.__new__(PerceptNet)
+    net.class_policy, net.no_camera, net.score_fusion = None, "lidar", "geometric"
+    out = net.decode_refined(props, fused, camera_used=False)
+    assert all(torch.equal(out[k], props[k]) for k in ("boxes", "scores", "labels"))
+    net.no_camera = "head"
+    assert not torch.equal(net.decode_refined(props, fused, camera_used=False)["boxes"], props["boxes"])
+
+
+def test_class_policy_validation():
+    from perceptnet.models.perceptnet import parse_class_policy
+
+    classes = ["Car", "Pedestrian", "Cyclist"]
+    assert parse_class_policy(None, classes) is None
+    with pytest.raises(KeyError):
+        parse_class_policy({"Truck": "passthrough"}, classes)
+    with pytest.raises(ValueError):
+        parse_class_policy({"Car": {"score": "max"}}, classes)
+    with pytest.raises(ValueError):
+        parse_class_policy({"Car": {"box": "refined", "nms": 0.5}}, classes)
+
+
+def test_policy_selection_on_synthetic_caches(tmp_path):
+    """scripts/select_fusion_policy.py: a head that only hurts cyclists gets them passed through."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from perceptnet.data.kitti_dataset import KITTIDataset
+
+    fixture = Path(__file__).parent / "fixtures" / "mini_kitti"
+    data = KITTIDataset(fixture, load_image=False)
+    g = torch.Generator().manual_seed(0)
+    frames = []
+    for i in range(len(data)):
+        s = data[i]
+        boxes, labels = s["boxes_3d"], s["labels"]
+        n = len(boxes)
+        first = torch.full((n, 3), 0.05)
+        first[torch.arange(n), labels] = 0.6                                  # LiDAR: right class
+        logits = torch.full((n, 3), -3.0)
+        logits[torch.arange(n), labels] = 3.0
+        cyc = labels == 2
+        logits[cyc] = torch.tensor([3.0, -3.0, -3.0])                         # the head calls cyclists cars
+        refine = 0.01 * torch.randn(n, 7, generator=g)
+        refine[cyc, :2] = 1.0                                                 # ... and moves their boxes away
+        frames.append({"frame_id": s["frame_id"], "camera_used": True, "boxes": boxes, "labels": labels,
+                       "scores": first.max(1).values, "class_probs": first, "cls_logits": logits,
+                       "box_refine": refine})
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    torch.save({"scenario": "full", "classes": ("Car", "Pedestrian", "Cyclist"), "frames": frames}, cache / "full.pt")
+    spec = importlib.util.spec_from_file_location(
+        "select_fusion_policy", Path(__file__).resolve().parent.parent / "scripts" / "select_fusion_policy.py")
+    sel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sel)
+    sel.main(["--cache", str(cache), "--data-root", str(fixture)])
+    report = json.loads((cache / "policy.json").read_text())
+    assert report["chosen"]["Cyclist"] == "passthrough"
+    final = report["chosen_policy_scores"]["full"]
+    assert final["fusion"]["Cyclist"] == final["lidar_only"]["Cyclist"]      # exactly LiDAR-only
