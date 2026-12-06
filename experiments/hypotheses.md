@@ -40,3 +40,42 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   (spec) and LiDAR-only ≤ 12%, take the best clean dev mAP.
 - **Rule (P4).** Adopt beam simulation if LiDAR-only nuScenes-mini mAP (1 sweep) ≥ P3 + 3.0,
   3-sweep not worse than −1.0, and KITTI dev within the class thresholds; nuScenes-mini used once.
+
+## A3 — the fusion head trained on thinned scans (H0 / H1)
+- **Arms.** Two seeds each, on the P1 LiDAR model (train_core) and the YOLO v8m fine-tuned on
+  train_core (its last epoch):
+  - H0: the current head recipe;
+  - H1: H0 plus point dropout in the head's training scans (half the scans, up to 60% of the
+    points), with jittered proposals only from boxes that keep at least 5 points.
+- **Hypothesis.** H1 keeps clean dev mAP within 0.5 of H0 and loses less at 50% point dropout.
+  On val, fusion ends 0.6 mAP below LiDAR-only when the camera is gone and the scan is thinned: the
+  head never saw thinned scans.
+- **Rule.** Adopt H1 if both hold on its two-seed dev means:
+  - clean mAP ≥ H0 − 0.5, with no class past its threshold (Car 0.5, Ped 1.0, Cyc 1.5);
+  - higher mAP at 50% point dropout, with and without the camera.
+
+  The per-class fusion policy is then chosen on dev for the adopted head
+  (`scripts/select_fusion_policy.py`).
+
+## A2 — CenterPillar (gates in ADR-012)
+- **Hypothesis.** A center-based head with a stride-1 path for small objects gains at least 3.0
+  Pedestrian AP on dev over P1. In the literature IoU rescoring alone is worth about +3
+  Pedestrian AP, and 52–56 is expected on val.
+- **Gates.**
+  - C0: LiDAR stage ≤ 13 ms on an RTX A5000 with a TensorRT FP16 network, before training.
+  - C2: 20 epochs on train_core; the losses fall and dev AP is well above zero.
+  - C3: two seeds × 80 epochs with P1's data recipe. Go if Pedestrian ≥ P1 + 3.0 with Car and
+    Cyclist ≥ P1 − 1.0; iterate once at +1.5 to +3.0; stop below +1.5.
+
+## P3.5 — mixed-precision INT8 (the decision is the project owner's)
+- Written while the runs were in progress: the first arm's result (below) was in, B and C were
+  not.
+- **Arms.** P1 model (train_core), dev, all end-to-end engines:
+  - INT8 with the head in FP16 (today's recipe);
+  - B: also block1 and up1 in FP16;
+  - C: B plus up2 and up3 in FP16.
+- **First arm.** Today's recipe on the P1 model: Car −4.5, Pedestrian +0.9, Cyclist +0.2 3D AP
+  against FP32. The released model lost 0.65 Car AP on val.
+- **What goes back to the owner.** Per-class dev AP against FP32 and the latency of each arm. A
+  recipe that keeps every class within 1.0 AP of FP32 and is still at least 10% faster than FP16
+  is the candidate to ship.

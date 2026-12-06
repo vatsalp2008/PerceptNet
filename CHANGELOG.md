@@ -24,9 +24,13 @@ released weights are listed with the release that ships them.
   - KITTI val AP stays within 0.11 of PyTorch FP32 on every class.
   - `make engines` builds it when the plugin library exists; the ROS node and
     `scripts/benchmark.py` (`trt-e2e-*` backends) recognize it by its sidecar.
-- **Batched tracker:** `Tracker(backend="batched")` gives the same tracks with each frame's work on
-  arrays (`perceptnet/tracking/batched.py`, `scripts/track.py --tracker-backend`). It stays opt-in
-  until it is checked on every KITTI tracking sequence.
+- **Batched tracker, now the default:** `Tracker(backend="batched")` gives the same tracks with
+  each frame's work on arrays (`perceptnet/tracking/batched.py`).
+  - The KITTI tracking files and MOT summaries are identical to the reference's on all 21 tracking
+    sequences.
+  - With one BLAS thread, as the node runs, it takes 0.30 ms per frame and class tracker against
+    0.46 ms (15 objects).
+  - `backend="reference"` and `scripts/track.py --tracker-backend reference` keep the old one.
 - **Mixed-precision INT8:** `scripts/benchmark.py --int8-keep-fp16` keeps more layers in FP16.
 - **CenterPillar** ([ADR-012](docs/ADR-012-centerpillar.md), not yet trained): a second LiDAR
   detector aimed at pedestrians and cyclists (`model.type: centerpillar`,

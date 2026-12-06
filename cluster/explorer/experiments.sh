@@ -20,11 +20,14 @@
 #   c1  CenterPillar (configs/kitti_centerpillar.yaml, plan A2) with p1's data recipe, the arm it is
 #       compared with (gate C3: two seeds, 80 epochs)
 #   c1s c1 for 20 epochs, one seed (gate C2: does it train at all)
+#   h0  fusion head, current recipe, on LIDAR_RUN (default the P1 train_core model) and the YOLO
+#       fine-tuned on train_core (plan A3)
+#   h1  h0 + point dropout in the head's training scans, jitter only from boxes with >= 5 points
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1 or c1s}; shift
+ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, h0 or h1}; shift
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -51,6 +54,16 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ]; then
+  R=${RUNS:-/scratch/$USER/perceptnet_runs}
+  export LIDAR_RUN=${LIDAR_RUN:-B1-pp-p1-core-s0}
+  export CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m_core/weights/last.pt}
+  export RUN=A3-fh-$ARM-core-s$SEED
+  export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
+  [ "$ARM" = h1 ] && EXTRA+=" --set train.point_dropout_prob=0.5 targets.jitter_min_points=5"
+  echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"
+  exec bash cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -J "pn_fus_${ARM}s${SEED}" "$@"
+fi
 CORE=(dataset.train_split=train_core dataset.val_split=dev)
 P0=(augmentation.point_dropout_prob=0)
 BUNDLE=(augmentation.gt_sampling.limit_whole_scene=false augmentation.gt_sampling.collision=drop_both

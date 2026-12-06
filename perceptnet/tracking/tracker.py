@@ -45,7 +45,10 @@ from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
 
 BACKENDS = ("reference", "batched")
-DEFAULT_BACKEND = "reference"
+# the batched tracker reports the reference's tracks: identical KITTI tracking files and MOT
+# summaries on the 10 tuning sequences (fused detections, both profiles, ego motion on and off)
+# and the 11 validation sequences (oracle detections), and bitwise in tests/test_tracker.py
+DEFAULT_BACKEND = "batched"
 
 
 @dataclass
