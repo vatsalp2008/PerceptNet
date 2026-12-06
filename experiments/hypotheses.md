@@ -79,3 +79,9 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 - **What goes back to the owner.** Per-class dev AP against FP32 and the latency of each arm. A
   recipe that keeps every class within 1.0 AP of FP32 and is still at least 10% faster than FP16
   is the candidate to ship.
+- **Outcome (2026-12-06): FP16 ships.** No recipe qualified:
+  - B (block1 and up1 in FP16): Car −0.12, Ped −1.01, Cyc −1.68, 1.83 ms;
+  - C (B plus up2 and up3): Car −0.23, Ped −0.78, Cyc −1.73, 1.84 ms;
+  - FP16: 2.06 ms.
+
+  The owner chose FP16, and the deploy rule now bounds every class (ADR-004).

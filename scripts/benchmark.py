@@ -407,28 +407,27 @@ def build_camera_engine(camera, engine_dir: Path, half: bool = True, image_hw=(3
     return engine
 
 
-MAX_CAR_AP_DROP = 1.0        # ADR-004: a lower precision ships only if Car Moderate AP drops < 1 point
+MAX_AP_DROP = 1.0            # ADR-004: a lower precision ships only if no class's Moderate 3D AP drops a point
 MIN_SPEEDUP = 0.10           # ... and only if it is at least this much faster end to end
 PRECISION = ("torch-gpu", "trt-fp32", "trt-e2e-fp32", "trt-fp16", "trt-e2e-fp16", "trt-int8",
              "trt-e2e-int8")                                                           # most precise first
-DEPLOY_RULE = (f"most precise GPU backend whose Car Moderate 3D AP is within {MAX_CAR_AP_DROP} of PyTorch FP32; "
-               f"a less precise one within that limit replaces it only when at least {MIN_SPEEDUP:.0%} faster "
+DEPLOY_RULE = (f"most precise GPU backend whose Moderate 3D AP is within {MAX_AP_DROP} of PyTorch FP32 on every "
+               f"class; a less precise one within that limit replaces it only when at least {MIN_SPEEDUP:.0%} faster "
                f"end to end")
 
 
-def deployable_backend(results: dict, max_car_drop: float = MAX_CAR_AP_DROP,
-                       min_speedup: float = MIN_SPEEDUP) -> str:
-    """The LiDAR backend the pipeline would ship (ADR-004). Among the GPU backends whose Car
-    Moderate 3D AP stays within ``max_car_drop`` points of PyTorch FP32 (all of them when AP
-    was not measured), start from the most precise and step down a precision only when that
-    is at least ``min_speedup`` faster end to end than the current choice. INT8 and FP16 differ
-    by well under that once pillarization, decoding and NMS are counted, and which of the two is
-    faster changes from host to host, so the plain fastest would ship an arbitrary one."""
+def deployable_backend(results: dict, max_drop: float = MAX_AP_DROP, min_speedup: float = MIN_SPEEDUP) -> str:
+    """The LiDAR backend the pipeline would ship (ADR-004). Among the GPU backends whose Moderate
+    3D AP stays within ``max_drop`` points of PyTorch FP32 on every class (all of them when AP was
+    not measured), start from the most precise and step down a precision only when that is at least
+    ``min_speedup`` faster end to end than the current choice. Until 2026-12-06 only Car was bounded;
+    with pre- and post-processing in one engine INT8 became 20% faster than FP16 at the cost of 1.5
+    AP on pedestrians and cyclists, and the project chose to bound every class."""
     gpu = [b for b in results if b != "torch-cpu"]
-    base = results.get("torch-gpu", {}).get("ap3d_moderate_R40", {}).get("Car")
-    if base is not None:
+    base = results.get("torch-gpu", {}).get("ap3d_moderate_R40")
+    if base:
         ok = [b for b in gpu if "ap3d_moderate_R40" in results[b]
-              and base - results[b]["ap3d_moderate_R40"]["Car"] < max_car_drop]
+              and all(base[c] - results[b]["ap3d_moderate_R40"][c] < max_drop for c in base)]
         gpu = ok or gpu
     p50 = {b: results[b]["end_to_end"]["p50_ms"] for b in gpu}
     order = sorted(gpu, key=lambda b: PRECISION.index(b) if b in PRECISION else len(PRECISION))

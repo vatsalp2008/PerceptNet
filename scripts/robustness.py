@@ -54,6 +54,7 @@ def main(argv=None):
     p.add_argument("--final", action="store_true",
                    help="allow scoring val frames: a final model's one evaluation, logged (ADR-009)")
     p.add_argument("--reason", default=None, help="with --final: why val is used (goes into the val ledger)")
+    p.add_argument("--out", default=None, help="results name under outputs/robustness/ (default: the split's name)")
     args = p.parse_args(argv)
 
     lcfg = apply_overrides(yaml.safe_load(Path(args.lidar_config).read_text()), args.set)
@@ -97,7 +98,8 @@ def main(argv=None):
     print("\n" + table)
     out_dir = REPO / "outputs" / "robustness"
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = "smoke" if args.smoke else "val"
+    # named after the split (a dev study never overwrites val.json), or --out
+    name = args.out or ("smoke" if args.smoke else Path(str(args.split or lcfg["dataset"]["val_split"])).stem)
     (out_dir / f"{name}.md").write_text(table + "\n")
     (out_dir / f"{name}.json").write_text(json.dumps({"frames": len(dataset), "interpolation": interpolation,
                                                       "results": results}, indent=2))

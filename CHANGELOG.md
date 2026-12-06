@@ -53,6 +53,10 @@ released weights are listed with the release that ships them.
   - a warm-up through the whole scan path.
 
   Each change was verified to leave the tracks bit-identical.
+- **Which LiDAR precision ships:** a lower precision now has to stay within 1 AP of FP32 on every
+  class, not only on Car (`scripts/benchmark.py`, [ADR-004](docs/ADR-004-tensorrt-int8.md)). In the
+  end-to-end engine INT8 is 20% faster than FP16 but loses about 1.5 AP on pedestrians and
+  cyclists, so FP16 ships; INT8 engines remain available.
 - **Fusion stage on the GPU:** boxes are projected into the image where they are
   (`boxes_lidar_to_image_rois_torch`), so the fusion stage no longer copies them to the host.
 - **Deterministic reference.** Stable sorts in decoding and NMS, pillar-cap ties broken by cell,

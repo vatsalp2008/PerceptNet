@@ -9,7 +9,7 @@ Naive PyTorch inference is too slow for the 10 Hz real-time target. NVIDIA Tenso
 1. **Keep pillarization/scatter OUTSIDE the ONNX graph.** Export only the dense **BEV pseudo-image → detection-head** subgraph (`perceptnet.optimization.export_onnx.BackboneHead`). Point→pillar grouping stays as Python/CUDA pre-processing. The camera branch exports via Ultralytics' own `yolo export`.
 2. **Export camera and LiDAR backbones separately** rather than one mega-graph (the dynamic ROI count between them defeats single-graph export).
 3. **Verify every exported subgraph against ONNX Runtime on CPU** before handing it to TensorRT (`verify_onnx`), so op-support breaks surface on the laptop, not the GPU box.
-4. **Precision ladder:** FP32 baseline → FP16 (expected ~2× speedup, <1% mAP drop) → INT8 with calibration on a representative set of real BEV pseudo-images. Adopt INT8 only if the Car-Moderate mAP drop stays **< 1%**; otherwise ship FP16.
+4. **Precision ladder:** FP32 baseline → FP16 (expected ~2× speedup, <1% mAP drop) → INT8 with calibration on a representative set of real BEV pseudo-images. Adopt INT8 only if the Car-Moderate mAP drop stays **< 1%**; otherwise ship FP16. (Since December 2026 every class must stay within 1 AP point; see the last update.)
 
 ## Consequences
 - **+** Robust, debuggable export; the brittle scatter ops never reach TensorRT.
@@ -137,3 +137,34 @@ LiDAR 11.11, fusion head 1.58, tracking 1.27; 17.45 ms end to end (57.6 FPS), in
 budget. Across the three runs (the first with the INT8 LiDAR engine the old rule picked) it
 took 14.0–17.5 ms, with the same network times: the host CPU sets the rest. The deployed engines leave fusion AP at 81.24 / 51.02 / 55.92 against 81.26 /
 51.25 / 55.91 in PyTorch (Car / Pedestrian / Cyclist, all 3,769 val frames).
+
+## Update: INT8 inside the end-to-end engine, and a rule for every class (December 2026)
+
+With pillarization, decoding and NMS inside one TensorRT engine (ADR-010), the host stops hiding
+INT8's saving. The LiDAR stage on an RTX A5000, on all 3,769 val frames, against PyTorch FP32:
+
+| End-to-end engine | p50 | 3D AP change, Car / Ped / Cyc |
+|---|---|---|
+| FP16 | 2.05 ms | −0.02 / −0.03 / −0.11 |
+| INT8 (entropy, head in FP16) | 1.63 ms | −0.65 / −1.59 / −1.53 |
+
+INT8 is 20% faster, so the Car-only rule would ship it. On 2026-12-05 the project tried a
+mixed-precision recipe before deciding: more layers in FP16, chosen on dev with the P1 model
+(train_core, the recipe adopted in B1). On dev, against FP32:
+
+| INT8 recipe | Car | Ped | Cyc | p50 |
+|---|---|---|---|---|
+| head in FP16 (as above) | −4.46 | +0.89 | +0.18 | 1.61 ms |
+| + block1 and up1 in FP16 | −0.12 | −1.01 | −1.68 | 1.83 ms |
+| + all upsampling branches in FP16 | −0.23 | −0.78 | −1.73 | 1.84 ms |
+
+The P1 model is far more sensitive to INT8 on cars than the released one (−4.5 against −0.65).
+Keeping the stride-2 path in FP16 fixes cars but costs cyclists 1.7 AP, for a saving of 0.2 ms.
+
+**Decision (2026-12-06):** rule 4 now bounds every class: a lower precision ships only if no
+class's Moderate 3D AP drops by a point or more (`benchmark.deployable_backend`). FP16 ships. The
+INT8 engines stay available (`trt-e2e-int8`, `--int8-keep-fp16`) for anyone who wants the speed
+and accepts the cost.
+
+INT8 calibration runs on the CPU, about 10 minutes for 128 frames: the CUDA provider of
+onnxruntime-gpu 1.32 needs CUDA 13, newer than the cluster's driver.

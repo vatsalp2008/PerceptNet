@@ -238,11 +238,12 @@ a fifth of the stage, as the plan expected:
 | LiDAR stage p50 / p99 | 2.05 / 2.13 ms | 1.63 / 1.72 ms |
 | 3D AP Car / Ped / Cyc vs PyTorch FP32 | −0.02 / −0.03 / −0.11 | −0.65 / −1.59 / −1.53 |
 
-The deploy rule of ADR-004 only bounds Car (1.0 AP), so it would now pick INT8. On 2026-12-05 the
-project chose to try a mixed-precision INT8 recipe before deciding. That recipe keeps the layers
-that matter most for small objects in FP16, it is chosen on dev with a train_core model, and FP16
-ships meanwhile. The INT8 engines of the dense and end-to-end paths agree to 0.02 AP: with the same
-calibration, integer arithmetic barely depends on the build.
+The deploy rule of ADR-004 only bounded Car (1.0 AP), so it would have picked INT8. A
+mixed-precision recipe tried on dev, with more layers in FP16, fixed cars but cost cyclists 1.7
+AP, for 0.2 ms. On 2026-12-06 the project made the rule bound every class, so **FP16 ships**. The
+INT8 engines stay available (ADR-004 has the numbers). The INT8 engines of the dense and
+end-to-end paths agree to 0.02 AP: with the same calibration, integer arithmetic barely depends on
+the build.
 
 Two lessons from the build:
 - **Shape inference:** ONNX shape inference cannot follow the backbone's resize nodes and reports
@@ -269,4 +270,5 @@ Two lessons from the build:
      every frame, so no cached digests are needed.
   2. Decoding with top-k, and rotated NMS with feature gathering (P3.3). Done.
   3. One end-to-end engine from points to boxes (P3.4). Done.
-  4. INT8 with pre- and post-processing in the engine (P3.5).
+  4. INT8 with pre- and post-processing in the engine (P3.5). Done: FP16 ships, every class
+     bounded (ADR-004).

@@ -79,6 +79,21 @@ def test_pipeline_ships_fastest_backend_within_the_accuracy_budget():
     assert pick({"torch-gpu": row(12.0, 73.1), "trt-fp32": row(11.5, 73.1)}) == "torch-gpu"   # 4%: stays
 
 
+def test_every_class_must_stay_within_the_accuracy_budget():
+    # 2026-12-06: INT8 in the end-to-end engine was 20% faster than FP16 but lost 1.5 AP on
+    # pedestrians and cyclists; the rule now bounds every class, not only Car (ADR-004)
+    pick = load_script("benchmark").deployable_backend
+
+    def row(p50, car, ped, cyc):
+        return {"end_to_end": {"p50_ms": p50}, "ap3d_moderate_R40": {"Car": car, "Pedestrian": ped, "Cyclist": cyc}}
+
+    rows = {"torch-gpu": row(14.6, 75.33, 44.92, 59.22), "trt-fp16": row(10.0, 75.33, 44.87, 58.93),
+            "trt-e2e-fp16": row(2.05, 75.31, 44.89, 59.11), "trt-e2e-int8": row(1.63, 74.68, 43.33, 57.69)}
+    assert pick(rows) == "trt-e2e-fp16"                      # INT8: Car within, Ped / Cyc 1.6 AP down
+    rows["trt-e2e-int8"] = row(1.63, 74.68, 44.40, 58.70)
+    assert pick(rows) == "trt-e2e-int8"                      # every class within a point, 20% faster
+
+
 def test_benchmark_report_gives_the_deployed_pipelines_fusion_ap(tmp_path):
     report = load_script("report")
     stages = {k: {"p50_ms": 1.0, "p95_ms": 1.2, "p99_ms": 1.4, "mean_ms": 1.0}
