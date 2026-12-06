@@ -70,6 +70,10 @@ train-lidar-smoke: ## 1-step LiDAR training wiring check on the fixture (CPU OK)
 overfit: ## train + evaluate on the 2 fixture frames; must reach ~100 AP (CPU, ~1 min)
 	$(PY) scripts/train_lidar.py --fixture --overfit 2 --epochs 150 --eval-every 0 --workers 0
 
+overfit-centerpillar: ## the same check for CenterPillar (ADR-012); must reach ~100 AP (CPU, ~3 min)
+	$(PY) scripts/train_lidar.py --config configs/kitti_centerpillar.yaml --fixture --overfit 2 --epochs 150 \
+		--eval-every 0 --workers 0
+
 train-camera: ## convert KITTI to YOLO format and fine-tune YOLO v8m (CUDA)
 	$(PY) scripts/train_camera.py prepare && $(PY) scripts/train_camera.py train
 
@@ -164,6 +168,6 @@ clean: ## remove caches / build artifacts
 	rm -rf .pytest_cache .coverage htmlcov build dist *.egg-info outputs
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 
-.PHONY: help setup data test test-all test-network weights plugins engines gt-database train-lidar train-lidar-smoke overfit \
+.PHONY: help setup data test test-all test-network weights plugins engines gt-database train-lidar train-lidar-smoke overfit overfit-centerpillar \
 	train-camera train-fusion train-fusion-smoke evaluate evaluate-nuscenes evaluate-smoke benchmark robustness track track-plot video report results \
 	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean

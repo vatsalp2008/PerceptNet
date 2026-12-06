@@ -104,6 +104,27 @@ class PointPillarsTargetCollator:
         }
 
 
+@torch.no_grad()
+def refresh_batchnorm(model, point_clouds, passes: int = 2) -> None:
+    """Re-estimate every BatchNorm's running statistics as the plain average over ``point_clouds``
+    (one batch, ``passes`` times). For overfitting checks only: a run of a few hundred steps leaves
+    running statistics with a slow momentum (0.01) far from the data's, so the model in eval mode is
+    not the model that was trained. CenterPillar's heads, with BatchNorm before every output, showed
+    it first: 0 Car AP on the frames it had fitted, 100 with refreshed statistics (ADR-012)."""
+    norms = [m for m in model.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+    momenta = [m.momentum for m in norms]
+    for m in norms:
+        m.reset_running_stats()
+        m.momentum = None                      # cumulative average
+    was_training = model.training
+    model.train()
+    for _ in range(passes):
+        model(list(point_clouds))
+    for m, momentum in zip(norms, momenta):
+        m.momentum = momentum
+    model.train(was_training)
+
+
 def lidar_training_step(model, batch: Dict, loss_fn, device) -> Dict[str, torch.Tensor]:
     """Forward a collated batch and return the loss dict (no backward)."""
     from perceptnet.models.perceptnet import flatten_head

@@ -49,6 +49,7 @@ from perceptnet.training import (  # noqa: E402
     file_sha256,
     lidar_training_step,
     model_type,
+    refresh_batchnorm,
     load_checkpoint,
     restore_rng_state,
     rng_state,
@@ -349,12 +350,13 @@ def main(argv=None):
                        "s_per_step": (time.time() - t_last) / (1 if first else log_every)}
                 t_last = time.time()
                 log(rec)
-                print(f"epoch {epoch + 1} step {step}: loss={rec['loss']:.4f} cls={rec['cls_loss']:.4f} "
-                      f"box={rec['box_loss']:.4f} dir={rec['dir_loss']:.4f} lr={rec['lr']:.2e} "
+                # the loss terms are the model's own (anchor head: cls / box / dir; CenterPillar:
+                # heatmap / reg / iou)
+                terms = " ".join(f"{k.replace('_loss', '')}={means[k]:.4f}" for k in means if k != "loss")
+                print(f"epoch {epoch + 1} step {step}: loss={rec['loss']:.4f} {terms} lr={rec['lr']:.2e} "
                       f"{rec['s_per_step']:.3f}s/step", flush=True)
                 if mlflow:
-                    mlflow.log_metrics({k: rec[k] for k in ("loss", "cls_loss", "box_loss", "dir_loss", "lr")},
-                                       step=step)
+                    mlflow.log_metrics({k: rec[k] for k in ("lr", *means)}, step=step)
 
         save_checkpoint(ckpt_dir / "last.pth", model, optimizer, scheduler, scaler, epoch + 1, step,
                         extra={"run": manifest, "rng": rng_state()})
@@ -365,6 +367,8 @@ def main(argv=None):
 
         last = epoch + 1 == epochs
         if (eval_every and (epoch + 1) % eval_every == 0) or last:
+            if args.overfit is not None:              # running statistics of a short run (refresh_batchnorm)
+                refresh_batchnorm(model, [val_set[i]["points"].to(device) for i in range(len(val_set))])
             results, timing = run_validation(model, val_set, cfg_dict, device,
                                              num_workers=min(4, loader.num_workers))
             print(format_kitti_results(results))
