@@ -137,6 +137,18 @@ def test_the_model_runs_its_lidar_stage_through_an_engine():
     assert net.lidar_engine is None
 
 
+def test_the_model_refuses_an_engine_built_from_other_weights():
+    from perceptnet.models.builder import state_dict_digest
+
+    model = PointPillars(small_cfg()).eval()
+    net = PerceptNet.from_config(model, POST)
+    mine = type("Mine", (FakeEngine,), {"meta": {**FakeEngine.meta, "weights": state_dict_digest(model.state_dict())[:16]}})
+    net.use_lidar_engine(mine())                                   # the same weights: accepted
+    other = type("Other", (FakeEngine,), {"meta": {**FakeEngine.meta, "weights": "0123456789abcdef"}})
+    with pytest.raises(ValueError, match="other LiDAR weights"):
+        net.use_lidar_engine(other())
+
+
 def test_the_model_refuses_an_engine_built_for_other_settings():
     net = PerceptNet.from_config(PointPillars(small_cfg()).eval(), POST)
     other = type("Other", (FakeEngine,), {"meta": {"postprocess": {**FakeEngine.meta["postprocess"], "nms_pre": 1000}}})

@@ -155,6 +155,8 @@ def main(argv=None):
                       help="crop scans to the camera view on the CPU (NumPy), not the GPU")
     node.add_argument("--no-camera-overlap", action="store_true",
                       help="run the camera on the default stream after the LiDAR stage (the old order)")
+    node.add_argument("--tracker-backend", choices=["reference", "batched"], default=None,
+                      help="the trackers' implementation (the same tracks; default: the tracker's default)")
     node.add_argument("--threads-as-is", action="store_true",
                       help="keep the default thread pools (the node caps BLAS at one thread; this measures without)")
     args = p.parse_args(argv)
@@ -370,7 +372,7 @@ def node_mode(args) -> dict:
     seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=False)
     result = run_node_benchmark(model, seq, modality, passes=args.passes, warmup=args.node_warmup,
                                 draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines,
-                                gpu_fov_crop=not args.cpu_fov_crop)
+                                gpu_fov_crop=not args.cpu_fov_crop, tracker_backend=args.tracker_backend)
     result.update({"lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
                    "fusion_checkpoint": args.fusion_checkpoint and Path(args.fusion_checkpoint).name,
                    "lidar_engine": args.lidar_engine and Path(args.lidar_engine).name,

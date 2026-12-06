@@ -70,12 +70,14 @@ class ScanProcessor:
         ego: :class:`EgoMotion` fed with odometry, or None (no ego-motion compensation).
         sync_wait_s: how long a scan waits for its image or pose when it arrives first.
         draw_debug: draw the tracks into the paired camera image.
+        tracker_backend: the trackers' implementation (``reference`` or ``batched``, the same
+            tracks; None: the default).
     """
 
     def __init__(self, model, calib=None, modality: str = "fusion", conf: float = 0.5,
                  track_iou_threshold: float = 0.1, max_track_age: int = 3,
                  images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
-                 sync_wait_s: float = 0.02, draw_debug: bool = True, device=None):
+                 sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None):
         self.model, self.calib, self.conf = model, calib, float(conf)
         self.use_fusion = modality == "fusion" and model.fusion is not None
         self.camera_only = modality == "camera_only"
@@ -85,7 +87,7 @@ class ScanProcessor:
         self.gpu_fov_crop = True                 # on CUDA: crop to the camera's view on the GPU (plan P2)
         ids = itertools.count()
         self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
-                                 id_source=ids) for _ in CLASS_NAMES]
+                                 id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
         self.image_shape = None                  # (height, width) of the camera images seen
 
     # ------------------------------------------------------------------ #

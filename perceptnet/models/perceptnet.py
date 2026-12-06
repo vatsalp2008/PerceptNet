@@ -179,6 +179,13 @@ class PerceptNet:
             differ = {k: (theirs.get(k), v) for k, v in mine.items() if theirs.get(k) != v}
             if differ:
                 raise ValueError(f"the engine was built with other post-processing (engine, model): {differ}")
+            built_from = engine.meta.get("weights")
+            if built_from:                  # the engine replaces the LiDAR model: same weights, or wrong features
+                from perceptnet.models.builder import state_dict_digest
+
+                if state_dict_digest(self.lidar.state_dict())[:len(built_from)] != built_from:
+                    raise ValueError("the engine was built from other LiDAR weights than this model's; rebuild it "
+                                     "(scripts/build_engines.py)")
         self.lidar_engine = engine
 
     def _get_anchors(self, H: int, W: int, device) -> torch.Tensor:

@@ -45,10 +45,12 @@ from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
 
 BACKENDS = ("reference", "batched")
-# the batched tracker reports the reference's tracks: identical KITTI tracking files and MOT
+# The batched tracker reports the reference's tracks: identical KITTI tracking files and MOT
 # summaries on the 10 tuning sequences (fused detections, both profiles, ego motion on and off)
-# and the 11 validation sequences (oracle detections), and bitwise in tests/test_tracker.py
-DEFAULT_BACKEND = "batched"
+# and the 11 validation sequences (oracle detections), and bitwise in tests/test_tracker.py. It is
+# faster only with many objects: with 10 / 3 / 1 per class tracker it takes 0.60 ms per frame
+# against the reference's 0.50 (20 / 5 / 2: 0.69 against 0.92), so the reference stays the default.
+DEFAULT_BACKEND = "reference"
 
 
 @dataclass

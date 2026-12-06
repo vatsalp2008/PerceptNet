@@ -78,6 +78,7 @@ class PerceptNetNode(Node):
         # --- parameters (configs/ros2.yaml) ---
         defaults = {
             "confidence_threshold": 0.5, "track_iou_threshold": 0.1, "max_track_age": 3,
+            "tracker_backend": "",                          # reference / batched (same tracks); "" = default
             "modality": "fusion", "use_tensorrt": False,
             "lidar_config": "configs/kitti_pointpillars.yaml", "fusion_config": "configs/fusion.yaml",
             "lidar_checkpoint": "", "fusion_checkpoint": "", "camera_weights": "", "calib_file": "",
@@ -132,6 +133,7 @@ class PerceptNetNode(Node):
         self.processor = ScanProcessor(self.model, self.calib, self.modality, conf=self.conf,
                                        track_iou_threshold=float(P("track_iou_threshold")),
                                        max_track_age=int(P("max_track_age")), images=self.images, ego=self.ego,
+                                       tracker_backend=str(P("tracker_backend")) or None,
                                        sync_wait_s=self.sync_wait_s, draw_debug=self.publish_debug,
                                        device=self.device)
         self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
