@@ -43,6 +43,15 @@ runs cannot separate a 1-point change from seed noise.
   bootstrap interval of the difference excludes zero; corrections that copy a reference
   implementation stay unless they cost more than those thresholds. Hypotheses and decision
   rules are written down (`experiments/hypotheses.md`) before the runs start.
+- **The comparison in practice.** Steps:
+  1. `cluster/explorer/dev_eval.sbatch` scores each finished run on dev with its own
+     `config.yaml` and keeps every frame's detections (`evaluate.py --save-annos`).
+  2. `scripts/compare_arms.py` draws dev's drives with replacement (1,000 draws) and computes both
+     arms' AP on the same draws, each arm averaged over its seeds
+     (`perceptnet/evaluation/bootstrap.py`).
+  3. Each run is matched once per frame at the official score thresholds of the whole split, and
+     a draw sums those counts. On the full split this reproduces the official AP exactly.
+  4. The script prints every class and mAP with its 95% interval, then applies the rule.
 - **Reproducible randomness.** Every random decision for a training sample — augmentation,
   pasted objects, point and camera dropout, box jitter, frame order — comes from a generator
   seeded by `(seed, epoch, frame, stream)` (`perceptnet.utils.sample_rng`,

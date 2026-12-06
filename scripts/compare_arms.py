@@ -1,0 +1,91 @@
+#!/usr/bin/env python
+"""Compare two experiment arms on dev with ADR-009's decision rule.
+
+    python scripts/compare_arms.py --a p0_s0.pkl p0_s1.pkl --b p1_s0.pkl p1_s1.pkl \\
+        --mapping /path/to/kitti_devkit/devkit/mapping [--min-gain mAP=1.0]
+
+Inputs are ``scripts/evaluate.py --save-annos`` files, one per run (seed), all on the same dev
+frames. For every class and for their mean, the script reports:
+
+* each arm's Moderate 3D AP R40 (the mean over its seeds);
+* the difference B - A;
+* a 95% interval from a paired bootstrap over drives (perceptnet/evaluation/bootstrap.py), with
+  the drives taken from the devkit's mapping.
+
+The rule: B is adopted when its mAP gain is at least the minimum (default ADR-009's 0.5; B1
+asks for 1.0), the interval of the mAP difference excludes zero, and no class falls by more
+than its threshold (Car 0.5, Pedestrian 1.0, Cyclist 1.5).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pickle
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from perceptnet.data.drive_split import load_frame_drives  # noqa: E402
+from perceptnet.data.kitti_dataset import frame_number  # noqa: E402
+from perceptnet.evaluation.bootstrap import frame_statistics, paired_bootstrap_classes  # noqa: E402
+
+THRESHOLDS = {"Car": 0.5, "Pedestrian": 1.0, "Cyclist": 1.5, "mAP": 0.5}
+
+
+def load(paths, modality):
+    runs = []
+    for p in paths:
+        with open(p, "rb") as f:
+            d = pickle.load(f)
+        runs.append((d["frame_ids"], d["classes"], d["modalities"][modality]))
+    return runs
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--a", nargs="+", required=True, help="baseline arm: one --save-annos file per seed")
+    p.add_argument("--b", nargs="+", required=True, help="candidate arm")
+    p.add_argument("--mapping", required=True, help="KITTI devkit mapping dir (train_mapping.txt, train_rand.txt)")
+    p.add_argument("--modality", default="lidar_only")
+    p.add_argument("--min-gain", nargs="*", default=[], metavar="CLASS=AP", help="e.g. mAP=1.0 (B1's rule)")
+    p.add_argument("--resamples", type=int, default=1000)
+    p.add_argument("--out", default=None)
+    args = p.parse_args(argv)
+    a, b = load(args.a, args.modality), load(args.b, args.modality)
+    frames, classes = a[0][0], tuple(a[0][1])
+    if any(r[0] != frames for r in a + b):
+        raise SystemExit("all runs must be evaluated on the same frames, in the same order")
+    drives = load_frame_drives(args.mapping)
+    groups = [drives[frame_number(f)] for f in frames]
+    gt = a[0][2]["gt"]
+
+    def stats(runs):
+        return {c: [frame_statistics(gt, r[2]["dt"], c) for r in runs] for c in classes}
+
+    res = paired_bootstrap_classes(stats(a), stats(b), groups, n=args.resamples)
+    gain = {**{"mAP": THRESHOLDS["mAP"]}, **{k: float(v) for k, v in (s.split("=", 1) for s in args.min_gain)}}
+    print(f"{len(frames)} frames, {len(set(groups))} drives, {args.resamples} paired resamples; "
+          f"A: {len(a)} run(s), B: {len(b)} run(s)\n")
+    print("| | A | B | B - A | 95% interval | threshold |")
+    print("|---|---|---|---|---|---|")
+    for c, r in res.items():
+        print(f"| {c} | {r['ap_a']:.2f} | {r['ap_b']:.2f} | {r['diff']:+.2f} | [{r['ci_low']:+.2f}, {r['ci_high']:+.2f}] "
+              f"| {THRESHOLDS.get(c, 0.5)} |")
+    m = res["mAP"]
+    no_class_worse = all(res[c]["diff"] >= -THRESHOLDS.get(c, 0.5) for c in classes)
+    adopt = m["diff"] >= gain["mAP"] and m["ci_low"] > 0 and no_class_worse
+    print(f"\nrule: mAP gain >= {gain['mAP']} ({m['diff']:+.2f}), interval above zero ({m['ci_low']:+.2f}), "
+          f"no class worse than its threshold ({no_class_worse}) -> {'ADOPT B' if adopt else 'keep A'}")
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(json.dumps({"a": [Path(x).name for x in args.a], "b": [Path(x).name for x in args.b],
+                                              "frames": len(frames), "drives": len(set(groups)), "results": res,
+                                              "rule": {"min_gain": gain, "thresholds": THRESHOLDS}, "adopt": adopt},
+                                             indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

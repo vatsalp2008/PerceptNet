@@ -192,3 +192,54 @@ def test_assigner_modes_agree_on_axis_aligned_scene(mode):
     gt = torch.tensor([box(10.0)])
     out = AnchorTargetAssigner(iou_mode=mode).assign(anchors, gt, torch.tensor([0]))
     assert out["cls_targets"].tolist() == [0, 0, -1, -1]
+
+
+# --------------------------------------------------------------------------- #
+# Deterministic ties (ADR-010: the TensorRT plugins must reproduce these exactly)
+# --------------------------------------------------------------------------- #
+def test_equal_scores_at_the_candidate_cut_keep_the_lowest_anchors():
+    import torch
+
+    from perceptnet.models.postprocess import decode_detections
+
+    n = 50
+    cls = torch.full((n, 1), -10.0)
+    cls[[3, 7, 11, 19, 23, 31], 0] = 2.0                           # six candidates, one score
+    anchors = torch.zeros(n, 7)
+    anchors[:, 0] = torch.arange(n, dtype=torch.float32) * 10.0    # far apart: NMS keeps them all
+    anchors[:, 3:6] = 1.0
+    det = decode_detections(cls, torch.zeros(n, 7), None, anchors, score_threshold=0.5, nms_pre=4,
+                            nms_iou=0.01, max_detections=10)
+    assert det["anchor_idx"].tolist() == [3, 7, 11, 19]
+
+
+def test_nms_keeps_the_earlier_of_two_equal_overlapping_boxes():
+    import torch
+
+    from perceptnet.models.postprocess import nms_bev
+
+    boxes = torch.tensor([[0.0, 0, 0, 4, 2, 1.5, 0], [0.2, 0, 0, 4, 2, 1.5, 0], [0.1, 0, 0, 4, 2, 1.5, 0]])
+    scores = torch.tensor([0.7, 0.9, 0.9])
+    assert nms_bev(boxes, scores, iou_threshold=0.1, rotated=True).tolist() == [1]
+    assert nms_bev(boxes[[0, 2, 1]], scores[[0, 2, 1]], iou_threshold=0.1, rotated=True).tolist() == [1]
+    labels = torch.tensor([0, 1, 1])
+    assert nms_bev(boxes, scores, labels, iou_threshold=0.1, rotated=True).tolist() == [1, 0]
+
+
+def test_pillar_cap_keeps_the_densest_then_the_lowest_cells():
+    import torch
+
+    from perceptnet.models.lidar_branch import PointPillarsConfig, points_to_pillars
+
+    cfg = PointPillarsConfig(pc_range=(0.0, 0.0, -3.0, 1.6, 1.6, 1.0), voxel_size=(0.16, 0.16, 4.0),
+                             max_points_per_pillar=4, max_pillars=3)
+    nx = cfg.grid_size[0]
+    cells = [(0, 9), (1, 2), (2, 2), (3, 7), (4, 4), (5, 1), (6, 6), (7, 3)]      # (iy, ix), 8 pillars
+    counts = [2, 3, 3, 1, 3, 2, 3, 5]
+    pts = []
+    for (iy, ix), c in zip(cells, counts):
+        pts += [[(ix + 0.5) * 0.16, (iy + 0.5) * 0.16, 0.0, 1.0]] * c
+    vox, coords, num = points_to_pillars(torch.tensor(pts), cfg)
+    kept = sorted((int(n), int(iy) * nx + int(ix)) for n, (iy, ix) in zip(num, coords))
+    # 3 kept: the 5-point pillar (capped at 4), then two of the four 3-point ones: the lowest cells
+    assert kept == sorted([(4, 7 * nx + 3), (3, 1 * nx + 2), (3, 2 * nx + 2)])

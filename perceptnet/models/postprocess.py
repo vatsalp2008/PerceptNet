@@ -39,8 +39,9 @@ def bev_standup_boxes(boxes: torch.Tensor) -> torch.Tensor:
 
 def _rotated_nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torch.Tensor:
     """Greedy rotated-BEV NMS. All candidate pairs' exact IoUs come from one batched
-    clipping call on the boxes' device; only the cheap greedy sweep runs in NumPy."""
-    order = torch.argsort(scores, descending=True)
+    clipping call on the boxes' device; only the cheap greedy sweep runs in NumPy. Equal scores
+    keep their input order (a stable sort), so the result is the same on every device."""
+    order = torch.sort(scores, descending=True, stable=True).indices
     iou = pairwise_bev_iou(boxes[order].detach())
     suppress = (iou > iou_threshold).cpu().numpy()
     removed = np.zeros(len(order), dtype=bool)
@@ -69,8 +70,8 @@ def nms_bev(
         for c in torch.unique(labels):
             idx = torch.nonzero(labels == c, as_tuple=True)[0]
             kept.append(idx[_rotated_nms(boxes[idx], scores[idx], iou_threshold)])
-        keep = torch.cat(kept)
-        return keep[torch.argsort(scores[keep], descending=True)]
+        keep = torch.sort(torch.cat(kept)).values                     # input order, then by score
+        return keep[torch.sort(scores[keep], descending=True, stable=True).indices]
 
     from torchvision.ops import batched_nms, nms
 
@@ -108,9 +109,10 @@ def decode_detections(
     with stage("decode"):
         scores_all = torch.sigmoid(cls_preds)
         scores, labels = scores_all.max(dim=1)
-        idx = torch.nonzero(scores >= score_threshold, as_tuple=True)[0]
-        if len(idx) > nms_pre:
-            idx = idx[torch.topk(scores[idx], nms_pre).indices]
+        idx = torch.nonzero(scores >= score_threshold, as_tuple=True)[0]           # in anchor order
+        # best first, equal scores in anchor order (a stable sort of anchor-ordered candidates):
+        # the same candidates on every device, as the TensorRT plugins must produce (ADR-010)
+        idx = idx[torch.sort(scores[idx], descending=True, stable=True).indices[:nms_pre]]
 
         boxes = decode_box_predictions(box_preds[idx], anchors[idx])
         if dir_preds is not None:

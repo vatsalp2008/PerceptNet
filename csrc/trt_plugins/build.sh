@@ -30,5 +30,5 @@ GENCODE=""
 for sm in 75 80 86 89 90; do GENCODE+=" -gencode arch=compute_$sm,code=sm_$sm"; done
 GENCODE+=" -gencode arch=compute_90,code=compute_90"
 nvcc -O3 -std=c++17 -shared -Xcompiler -fPIC,-fvisibility=hidden,-Wno-deprecated-declarations -cudart static $GENCODE -I"$INC" \
-    -o "$OUT/libperceptnet_trt_plugins.so" csrc/trt_plugins/perceptnet_plugins.cu
+    -o "$OUT/libperceptnet_trt_plugins.so" csrc/trt_plugins/*.cu
 echo "built $OUT/libperceptnet_trt_plugins.so ($(nvcc --version | grep -o 'release [0-9.]*'), TensorRT $TRT_TAG headers)"

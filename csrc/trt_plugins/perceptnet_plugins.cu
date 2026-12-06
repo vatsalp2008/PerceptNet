@@ -5,9 +5,11 @@
 // getCreators(), which lists the plugin creators, and setLoggerFinder(). Plugins implement the
 // IPluginV3 interfaces (IPluginV3OneCore / Build / Runtime) of TensorRT 10 and later.
 //
-// P3.0 feasibility spike: one trivial plugin, perceptnet::Scale (y = scale * x, FP32 or FP16),
-// to prove the toolchain end to end: build, load in the venv and in the ROS image, build an
-// engine with the plugin, run it, capture execute_async_v3 in a CUDA graph.
+// Plugins: perceptnet::Scale (y = scale * x; the P3.0 toolchain spike), perceptnet::Pillarize
+// (points -> pillars, pillarize.cu) and perceptnet::PillarFeatureScatter (pillars -> BEV canvas,
+// pfn_scatter.cu).
+
+#include "pillarize.cuh"
 
 #include <NvInferRuntime.h>
 #include <cuda_fp16.h>
@@ -20,6 +22,8 @@ using namespace nvinfer1;
 
 namespace perceptnet
 {
+IPluginCreatorInterface* pillarFeatureScatterCreator(); // pfn_scatter.cu
+
 namespace
 {
 constexpr char const* kNamespace = "perceptnet";
@@ -215,7 +219,8 @@ private:
 extern "C" PERCEPTNET_EXPORT IPluginCreatorInterface* const* getCreators(int32_t& nbCreators)
 {
     static perceptnet::ScalePluginCreator sScale;
-    static IPluginCreatorInterface* const kCreators[] = {&sScale};
+    static perceptnet::PillarizePluginCreator sPillarize;
+    static IPluginCreatorInterface* const kCreators[] = {&sScale, &sPillarize, perceptnet::pillarFeatureScatterCreator()};
     nbCreators = static_cast<int32_t>(sizeof(kCreators) / sizeof(kCreators[0]));
     return kCreators;
 }

@@ -72,6 +72,8 @@ def main(argv=None):
     p.add_argument("--data-root", default=None)
     p.add_argument("--max-frames", type=int, default=None, help="evenly spaced subset of the split")
     p.add_argument("--save-dir", default=None, help="write KITTI-format result files here")
+    p.add_argument("--save-annos", default=None,
+                   help="pickle the per-frame annotations here (for scripts/compare_arms.py's bootstrap)")
     p.add_argument("--out", default=None, help="results JSON (default outputs/eval/<name>.json)")
     p.add_argument("--interpolation", default=None, choices=["official", "exact"])
     p.add_argument("--score-fusion", default=None, choices=["geometric", "head", "first_stage"],
@@ -128,12 +130,13 @@ def main(argv=None):
     interpolation = args.interpolation or ("exact" if len(dataset) < 100 else "official")
     print(f"evaluating {modalities} on {len(dataset)} frames ({interpolation} interpolation)")
 
-    all_results, timings = {}, {}
+    all_results, timings, annos = {}, {}, {}
     for mod in modalities:
         save = Path(args.save_dir) / mod if args.save_dir else None
+        annos[mod] = {}
         res, timing = evaluate_model(predict_fn(model, mod, device), dataset, classes,
                                      min_overlaps=min_overlaps, interpolation=interpolation, save_dir=save,
-                                     num_workers=0 if args.smoke else args.workers)
+                                     num_workers=0 if args.smoke else args.workers, annos_out=annos[mod])
         all_results[mod], timings[mod] = res, timing
         print(f"\n=== {mod}  ({timing['mean_ms']:.1f} ms/frame)\n{format_kitti_results(res, 'R40')}")
         print(format_kitti_results(res, "R11"))
@@ -153,6 +156,13 @@ def main(argv=None):
                                "overrides": {"lidar": args.set, "fusion": args.set_fusion}},
                               indent=2))
     print(f"\nwrote {out}")
+    if args.save_annos:
+        import pickle
+
+        Path(args.save_annos).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.save_annos, "wb") as f:
+            pickle.dump({"frame_ids": list(dataset.frame_ids), "classes": classes, "modalities": annos}, f)
+        print(f"wrote {args.save_annos}")
 
 
 if __name__ == "__main__":

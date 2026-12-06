@@ -134,9 +134,12 @@ def predict_dataset(
 
 
 def evaluate_model(predict_fn, dataset, classes, metrics=("bev", "3d"), min_overlaps=None,
-                   interpolation: str = "official", **kwargs) -> Tuple[dict, dict]:
-    """Predict + KITTI-evaluate; returns ``(results, timing)``."""
+                   interpolation: str = "official", annos_out: Optional[dict] = None, **kwargs) -> Tuple[dict, dict]:
+    """Predict + KITTI-evaluate; returns ``(results, timing)``. ``annos_out``: a dict that receives
+    the per-frame ``gt`` and ``dt`` annotations (for the bootstrap, perceptnet/evaluation/bootstrap.py)."""
     gt, dt, timing = predict_dataset(predict_fn, dataset, classes, **kwargs)
+    if annos_out is not None:
+        annos_out.update({"gt": gt, "dt": dt})
     return kitti_eval(gt, dt, classes=classes, metrics=metrics, min_overlaps=min_overlaps,
                       interpolation=interpolation), timing
 

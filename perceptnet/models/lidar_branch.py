@@ -28,6 +28,13 @@ from torch import nn
 from perceptnet.profiling import stage
 
 
+def float32_reciprocal(value: float) -> float:
+    """``1 / value`` rounded as float32 arithmetic rounds it (exact as a Python float)."""
+    import numpy as np
+
+    return float(np.float32(1.0) / np.float32(value))
+
+
 @dataclass
 class PointPillarsConfig:
     num_point_features: int = 4                       # x, y, z, intensity
@@ -127,8 +134,10 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
             torch.zeros((0,), dtype=torch.long, device=dev),
         )
 
-    ix = ((pts[:, 0] - x0) / vx).floor().long().clamp(0, nx - 1)
-    iy = ((pts[:, 1] - y0) / vy).floor().long().clamp(0, ny - 1)
+    # multiply by the float32 reciprocal, written out: what PyTorch does on CUDA for a division by
+    # a Python number, so CPU, CUDA and the TensorRT plugin assign boundary points alike (ADR-010)
+    ix = ((pts[:, 0] - x0) * float32_reciprocal(vx)).floor().long().clamp(0, nx - 1)
+    iy = ((pts[:, 1] - y0) * float32_reciprocal(vy)).floor().long().clamp(0, ny - 1)
     keys = iy * nx + ix
 
     unique_keys, inverse, counts = torch.unique(keys, return_inverse=True, return_counts=True)
@@ -149,10 +158,12 @@ def points_to_pillars(points: torch.Tensor, cfg: PointPillarsConfig):
     num_points = counts.clamp(max=cfg.max_points_per_pillar)
     coords = torch.stack([unique_keys // nx, unique_keys % nx], dim=1)  # (iy, ix)
 
-    # cap the number of pillars (keep the densest)
+    # cap the number of pillars: the densest, equal counts by cell index (unique keys, so the same
+    # pillars on every device, as the TensorRT plugin must pick them; ADR-010)
     if P > cfg.max_pillars:
-        topk = torch.topk(num_points, cfg.max_pillars).indices
-        voxels, coords, num_points = voxels[topk], coords[topk], num_points[topk]
+        key = (cfg.max_points_per_pillar - num_points) * (nx * ny) + unique_keys
+        top = torch.argsort(key)[: cfg.max_pillars]
+        voxels, coords, num_points = voxels[top], coords[top], num_points[top]
     return voxels, coords, num_points
 
 
