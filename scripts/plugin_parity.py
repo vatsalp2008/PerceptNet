@@ -4,6 +4,7 @@
     python scripts/plugin_parity.py pillarize [--tracking-root /path/to/kitti_tracking --seq 0015]
     python scripts/plugin_parity.py pfn_scatter --checkpoint checkpoints/pointpillars/pointpillars.pth [...]
     python scripts/plugin_parity.py postprocess --checkpoint ... [--tracking-root ...] [--kitti-root ... --split val]
+    python scripts/plugin_parity.py e2e --checkpoint ... --tracking-root ... [--precisions fp32 fp16]
 
 For each case, the plugin runs inside a TensorRT engine and every output is compared exactly
 with perceptnet/optimization/plugin_reference.py. Pillarize cases are synthetic clouds
@@ -11,7 +12,10 @@ with perceptnet/optimization/plugin_reference.py. Pillarize cases are synthetic 
 range, and real KITTI scans at the spec's settings. Postprocess (AnchorTopK -> RotatedNMSGather)
 cases are synthetic head maps (ties at the candidate cut, few or no candidates, heavy overlap,
 non-finite values) and the trained model's maps on KITTI scans, also compared with the model's
-own decode. Exits 1 on any mismatch; prints the plugins' time per call.
+own decode. The end-to-end engine (e2e, plan P3.4) must give bitwise identical outputs on every
+run, padded as specified, without a host synchronization; its detections are compared with the
+PyTorch model's (its accuracy is judged on AP by scripts/benchmark.py). Exits 1 on any mismatch;
+prints the plugins' time per call.
 """
 
 from __future__ import annotations
@@ -399,6 +403,112 @@ def time_reference_decode(maps, anchors, cfg, post) -> float:
     return 1e3 * (time.perf_counter() - t)
 
 
+def match_detections(a: dict, b: dict, radius: float = 0.1):
+    """Pairs (i, j) of a's and b's detections with the same label and centers within ``radius``,
+    greedily by distance."""
+    import torch
+
+    if len(a["boxes"]) == 0 or len(b["boxes"]) == 0:
+        return []
+    d = torch.cdist(a["boxes"][:, :3].double(), b["boxes"][:, :3].double())
+    d[a["labels"][:, None] != b["labels"][None, :]] = float("inf")
+    pairs, used_a, used_b = [], set(), set()
+    for k in torch.argsort(d.flatten()).tolist():
+        i, j = divmod(k, d.shape[1])
+        if d[i, j] > radius:
+            break
+        if i not in used_a and j not in used_b:
+            pairs.append((i, j))
+            used_a.add(i)
+            used_b.add(j)
+    return pairs
+
+
+def run_e2e(args, spec) -> bool:
+    """The end-to-end engine against itself (bitwise reproducible, padded as specified, no host
+    synchronization) and against the PyTorch model (how close its detections are)."""
+    import numpy as np
+    import torch
+    import yaml
+
+    from perceptnet import profiling
+    from perceptnet.models.builder import build_lidar
+    from perceptnet.models.perceptnet import PerceptNet
+    from perceptnet.optimization.e2e_engine import build_e2e_engine
+    from perceptnet.optimization.trt_runtime import TRTLidarE2E
+
+    lcfg = yaml.safe_load((REPO / "configs" / "kitti_pointpillars.yaml").read_text())
+    post = lcfg["postprocess"]
+    model = build_lidar(lcfg, args.checkpoint, "cuda").eval()
+    net = PerceptNet.from_config(model, post)
+    scans = []
+    if args.tracking_root:
+        from perceptnet.data.kitti_tracking import KittiTrackingSequence
+
+        seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=True)
+        scans += [(f"KITTI {args.seq}/{f:06d}", seq.points(f)) for f in seq.frames if seq.has_points(f)][: args.frames]
+    if args.kitti_root:
+        from perceptnet.data.kitti_dataset import KITTIDataset, read_split
+
+        data = KITTIDataset(args.kitti_root, "training", frame_ids=read_split(args.split), load_image=False)
+        scans += [(f"KITTI {args.split} {fid}", data.get_points(fid)) for fid in data.frame_ids]
+    scans += [("empty scan", np.zeros((0, 4), np.float32))]
+    D = int(post["max_detections"])
+    ok = True
+    for precision in args.precisions:
+        runner = TRTLidarE2E(build_e2e_engine(model, post, precision, args.engine_dir, rebuild=args.rebuild))
+        bad, syncs, counts, matched, total, score_diff, box_diff, feat_diff = [], 0, 0, 0, 0, [], [], []
+        sync_sites = {}
+        for label, points in scans:
+            pts = torch.from_numpy(np.ascontiguousarray(points)).cuda()
+            first = {k: v.clone() for k, v in runner(pts).items()}
+            with profiling.count_syncs() as counted:
+                second = runner(pts)
+            torch.cuda.synchronize()
+            syncs += counted["n"]
+            for site, k in counted["where"].items():
+                sync_sites[f"{site} ({label})"] = sync_sites.get(f"{site} ({label})", 0) + k
+            n = int(second["n_detections"][0])
+            padded = (0 <= n <= D and not second["boxes"][n:].any() and not second["scores"][n:].any()
+                      and bool((second["labels"][n:] == -1).all()) and not second["features"][n:].any())
+            if not (all(torch.equal(first[k], second[k]) for k in first) and padded):
+                bad.append(label)
+            with torch.no_grad():
+                ref = net.propose(pts)
+            got = {"boxes": second["boxes"][:n], "labels": second["labels"][:n].long()}
+            pairs = match_detections(got, ref)
+            counts += n == len(ref["boxes"])
+            matched += len(pairs)
+            total += max(n, len(ref["boxes"]))
+            for i, j in pairs:
+                score_diff.append(abs(float(second["scores"][i] - ref["scores"][j])))
+                box_diff.append(float((second["boxes"][i] - ref["boxes"][j]).abs().max()))
+                feat_diff.append(float((second["features"][i] - ref["features"][j]).abs().max()))
+        q = lambda v: f"{np.percentile(v, 99):.2e}" if v else "-"  # noqa: E731
+        print(f"e2e {precision}: {len(scans) - len(bad)} of {len(scans)} scans reproducible and padded as specified; "
+              f"{syncs} host synchronizations in {len(scans)} engine calls")
+        print(f"  vs the PyTorch model: detection counts equal on {counts} of {len(scans)} scans, {matched} of {total} "
+              f"detections matched (same class, centers within 0.1 m); p99 |score diff| {q(score_diff)}, "
+              f"|box diff| {q(box_diff)}, |feature diff| {q(feat_diff)}")
+        if bad:
+            print(f"  not reproducible or badly padded: {', '.join(bad[:10])}")
+        if sync_sites:
+            print(f"  host synchronizations at: {sync_sites}")
+        ok &= not bad and syncs == 0
+        label, points = scans[0]
+        pts = torch.from_numpy(np.ascontiguousarray(points)).cuda()
+        for _ in range(20):
+            runner(pts)
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        for _ in range(200):
+            runner(pts)
+        torch.cuda.synchronize()
+        print(f"  {label}: {1e3 * (time.perf_counter() - t) / 200:.3f} ms per scan, points to detections "
+              f"(CUDA graph, back to back)")
+    return ok
+
+
 def main(argv=None) -> int:
     import numpy as np
     import tensorrt as trt
@@ -410,7 +520,7 @@ def main(argv=None) -> int:
     from perceptnet.training import build_pointpillars_config
 
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("plugin", choices=["pillarize", "pfn_scatter", "postprocess"])
+    p.add_argument("plugin", choices=["pillarize", "pfn_scatter", "postprocess", "e2e"])
     p.add_argument("--checkpoint", default=str(REPO / "checkpoints" / "pointpillars" / "pointpillars.pth"),
                    help="pfn_scatter: weights whose pillar feature net is folded into the plugin; "
                         "postprocess: the model whose head maps are decoded")
@@ -421,6 +531,10 @@ def main(argv=None) -> int:
                    help="pillarize, postprocess: also check every frame of --split of the KITTI object set "
                         "(an equality check)")
     p.add_argument("--split", default="val")
+    p.add_argument("--precisions", nargs="+", default=["fp32", "fp16"], choices=["fp32", "fp16"],
+                   help="e2e: the engines to check")
+    p.add_argument("--engine-dir", default=str(REPO / "outputs" / "trt"), help="e2e: where the engines are built")
+    p.add_argument("--rebuild", action="store_true", help="e2e: rebuild the engines")
     args = p.parse_args(argv)
     load_plugins()
     logger = trt.Logger(trt.Logger.WARNING)
@@ -429,6 +543,10 @@ def main(argv=None) -> int:
                                max_points_per_pillar=8, max_pillars=60)
     rng = np.random.default_rng(0)
     ok = True
+    if args.plugin == "e2e":
+        ok = run_e2e(args, spec)
+        print("parity: PASS" if ok else "parity: FAIL")
+        return 0 if ok else 1
     if args.plugin == "postprocess":
         ok = run_postprocess(args, trt, logger, spec)
         print("parity: PASS" if ok else "parity: FAIL")

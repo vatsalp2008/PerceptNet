@@ -16,6 +16,18 @@ released weights are listed with the release that ships them.
     0.12–0.14 ms for post-processing. The PyTorch path spends about 3.5 and 4.7 ms on the same
     work.
   - `scripts/plugin_parity.py` checks them against `perceptnet/optimization/plugin_reference.py`.
+- **End-to-end LiDAR engine** ([ADR-010](docs/ADR-010-trt-plugins.md)): one TensorRT engine runs the
+  whole LiDAR stage, from points to detections and the fusion head's BEV features
+  (`perceptnet/optimization/e2e_engine.py`, `TRTLidarE2E`, `PerceptNet.use_lidar_engine`).
+  - On an RTX A5000 the stage takes 2.05 ms (2.13 ms p99), against 10.0 ms with the dense FP16
+    engine, and synchronizes with the host once.
+  - KITTI val AP stays within 0.11 of PyTorch FP32 on every class.
+  - `make engines` builds it when the plugin library exists; the ROS node and
+    `scripts/benchmark.py` (`trt-e2e-*` backends) recognize it by its sidecar.
+- **Batched tracker:** `Tracker(backend="batched")` gives the same tracks with each frame's work on
+  arrays (`perceptnet/tracking/batched.py`, `scripts/track.py --tracker-backend`). It stays opt-in
+  until it is checked on every KITTI tracking sequence.
+- **Mixed-precision INT8:** `scripts/benchmark.py --int8-keep-fp16` keeps more layers in FP16.
 - **Per-class fusion policies:** `class_policy` in `configs/fusion.yaml`, chosen on dev with
   `scripts/cache_fusion_outputs.py` and `scripts/select_fusion_policy.py`.
 - **Comparing runs:** a paired drive-level bootstrap of two arms' dev results
@@ -32,6 +44,8 @@ released weights are listed with the release that ships them.
   - a warm-up through the whole scan path.
 
   Each change was verified to leave the tracks bit-identical.
+- **Fusion stage on the GPU:** boxes are projected into the image where they are
+  (`boxes_lidar_to_image_rois_torch`), so the fusion stage no longer copies them to the host.
 - **Deterministic reference.** Stable sorts in decoding and NMS, pillar-cap ties broken by cell,
   and explicit float32 reciprocals where PyTorch's CPU and CUDA kernels divided differently. The
   GPU outputs, and so every published number, are unchanged.
@@ -44,6 +58,8 @@ released weights are listed with the release that ships them.
   goldens are re-recorded. The release check still reproduces the published val AP exactly.
 - **User names in val-use records.** A data root directly in the user's directory
   (`/scratch/<user>/kitti`) was recorded with the user name. It is now replaced with `<user>`.
+- **Sync counting.** `profiling.count_syncs` counted PyTorch's one-time notice that sync debugging
+  is a prototype as a synchronization.
 
 ## [1.0.0] — 2026-12-05
 

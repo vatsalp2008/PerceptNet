@@ -26,6 +26,10 @@ each is off by default:
 * **min_hits:** a track is reported only once it has this many hits.
 
 Box format everywhere is the canonical ``[x, y, z, dx, dy, dz, heading]``.
+
+Two implementations give the same tracks: ``Tracker(backend="reference")``, one Python object and
+Kalman filter per track, and ``backend="batched"`` (:class:`BatchedTracker`, plan P5), which keeps
+all tracks in arrays (:mod:`perceptnet.tracking.batched`).
 """
 
 from __future__ import annotations
@@ -39,6 +43,9 @@ import numpy as np
 from perceptnet.geometry.iou import iou_3d
 from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
+
+BACKENDS = ("reference", "batched")
+DEFAULT_BACKEND = "reference"
 
 
 @dataclass
@@ -157,21 +164,28 @@ class Tracker:
         id_source: optional iterator of track ids, shared by several trackers (one per
             class) so ids stay unique across them.
         config: a :class:`TrackerConfig`; when given it replaces the three settings above.
+        backend: ``"reference"`` or ``"batched"`` (:class:`BatchedTracker`: the same tracks, with
+            the per-frame work on arrays); default :data:`DEFAULT_BACKEND`.
     """
 
+    def __new__(cls, *args, backend: Optional[str] = None, **kwargs):
+        backend = backend or DEFAULT_BACKEND
+        if backend not in BACKENDS:
+            raise ValueError(f"tracker backend must be one of {BACKENDS}, got {backend!r}")
+        return super().__new__(BatchedTracker if cls is Tracker and backend == "batched" else cls)
+
     def __init__(self, iou_threshold: float = 0.1, max_age: int = 3, min_hits: int = 1,
-                 id_source: Optional[Iterator[int]] = None, config: Optional[TrackerConfig] = None):
+                 id_source: Optional[Iterator[int]] = None, config: Optional[TrackerConfig] = None,
+                 backend: Optional[str] = None):
         self.config = config or TrackerConfig(iou_threshold=iou_threshold, max_age=max_age, min_hits=min_hits)
         self.iou_threshold = self.config.iou_threshold
         self.max_age = self.config.max_age
         self.min_hits = self.config.min_hits
-        self.tracks: List[Track] = []
-        self._next_id = 0
         self._id_source = id_source          # e.g. one itertools.count() shared by per-class trackers
-        self.frame_count = 0
+        self.reset()
 
     def reset(self) -> None:
-        self.tracks = []
+        self.tracks: List[Track] = []
         self._next_id = 0
         self.frame_count = 0
 
@@ -260,6 +274,119 @@ class Tracker:
     @property
     def active_ids(self) -> List[int]:
         return [t.id for t in self.tracks]
+
+
+class BatchedTracker(Tracker):
+    """:class:`Tracker` with each frame's work on arrays (plan P5): one Kalman bank for all tracks
+    (:class:`~perceptnet.tracking.batched.KalmanBank`) and the IoU of all detection-track pairs at
+    once (:func:`~perceptnet.tracking.batched.iou_3d_batched`). Every step, and the order of the
+    tracks, is the reference's, so it reports the same tracks."""
+
+    def reset(self) -> None:
+        from perceptnet.tracking.batched import KalmanBank
+
+        cfg = self.config
+        self._bank = KalmanBank(p0=cfg.p0, q=cfg.q, r=cfg.r)
+        self._ids = np.zeros(0, dtype=np.int64)
+        self._labels = np.zeros(0, dtype=np.int64)
+        self._scores = np.zeros(0)
+        self._age = np.zeros(0, dtype=np.int64)
+        self._hits = np.zeros(0, dtype=np.int64)
+        self._tsu = np.zeros(0, dtype=np.int64)        # frames since the last update
+        self._next_id = 0
+        self.frame_count = 0
+
+    @property
+    def tracks(self) -> List[TrackState]:
+        """Snapshots of the live tracks, in order (the reference holds Track objects)."""
+        return [self._state(t) for t in range(len(self._ids))]
+
+    @property
+    def active_ids(self) -> List[int]:
+        return [int(i) for i in self._ids]
+
+    def _state(self, t: int, score: Optional[float] = None) -> TrackState:
+        return TrackState(id=int(self._ids[t]), box=self._bank.x[t, :7].copy(), velocity=self._bank.x[t, 7:10].copy(),
+                          score=float(self._scores[t]) if score is None else float(score), label=int(self._labels[t]),
+                          age=int(self._age[t]), hits=int(self._hits[t]), time_since_update=int(self._tsu[t]))
+
+    def update(
+        self,
+        boxes: np.ndarray,
+        scores: Optional[np.ndarray] = None,
+        labels: Optional[np.ndarray] = None,
+        ego_transform: Optional[np.ndarray] = None,
+    ) -> List[TrackState]:
+        from perceptnet.tracking.batched import iou_3d_batched
+
+        self.frame_count += 1
+        boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 7)
+        n = len(boxes)
+        scores = np.ones(n) if scores is None else np.asarray(scores, dtype=np.float64).reshape(n)
+        labels = np.zeros(n, dtype=int) if labels is None else np.asarray(labels).reshape(n).astype(int)
+
+        # 0. ego-motion compensation, 1. predict
+        if ego_transform is not None:
+            self._bank.transform(ego_transform)
+        predicted = self._bank.predict()
+        self._age += 1
+        self._tsu += 1
+
+        # 2. associate, as the reference does
+        cfg = self.config
+        iou = iou_3d_batched(boxes, predicted) if n and len(predicted) else np.zeros((n, len(predicted)))
+        if cfg.score_high is None:
+            matches, unmatched_det, _ = associate(iou, self.iou_threshold)
+        else:
+            high = np.nonzero(scores >= cfg.score_high)[0]
+            low = np.nonzero(scores < cfg.score_high)[0]
+            m1, u1, ut = associate(iou[high], self.iou_threshold)
+            matches = [(int(high[d]), t) for d, t in m1]
+            m2, _, _ = associate(iou[low][:, ut], self.iou_threshold)
+            matches += [(int(low[d]), ut[t]) for d, t in m2]
+            unmatched_det = [int(high[d]) for d in u1]
+
+        # 3a. update matched
+        if matches:
+            det = np.array([d for d, _ in matches], dtype=np.intp)
+            trk = np.array([t for _, t in matches], dtype=np.intp)
+            self._bank.update(trk, boxes[det])
+            self._hits[trk] += 1
+            self._tsu[trk] = 0
+            self._scores[trk] = scores[det]
+            self._labels[trk] = labels[det]
+
+        # 3b. spawn tracks for unmatched detections, in order
+        if unmatched_det:
+            new = np.array(unmatched_det, dtype=np.intp)
+            self._bank.add(boxes[new])
+            self._ids = np.concatenate([self._ids, [self._new_id() for _ in unmatched_det]]).astype(np.int64)
+            self._labels = np.concatenate([self._labels, labels[new]]).astype(np.int64)
+            self._scores = np.concatenate([self._scores, scores[new]])
+            ones = np.ones(len(new), dtype=np.int64)
+            self._age = np.concatenate([self._age, ones])
+            self._hits = np.concatenate([self._hits, ones])
+            self._tsu = np.concatenate([self._tsu, np.zeros(len(new), dtype=np.int64)])
+
+        # 3c. cull stale tracks
+        keep = self._tsu <= self.max_age
+        if not keep.all():
+            self._bank.keep(keep)
+            self._ids, self._labels, self._scores = self._ids[keep], self._labels[keep], self._scores[keep]
+            self._age, self._hits, self._tsu = self._age[keep], self._hits[keep], self._tsu[keep]
+
+        # 4. report
+        reported: List[TrackState] = []
+        warming = self.frame_count <= self.min_hits
+        for t in range(len(self._ids)):
+            if not (self._hits[t] >= self.min_hits or warming):
+                continue
+            since = int(self._tsu[t])
+            if since == 0:
+                reported.append(self._state(t))
+            elif since <= cfg.coast_frames:
+                reported.append(self._state(t, float(self._scores[t]) * cfg.coast_decay ** since))
+        return reported
 
 
 def count_id_switches(gt_id_per_frame: List[Dict[int, int]]) -> int:

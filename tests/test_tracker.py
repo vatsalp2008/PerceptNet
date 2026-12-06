@@ -5,7 +5,7 @@ import pytest
 
 from perceptnet.tracking.hungarian import associate
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
-from perceptnet.tracking.tracker import Tracker, count_id_switches
+from perceptnet.tracking.tracker import Tracker, TrackerConfig, count_id_switches
 
 
 def make_box(x, y=0.0, z=0.0, dx=4.0, dy=2.0, dz=1.5, heading=0.0):
@@ -175,3 +175,68 @@ def test_profiles_load_with_per_class_overrides(tmp_path):
         TrackerConfig.from_dict({"gate": 0.2})
     spec = load_tracking_profile("configs/tracking.yaml", "spec", ("Car",))["Car"]
     assert spec == TrackerConfig()                                        # the committed spec profile
+
+
+# --------------------------------------------------------------------------- #
+# The batched backend (plan P5) reports the reference's tracks
+# --------------------------------------------------------------------------- #
+def _sequence(seed=0, frames=60, objects=12):
+    """Moving boxes with misses, births and deaths, heading flips by pi, mixed scores and labels."""
+    rng = np.random.default_rng(seed)
+    pos = np.c_[rng.uniform(5, 40, objects), rng.uniform(-15, 15, objects), rng.uniform(-1.5, -0.5, objects)]
+    vel = np.c_[rng.normal(0, 0.4, objects), rng.normal(0, 0.2, objects), np.zeros(objects)]
+    size = np.c_[rng.uniform(0.6, 4.5, objects), rng.uniform(0.6, 1.9, objects), rng.uniform(1.4, 1.8, objects)]
+    yaw = rng.uniform(-np.pi, np.pi, objects)
+    alive = (rng.integers(0, frames // 2, objects), rng.integers(frames // 2, frames, objects))
+    out = []
+    for f in range(frames):
+        pos = pos + vel
+        seen = (alive[0] <= f) & (f < alive[1]) & (rng.random(objects) > 0.15)
+        heading = yaw + rng.normal(0, 0.05, objects) + np.where(rng.random(objects) < 0.1, np.pi, 0.0)
+        boxes = np.c_[pos + rng.normal(0, 0.08, (objects, 3)), size, heading][seen]
+        out.append((boxes, rng.uniform(0.2, 0.99, len(boxes)), rng.integers(0, 3, len(boxes))))
+    return out
+
+
+def _ego(f):
+    a = 0.01 * np.sin(f / 5.0)
+    T = np.eye(4)
+    T[:3, :3] = [[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]
+    T[:3, 3] = [-0.8, 0.05 * np.cos(f / 7.0), 0.0]
+    return T
+
+
+@pytest.mark.parametrize("ego", [False, True])
+@pytest.mark.parametrize("config", [
+    TrackerConfig(),
+    TrackerConfig(min_hits=2, coast_frames=2, coast_decay=0.6, score_high=0.5, max_age=4,
+                  p0=[5.0] * 7 + [500.0] * 3, q=[0.5] * 7 + [0.02] * 3, r=[0.4] * 7),
+])
+def test_batched_tracker_reports_the_reference_tracks(config, ego):
+    ref = Tracker(config=config, backend="reference")
+    fast = Tracker(config=config, backend="batched")
+    assert type(fast).__name__ == "BatchedTracker" and type(ref) is Tracker
+    for f, (boxes, scores, labels) in enumerate(_sequence(seed=int(ego))):
+        T = _ego(f) if ego and f else None
+        a = ref.update(boxes, scores, labels, ego_transform=T)
+        b = fast.update(boxes, scores, labels, ego_transform=T)
+        assert [(s.id, s.label, s.score, s.age, s.hits, s.time_since_update) for s in a] == \
+               [(s.id, s.label, s.score, s.age, s.hits, s.time_since_update) for s in b], f"frame {f}"
+        for sa, sb in zip(a, b):
+            assert np.array_equal(sa.box, sb.box) and np.array_equal(sa.velocity, sb.velocity), f"frame {f}"
+        assert ref.active_ids == fast.active_ids
+    assert len(fast.tracks) == len(ref.tracks)
+
+
+def test_batched_iou_matches_the_reference():
+    from perceptnet.geometry.iou import iou_3d
+    from perceptnet.tracking.batched import iou_3d_batched
+
+    rng = np.random.default_rng(3)
+    a = np.c_[rng.uniform(0, 8, (60, 3)), rng.uniform(0.5, 4, (60, 3)), rng.uniform(-np.pi, np.pi, 60)]
+    b = np.r_[a[:20] + rng.normal(0, 0.3, (20, 7)), a[20:25],                     # near, and identical
+              np.c_[rng.uniform(0, 8, (25, 3)), rng.uniform(0.5, 4, (25, 3)), rng.uniform(-np.pi, np.pi, 25)]]
+    want, got = iou_3d(a, b), iou_3d_batched(a, b)
+    assert np.allclose(got, want, rtol=0, atol=1e-12) and np.array_equal(got > 0, want > 0)
+    assert (want > 0).sum() > 50 and np.allclose(np.diag(got[20:25, 20:25]), 1.0)
+    assert iou_3d_batched(np.zeros((0, 7)), b).shape == (0, len(b))

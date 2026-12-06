@@ -164,7 +164,9 @@ def count_syncs():
             yield result
         finally:
             torch.cuda.set_sync_debug_mode(previous)
-    syncs = [w for w in caught if "synchroniz" in str(w.message)]
+    # PyTorch's own text for a synchronizing operation; enabling the mode also warns, once per
+    # process, that it is "a prototype feature [...] synchronizing operations", which is no sync
+    syncs = [w for w in caught if "called a synchronizing CUDA operation" in str(w.message)]
     result["n"] = len(syncs)
     result["where"] = Counter(f"{Path(w.filename).name}:{w.lineno}" for w in syncs)
 

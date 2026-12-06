@@ -1,7 +1,10 @@
-"""Run a serialized TensorRT engine as the PointPillars dense backend.
+"""Run serialized TensorRT engines: the PointPillars dense backend, or the whole LiDAR stage.
 
     runner = TRTBackboneHead("outputs/trt/pointpillars_fp16.trt")
     model.dense_backend = runner           # model.forward now runs backbone+head in TensorRT
+
+    net.use_lidar_engine(TRTLidarE2E("outputs/trt/pointpillars_e2e_fp16.trt"))
+                                           # points -> detections in one engine (TRTLidarE2E, below)
 
 Inputs and outputs are CUDA ``torch`` tensors (no host copies, no pycuda). The engine
 runs on its own CUDA stream (TensorRT adds synchronizations on the legacy default
@@ -74,3 +77,85 @@ class TRTBackboneHead:
         current.wait_stream(self.stream)                  # outputs are complete before PyTorch reads them
         # outputs are reused buffers: hand out views the caller may keep until the next call
         return {k: v.float() for k, v in result.items()}
+
+
+class TRTLidarE2E:
+    """Callable ``points (N, 4) -> padded detections``: the end-to-end LiDAR engine (plan P3.4,
+    :mod:`perceptnet.optimization.e2e_engine`).
+
+    Points are copied into a fixed device buffer and the engine runs on its own stream, replayed
+    from a CUDA graph captured after the first call (``cuda_graph=True``). The outputs are fixed
+    buffers too: the returned tensors (``boxes``, ``scores``, ``labels``, ``class_probs``,
+    ``features``, ``n_detections``) stay valid until the next call, rows past ``n_detections``
+    being padding. Nothing here waits for the GPU; reading ``n_detections`` on the host does.
+    """
+
+    def __init__(self, engine_path, device: str = "cuda", cuda_graph: bool = True):
+        _require_trt()
+        import tensorrt as trt
+
+        from perceptnet.optimization.e2e_engine import INPUTS, OUTPUTS, read_meta
+        from perceptnet.optimization.plugins import load_plugins
+
+        load_plugins()                                    # before deserializing: the engine holds plugin layers
+        self.device = torch.device(device)
+        self.meta = read_meta(engine_path) or {}
+        self.logger = trt.Logger(trt.Logger.WARNING)
+        self.runtime = trt.Runtime(self.logger)
+        self.engine = self.runtime.deserialize_cuda_engine(Path(engine_path).read_bytes())
+        if self.engine is None:
+            raise RuntimeError(f"could not deserialize TensorRT engine {engine_path}")
+        names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
+        if sorted(names) != sorted(INPUTS + OUTPUTS):
+            raise ValueError(f"{engine_path} is not an end-to-end LiDAR engine (tensors {names})")
+        self.context = self.engine.create_execution_context()
+        self.buffers: Dict[str, torch.Tensor] = {}
+        for name in names:
+            shape = tuple(self.engine.get_tensor_shape(name))
+            self.buffers[name] = torch.zeros(shape, dtype=_torch_dtype(self.engine.get_tensor_dtype(name)),
+                                             device=self.device)
+            self.context.set_tensor_address(name, int(self.buffers[name].data_ptr()))
+        self.outputs = OUTPUTS
+        self.capacity = int(self.buffers["points"].shape[0])
+        self.stream = torch.cuda.Stream(device=self.device)
+        self.cuda_graph = cuda_graph
+        self._graph = None
+
+    def __call__(self, points) -> dict:
+        points = torch.as_tensor(points, dtype=torch.float32)
+        n = int(points.shape[0])
+        if n > self.capacity:
+            raise ValueError(f"{n} points exceed the engine's capacity of {self.capacity}")
+        current = torch.cuda.current_stream(self.device)
+        self.stream.wait_stream(current)                  # the points are complete
+        with torch.cuda.stream(self.stream):
+            if n:
+                self.buffers["points"][:n].copy_(points[:, :4], non_blocking=True)
+            self.buffers["n_points"].fill_(n)
+            if self._graph is not None:
+                self._graph.replay()
+            else:
+                if not self.context.execute_async_v3(self.stream.cuda_stream):
+                    raise RuntimeError("TensorRT execution failed")
+                if self.cuda_graph:                       # the first run initialized everything: capture
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=self.stream):
+                        self.context.execute_async_v3(self.stream.cuda_stream)
+                    self._graph = graph
+        if points.is_cuda:
+            points.record_stream(self.stream)             # keep the input alive until it is copied
+        current.wait_stream(self.stream)                  # outputs are complete before PyTorch reads them
+        return {name: self.buffers[name] for name in self.outputs}
+
+
+def attach_lidar_engine(net, engine_path, device: str = "cuda") -> str:
+    """Give PerceptNet ``net`` the LiDAR engine at ``engine_path``: an end-to-end engine (it has a
+    sidecar saying so) runs the whole LiDAR stage, a dense one the backbone and head. Returns
+    ``"e2e"`` or ``"dense"``."""
+    from perceptnet.optimization.e2e_engine import is_e2e_engine
+
+    if is_e2e_engine(engine_path):
+        net.use_lidar_engine(TRTLidarE2E(engine_path, device=device))
+        return "e2e"
+    net.lidar.dense_backend = TRTBackboneHead(engine_path, device=device)
+    return "dense"

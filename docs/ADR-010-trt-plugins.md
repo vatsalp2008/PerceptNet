@@ -1,8 +1,8 @@
 # ADR-010: Pre- and post-processing as TensorRT plugins
 
 **Status:** Accepted (December 2026). The feasibility spike passed. The pre- and
-post-processing plugins work and reproduce the reference exactly; the end-to-end engine is in
-progress.
+post-processing plugins reproduce the reference exactly, and one engine now runs the whole LiDAR
+stage, points to detections, in 2.1 ms on an RTX A5000.
 
 ## Context
 
@@ -170,6 +170,88 @@ and took 0.34 ms: candidates crowd around objects, so a few threads clipped doze
 - It handles up to 2,048 candidates: the sweep's warp holds one 64-bit word per lane.
 - Score thresholds must be positive.
 
+## The end-to-end engine (P3.4)
+
+`perceptnet/optimization/e2e_engine.py` builds one engine from points to detections. It takes the
+dense ONNX the dense-only engines are built from (FP32, half-precision FP16, or ModelOpt's INT8)
+and grafts the four plugin nodes around it. TensorRT's ONNX parser turns nodes it does not know
+into plugin layers from the registry, mapping their attributes to plugin fields.
+
+- **Inputs:** `points` (2^18 × 4) and `n_points`.
+- **Outputs:** boxes, scores, labels, class probabilities and the fusion head's 384-d BEV features,
+  padded to 100 rows, with `n_detections`.
+- **FP16 features:** in an FP16 network the gather reads the network's own FP16 BEV features, so the
+  engine never writes the 84 MB FP32 copy.
+- **Runtime:** `TRTLidarE2E` copies the points into a fixed buffer and runs the engine on its own
+  stream, from a CUDA graph after the first call. The only host synchronization is reading
+  `n_detections`.
+- **Use:** `PerceptNet.use_lidar_engine()`. The ROS node, the benchmark and `make engines` tell such
+  engines from dense ones by their JSON sidecar. The sidecar records the weights, plugin library,
+  post-processing, point capacity, graph format and TensorRT version; the engine is rebuilt when
+  any of them changes. The model refuses an engine built with other post-processing.
+
+Measured with `scripts/benchmark.py` on all 3,769 KITTI val frames, on an RTX A5000. The LiDAR
+stage is `predict(modality="lidar_only")` from points on the GPU to detections:
+
+| | PyTorch | TensorRT FP16, dense engine | TensorRT FP16, end-to-end engine |
+|---|---|---|---|
+| LiDAR stage p50 / p99 | 14.6 / 16.8 ms | 10.0 / 11.6 ms | **2.05 / 2.13 ms** |
+| Host synchronizations | about 11 | about 11 | 1 |
+| 3D AP Car / Ped / Cyc (Mod, R40) | 75.33 / 44.92 / 59.22 | 75.33 / 44.87 / 58.93 | 75.31 / 44.89 / 59.11 |
+| BEV AP Car / Ped / Cyc | 87.37 / 49.92 / 64.28 | 87.37 / 49.83 / 64.24 | 87.36 / 49.85 / 64.22 |
+
+`scripts/plugin_parity.py e2e` checks what accuracy numbers cannot show, on 40 tracking scans and
+an empty one:
+- every output is bitwise the same on every run;
+- rows past `n_detections` are padding;
+- no host synchronization happens inside the engine call.
+
+It also compares the detections with the PyTorch model's: 98% match class and center within
+0.1 m, with p99 differences of 0.009 in score and 3.4 cm in box.
+
+**Accuracy against the acceptance rule.** The rule asked for every class within 0.05 AP of
+today's FP16 path. One number misses it, upward: Cyclist 3D AP is 0.17 higher. Two more runs show
+why:
+
+| | PyTorch FP32 | TensorRT FP32, end-to-end | TensorRT FP16, dense, second build |
+|---|---|---|---|
+| 3D AP Car / Ped / Cyc | 75.33 / 44.92 / 59.22 | 75.34 / 44.88 / 59.23 | 75.33 / 44.87 / 58.93 |
+| BEV AP Car / Ped / Cyc | 87.37 / 49.92 / 64.28 | 87.37 / 49.94 / 64.33 | 87.37 / 49.83 / 64.24 |
+
+- **The plugins change nothing.** In FP32 the end-to-end engine is within 0.05 AP of PyTorch on
+  every class, 3D and BEV.
+- **The gap is FP16 rounding, not build noise.** An independent rebuild of the dense FP16 engine
+  gives the same AP to every digit. The end-to-end FP16 network differs in its input (the folded
+  pillar feature net is within 8.3e-5 of PyTorch's) and in the graph around it. Half precision
+  turns that into ±0.2 AP on the smallest class.
+- **It moves toward FP32.** The end-to-end FP16 engine is within 0.11 of FP32 on every class; the
+  dense FP16 path was within 0.29.
+
+The engine is accepted on that basis: no class loses accuracy, and the remaining difference is
+FP16's own.
+
+**INT8 (P3.5).** With pre- and post-processing in the engine, INT8's saving in the network becomes
+a fifth of the stage, as the plan expected:
+
+| | FP16, end-to-end | INT8, end-to-end (entropy, head in FP16) |
+|---|---|---|
+| LiDAR stage p50 / p99 | 2.05 / 2.13 ms | 1.63 / 1.72 ms |
+| 3D AP Car / Ped / Cyc vs PyTorch FP32 | −0.02 / −0.03 / −0.11 | −0.65 / −1.59 / −1.53 |
+
+The deploy rule of ADR-004 only bounds Car (1.0 AP), so it would now pick INT8. On 2026-12-05 the
+project chose to try a mixed-precision INT8 recipe before deciding. That recipe keeps the layers
+that matter most for small objects in FP16, it is chosen on dev with a train_core model, and FP16
+ships meanwhile. The INT8 engines of the dense and end-to-end paths agree to 0.02 AP: with the same
+calibration, integer arithmetic barely depends on the build.
+
+Two lessons from the build:
+- **Shape inference:** ONNX shape inference cannot follow the backbone's resize nodes and reports
+  the head maps' dims as unknown (0). The first engine got anchors for a 0 × 0 grid, and AnchorTopK
+  refused it at run time. The head grid now comes from the model itself.
+- **The sync counter:** `profiling.count_syncs` matched any warning mentioning synchronization,
+  including PyTorch's one-time notice that sync debugging is a prototype. It now matches only
+  PyTorch's message for a synchronizing operation.
+
 ## Consequences
 
 - **Build:** building the plugins needs nvcc (on the cluster `module load cuda/12.3.0`, matching the
@@ -186,4 +268,5 @@ and took 0.34 ms: candidates crowd around objects, so a few threads clipped doze
      pillar cap, and the divisions above. The parity runs compare with the reference directly on
      every frame, so no cached digests are needed.
   2. Decoding with top-k, and rotated NMS with feature gathering (P3.3). Done.
-  3. One end-to-end engine from points to boxes (P3.4).
+  3. One end-to-end engine from points to boxes (P3.4). Done.
+  4. INT8 with pre- and post-processing in the engine (P3.5).

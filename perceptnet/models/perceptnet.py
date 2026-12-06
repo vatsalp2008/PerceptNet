@@ -27,7 +27,7 @@ from typing import Optional
 import torch
 
 from perceptnet.data.calibration import Calibration
-from perceptnet.models.fusion import ROIFusionHead, boxes_lidar_to_image_rois, roi_align_features
+from perceptnet.models.fusion import ROIFusionHead, boxes_lidar_to_image_rois_torch, roi_align_features
 from perceptnet.models.lidar_branch import PointPillars, decode_box_predictions, float32_reciprocal, generate_anchors
 from perceptnet.models.postprocess import decode_detections
 from perceptnet.profiling import stage
@@ -151,6 +151,7 @@ class PerceptNet:
         self.fpn_level = fpn_level
         self.fpn_stride = fpn_stride
         self.overlap_camera = True     # on CUDA, run the camera on a side stream during the LiDAR stage
+        self.lidar_engine = None       # TRTLidarE2E: the whole LiDAR stage in one TensorRT engine (P3.4)
         self._anchors = {}
         self._side_stream = None
 
@@ -162,6 +163,23 @@ class PerceptNet:
     @property
     def device(self):
         return next(self.lidar.parameters()).device
+
+    def use_lidar_engine(self, engine) -> None:
+        """Run the LiDAR stage (pillars, network, decoding, NMS, BEV features) in an end-to-end
+        TensorRT engine (``TRTLidarE2E``), or in PyTorch again with ``None``. The engine must have
+        been built with this model's post-processing: its sidecar records the settings."""
+        if engine is not None:
+            if not (self.rotated_nms and self.class_agnostic_nms):
+                raise ValueError("the end-to-end engine implements class-agnostic rotated NMS only")
+            mine = {"score_threshold": self.score_threshold, "nms_pre": self.nms_pre, "nms_iou": self.nms_iou,
+                    "max_detections": self.max_detections}
+            theirs = (getattr(engine, "meta", None) or {}).get("postprocess")
+            if theirs is None:
+                raise ValueError("the engine has no sidecar recording its post-processing; rebuild it")
+            differ = {k: (theirs.get(k), v) for k, v in mine.items() if theirs.get(k) != v}
+            if differ:
+                raise ValueError(f"the engine was built with other post-processing (engine, model): {differ}")
+        self.lidar_engine = engine
 
     def _get_anchors(self, H: int, W: int, device) -> torch.Tensor:
         key = (H, W, str(device))
@@ -180,6 +198,8 @@ class PerceptNet:
         per-class probabilities at each detection's anchor.
         """
         points = torch.as_tensor(points, dtype=torch.float32)
+        if self.lidar_engine is not None:
+            return self._propose_engine(points)
         out = self.lidar([points])
         cls, box, dirs, H, W = flatten_head(out, self.cfg)
         anchors = self._get_anchors(H, W, cls.device)
@@ -194,6 +214,17 @@ class PerceptNet:
             det["class_probs"] = torch.sigmoid(cls[det["anchor_idx"]])
             det["features"] = gather_bev_features(out["bev_features"], det["boxes"], self.cfg)
         det["bev_features"] = out["bev_features"]       # for extra boxes (training jitter)
+        return det
+
+    def _propose_engine(self, points: torch.Tensor) -> dict:
+        """:meth:`propose` through the end-to-end engine: the same detections and features (ADR-010),
+        with one host synchronization, for the number of detections."""
+        with stage("lidar_engine"):
+            out = self.lidar_engine(points.to(self.device))
+        n = int(out["n_detections"][0])
+        det = {k: out[k][:n].clone() for k in ("boxes", "scores", "class_probs", "features")}
+        det["labels"] = out["labels"][:n].long()
+        det["bev_features"] = None                    # not an engine output (only training needs it)
         return det
 
     # ------------------------------------------------------------------ #
@@ -233,11 +264,11 @@ class PerceptNet:
             main.wait_stream(camera["stream"])
             fmap.record_stream(main)
         with stage("roi"):
-            rois, valid = boxes_lidar_to_image_rois(boxes.detach().cpu().numpy(), calib, image_shape)
+            # projected where the boxes are: on the GPU nothing is copied back to the host (plan P4)
+            rois, valid = boxes_lidar_to_image_rois_torch(boxes, calib, image_shape)
             roi_size = self.fusion.roi_size if self.fusion is not None else 7
-            feats = roi_align_features(fmap, torch.as_tensor(rois), output_size=roi_size,
-                                       spatial_scale=1.0 / self.fpn_stride)
-            return feats, torch.as_tensor(valid, device=feats.device)
+            feats = roi_align_features(fmap, rois, output_size=roi_size, spatial_scale=1.0 / self.fpn_stride)
+            return feats, valid.to(feats.device)
 
     def refine(self, proposals: dict, roi_feats=None, image_valid=None) -> dict:
         """Run the fusion head (with gradients if enabled by the caller)."""

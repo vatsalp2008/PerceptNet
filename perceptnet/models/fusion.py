@@ -23,7 +23,7 @@ import torch
 from torch import nn
 
 from perceptnet.data.calibration import Calibration
-from perceptnet.geometry.boxes import boxes_to_corners_3d
+from perceptnet.geometry.boxes import _CORNER_TEMPLATE, boxes_to_corners_3d
 
 
 def boxes_lidar_to_image_rois(
@@ -63,6 +63,42 @@ def boxes_lidar_to_image_rois(
     valid = any_front & (rois[:, 2] > rois[:, 0]) & (rois[:, 3] > rois[:, 1])
     rois[~any_front] = 0.0
     return rois, valid
+
+
+def boxes_lidar_to_image_rois_torch(boxes: torch.Tensor, calib: Calibration, image_shape: Tuple[int, int]):
+    """:func:`boxes_lidar_to_image_rois` computed with torch where ``boxes`` are (the GPU, so the
+    fusion stage never copies boxes back to the host, plan P4), in the same float64 steps. GPU and
+    CPU matrix products may round the last bit of a float64 differently; the ROIs are float32 by
+    the time ROIAlign reads them. Returns ``(rois (N, 4) float64, valid (N,) bool)`` on that device."""
+    b = boxes.detach().to(torch.float64)
+    dev, n = b.device, len(b)
+    h, w = image_shape[:2]
+    if n == 0:
+        return torch.zeros((0, 4), dtype=torch.float64, device=dev), torch.zeros(0, dtype=torch.bool, device=dev)
+    # boxes_to_corners_3d: template * size, rotated about z (einsum's sums: c x + (-s) y + 0 z), moved
+    corners = torch.as_tensor(_CORNER_TEMPLATE, device=dev)[None] * b[:, None, 3:6]          # (N, 8, 3)
+    c, s = torch.cos(b[:, 6])[:, None], torch.sin(b[:, 6])[:, None]
+    x, y, z = corners[..., 0], corners[..., 1], corners[..., 2]
+    corners = torch.stack([c * x + (-s) * y, s * x + c * y, z], dim=-1) + b[:, None, :3]
+    m1, p2 = calib.device_matrices(dev)
+    pts = corners.reshape(-1, 3)
+    ones = torch.ones((len(pts), 1), dtype=torch.float64, device=dev)
+    rect = (m1 @ torch.cat([pts, ones], 1).T).T[:, :3]
+    img = (p2 @ torch.cat([rect, ones], 1).T).T
+    depth = img[:, 2]
+    safe = torch.where(depth.abs() < 1e-6, torch.full_like(depth, 1e-6), depth)
+    uv = (img[:, :2] / safe[:, None]).reshape(n, 8, 2)
+    depth = depth.reshape(n, 8)
+    front = depth > 1e-3
+    any_front = front.any(dim=1)
+    inf = torch.tensor(float("inf"), dtype=torch.float64, device=dev)
+    lo = torch.where(front[..., None], uv, inf).amin(dim=1)
+    hi = torch.where(front[..., None], uv, -inf).amax(dim=1)
+    rois = torch.where(any_front[:, None], torch.cat([lo, hi], dim=1), torch.zeros_like(lo).repeat(1, 2))
+    rois = torch.stack([rois[:, 0].clamp(0, w - 1), rois[:, 1].clamp(0, h - 1),
+                        rois[:, 2].clamp(0, w - 1), rois[:, 3].clamp(0, h - 1)], dim=1)
+    valid = any_front & (rois[:, 2] > rois[:, 0]) & (rois[:, 3] > rois[:, 1])
+    return torch.where(any_front[:, None], rois, torch.zeros_like(rois)), valid
 
 
 def roi_align_features(

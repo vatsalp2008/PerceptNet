@@ -49,6 +49,19 @@ class Calibration:
         # Cached inverses for camera -> LiDAR (used for label boxes).
         self._R0_inv = np.linalg.inv(self.R0_4x4)
         self._V2C_inv = np.linalg.inv(self.V2C_4x4)
+        self._device_matrices = {}
+
+    def device_matrices(self, device):
+        """``(R0 @ V2C, P2)`` as float64 torch tensors on ``device``, copied there once per device:
+        the matrices of :meth:`velo_to_rect` (multiplied in numpy's order) and :meth:`rect_to_image`."""
+        import torch
+
+        key = str(device)
+        if key not in self._device_matrices:
+            self._device_matrices[key] = (
+                torch.as_tensor(self.R0_4x4 @ self.V2C_4x4, dtype=torch.float64, device=device),
+                torch.as_tensor(self.P2, dtype=torch.float64, device=device))
+        return self._device_matrices[key]
 
     # ------------------------------------------------------------------ #
     # Parsing
@@ -137,8 +150,7 @@ def fov_mask_torch(calib: "Calibration", points, image_shape):
 
     pts = torch.as_tensor(points)
     dev = pts.device
-    m1 = torch.as_tensor(calib.R0_4x4 @ calib.V2C_4x4, dtype=torch.float64, device=dev)   # as numpy's chain
-    p2 = torch.as_tensor(calib.P2, dtype=torch.float64, device=dev)
+    m1, p2 = calib.device_matrices(dev)                  # R0 @ V2C, as numpy's chain multiplies them
     ones = torch.ones((len(pts), 1), dtype=torch.float64, device=dev)
     rect = (m1 @ torch.cat([pts[:, :3].double(), ones], 1).T).T[:, :3]
     img = (p2 @ torch.cat([rect, ones], 1).T).T

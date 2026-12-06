@@ -38,7 +38,7 @@ sys.path.insert(0, str(REPO))
 from perceptnet.data.kitti_tracking import AB3DMOT_VAL_SEQS, TUNING_SEQS, KittiTrackingSequence  # noqa: E402
 from perceptnet.evaluation.kitti_mot import eval_kitti_mot, format_mot_table, write_kitti_tracking_file  # noqa: E402
 from perceptnet.models.fusion import boxes_lidar_to_image_rois  # noqa: E402
-from perceptnet.tracking.tracker import Tracker, TrackerConfig, load_tracking_profile  # noqa: E402
+from perceptnet.tracking.tracker import DEFAULT_BACKEND, Tracker, TrackerConfig, load_tracking_profile  # noqa: E402
 
 CLASSES = ("Car", "Pedestrian", "Cyclist")
 ID_STRIDE = 100000          # track ids are per class; offset them to keep them unique per frame
@@ -55,12 +55,14 @@ def expand_seqs(names) -> list:
     return out
 
 
-def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, ego_motion: bool = True) -> list:
+def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, ego_motion: bool = True,
+                 backend=None) -> list:
     """Track one sequence; returns per-frame tracker output (all classes) in the
     format :func:`eval_kitti_mot` takes: ``ids, types, bbox, boxes, scores``. ``tracker_kwargs``:
-    :class:`Tracker` arguments for every class, or ``{class: TrackerConfig}``."""
-    trackers = {c: Tracker(config=tracker_kwargs[c]) if isinstance(tracker_kwargs.get(c), TrackerConfig)
-                else Tracker(**tracker_kwargs) for c in classes}
+    :class:`Tracker` arguments for every class, or ``{class: TrackerConfig}``; ``backend``: the
+    trackers' implementation (``reference`` or ``batched``, the same tracks)."""
+    trackers = {c: Tracker(config=tracker_kwargs[c], backend=backend) if isinstance(tracker_kwargs.get(c), TrackerConfig)
+                else Tracker(**tracker_kwargs, backend=backend) for c in classes}
     shape = seq.image_shape()
     frames, prev = [], None
     for frame in seq.frames:
@@ -104,6 +106,8 @@ def main(argv=None):
                    help="directory of cached detections per sequence: written when missing, read otherwise")
     p.add_argument("--eval-iou", type=float, default=0.25, help="3D IoU for a GT-track match (AB3DMOT: 0.25)")
     p.add_argument("--no-ego-motion", action="store_true", help="track in the sensor frame (no OXTS compensation)")
+    p.add_argument("--tracker-backend", choices=["reference", "batched"], default=None,
+                   help="the trackers' implementation (the same tracks; batched does each frame on arrays)")
     p.add_argument("--oracle", action="store_true", help="use GT boxes as detections")
     p.add_argument("--out", default=str(REPO / "outputs" / "tracking" / "val.json"))
     p.add_argument("--save-dir", default=None, help="write KITTI tracking-format results <seq>.txt here")
@@ -120,7 +124,6 @@ def main(argv=None):
     else:
         import torch
 
-        from perceptnet.data.kitti_dataset import read_image_shape
         from perceptnet.models.builder import build_perceptnet
         from perceptnet.ros2.conversions import rgb_to_tensor
         from perceptnet.utils import get_device
@@ -159,7 +162,7 @@ def main(argv=None):
         seq_detect = detect
         if args.det_cache and not args.oracle:
             seq_detect = cached_detections(Path(args.det_cache) / f"{seq.seq}.npz", seq, model_detect, classes)
-        frames = run_sequence(seq, seq_detect, classes, tracker_kwargs, ego_motion=ego)
+        frames = run_sequence(seq, seq_detect, classes, tracker_kwargs, ego_motion=ego, backend=args.tracker_backend)
         gt_seqs.append([seq.annotations(f) for f in seq.frames])
         trk_seqs.append(frames)
         ego_used.append(ego)
@@ -179,7 +182,8 @@ def main(argv=None):
                                               "fusion_checkpoint": args.fusion_checkpoint,
                                               "score_threshold": args.score_threshold},
         "tracker": ({c: cfg.to_dict() for c, cfg in tracker_kwargs.items()} if args.profile else tracker_kwargs),
-        "tracking_profile": args.profile, "summary": summary}, indent=2))
+        "tracking_profile": args.profile, "tracker_backend": args.tracker_backend or DEFAULT_BACKEND,
+        "summary": summary}, indent=2))
     print(f"wrote {out}")
 
 

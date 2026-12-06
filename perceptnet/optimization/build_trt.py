@@ -89,6 +89,7 @@ def build_engine(
     precision: str = "fp16",
     workspace_gb: int = 4,
     int8_calibrator: Optional[object] = None,
+    max_aux_streams: Optional[int] = None,
 ) -> str:
     """Build and serialize a TensorRT engine from an ONNX file.
 
@@ -99,6 +100,8 @@ def build_engine(
             layers without an INT8 kernel fall back to FP16 rather than FP32).
         workspace_gb: builder workspace in GiB.
         int8_calibrator: a ``trt.IInt8Calibrator`` (required for ``"int8"``).
+        max_aux_streams: auxiliary streams TensorRT may run layers on (``0``: one stream, a fixed
+            execution order; ``None``: TensorRT's choice).
 
     Returns:
         ``engine_path`` on success.
@@ -120,6 +123,8 @@ def build_engine(
 
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb * (1 << 30))
+    if max_aux_streams is not None:
+        config.max_aux_streams = max_aux_streams
     if strongly_typed():
         pass                    # precision is encoded in the ONNX (see quantize_onnx_int8 / half export)
     elif precision == "fp16":
@@ -155,6 +160,50 @@ def calibration_batches(model, point_clouds: Iterable["torch.Tensor"]) -> List["
 HIGH_PRECISION_PREFIXES = ("/head/",)
 
 
+def dense_onnx(model, precision: str, workdir, calib_clouds=(), calib_max: int = 128,
+               int8_method: str = "entropy", reuse: bool = False, int8_keep=()) -> Path:
+    """The backbone + head ONNX (with the BEV features) an engine of ``precision`` is built from.
+
+    FP32 is the plain export. Under strongly typed TensorRT, FP16 is a half-precision export (the
+    model must be on CUDA) and INT8 the FP32 graph with ModelOpt Q/DQ nodes, calibrated on BEV
+    pseudo-images of ``calib_clouds`` (training scans, at most ``calib_max``). Weakly typed
+    TensorRT takes the FP32 graph and precision flags. Files already in ``workdir`` are kept when
+    ``reuse`` (the caller vouches they come from the same weights). ``int8_keep``: name prefixes of
+    more nodes to keep in FP16 besides :data:`HIGH_PRECISION_PREFIXES` (mixed-precision INT8).
+    """
+    import torch
+
+    from perceptnet.optimization.export_onnx import export_backbone_head
+
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    onnx32 = workdir / "pointpillars_dense_fp32.onnx"
+    if not (reuse and onnx32.exists()):
+        device = next(model.parameters()).device
+        export_backbone_head(model.cpu(), str(onnx32), with_features=True)
+        model.to(device)
+    if precision == "fp32" or not strongly_typed():
+        return onnx32
+    if precision == "fp16":
+        out = workdir / "pointpillars_dense_fp16.onnx"
+        if not (reuse and out.exists()):
+            export_backbone_head(model, str(out), with_features=True, half=True)
+        return out
+    if precision == "int8":
+        out = workdir / "pointpillars_dense_int8_qdq.onnx"
+        if not (reuse and out.exists()):
+            batches = calibration_batches(model, [c.cuda() for c in calib_clouds])
+            if not batches:
+                raise ValueError("INT8 needs calibration scans from the training split")
+            calib = torch.cat(batches[:calib_max]).cpu().numpy()
+            print(f"quantizing ONNX to INT8 Q/DQ ({int8_method} calibration) on {len(calib)} train frames ...",
+                  flush=True)
+            quantize_onnx_int8(str(onnx32), str(out), calib, method=int8_method,
+                               keep_high_precision=HIGH_PRECISION_PREFIXES + tuple(int8_keep))
+        return out
+    raise ValueError(f"unknown precision {precision!r}")
+
+
 def quantize_onnx_int8(onnx_path: str, output_path: str, calibration_bev, method: str = "entropy",
                        keep_high_precision=HIGH_PRECISION_PREFIXES) -> str:
     """Insert INT8 Q/DQ nodes with NVIDIA ModelOpt (explicit quantization for TensorRT >= 10).
@@ -169,7 +218,16 @@ def quantize_onnx_int8(onnx_path: str, output_path: str, calibration_bev, method
     """
     import numpy as np
     import onnx
+    import onnxruntime
     from modelopt.onnx.quantization import quantize
+
+    if hasattr(onnxruntime, "preload_dlls"):
+        # CUDA and cuDNN from the NVIDIA pip packages PyTorch uses: without them on the library path
+        # the CUDA provider fails to load and calibration falls back to the CPU (minutes, not seconds)
+        try:
+            onnxruntime.preload_dlls()
+        except Exception:                     # calibration still works on the CPU
+            pass
 
     exclude = [n.name for n in onnx.load(str(onnx_path)).graph.node
                if any(n.name.startswith(p) for p in keep_high_precision)] or None

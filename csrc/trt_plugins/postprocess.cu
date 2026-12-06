@@ -11,7 +11,7 @@
 //   score bits over all anchors, cut at K, decoded as decode_box_predictions + apply_direction.
 //
 // perceptnet::RotatedNMSGather
-//   inputs:  AnchorTopK's boxes, scores, labels, class_probs and n · bev (1, F, Hb, Wb) f32
+//   inputs:  AnchorTopK's boxes, scores, labels, class_probs and n · bev (1, F, Hb, Wb) f32 or f16
 //   outputs: keep (D,) i32, the kept candidates · n_keep (1,) i32 · their boxes (D, 7),
 //            scores (D,), labels (D,), class_probs (D, C) · features (D, F), the BEV feature
 //            vector under each kept box's center; rows past n_keep are 0, keep and labels -1
@@ -25,6 +25,7 @@
 
 #include <NvInferRuntime.h>
 #include <cub/cub.cuh>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -493,10 +494,15 @@ __global__ void greedySweep(unsigned long long const* mask, int32_t const* nCand
     }
 }
 
+__device__ __forceinline__ float toFloat(float v) { return v; }
+__device__ __forceinline__ float toFloat(__half v) { return __half2float(v); }
+
 // One block per output row: the kept candidate's fields and the BEV features at its cell,
-// cell = clamp(trunc((x - x0) * float32(1 / (x1 - x0)) * W)), as gather_bev_features.
+// cell = clamp(trunc((x - x0) * float32(1 / (x1 - x0)) * W)), as gather_bev_features. FP16
+// features (an FP16 network's own) are widened exactly, as the cast the FP32 path reads them through.
+template <typename T>
 __global__ void gatherKept(int32_t const* keep, int32_t const* nKeep, float const* boxes, float const* scores,
-    int32_t const* labels, float const* probs, int32_t C, float const* bev, int32_t F, int32_t Hb, int32_t Wb,
+    int32_t const* labels, float const* probs, int32_t C, T const* bev, int32_t F, int32_t Hb, int32_t Wb,
     NmsParams p, float* outBoxes, float* outScores, int32_t* outLabels, float* outProbs, float* outFeatures)
 {
     int32_t const d = blockIdx.x;
@@ -513,7 +519,8 @@ __global__ void gatherKept(int32_t const* keep, int32_t const* nKeep, float cons
     }
     for (int32_t c = threadIdx.x; c < F; c += blockDim.x)
     {
-        outFeatures[static_cast<int64_t>(d) * F + c] = valid ? bev[(static_cast<int64_t>(c) * Hb + iy) * Wb + ix] : 0.F;
+        outFeatures[static_cast<int64_t>(d) * F + c]
+            = valid ? toFloat(bev[(static_cast<int64_t>(c) * Hb + iy) * Wb + ix]) : 0.F;
     }
     for (int32_t c = threadIdx.x; c < C; c += blockDim.x)
     {
@@ -739,8 +746,13 @@ public:
 
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override
     {
-        // inputs boxes, scores, labels, class_probs, n, bev;
+        // inputs boxes, scores, labels, class_probs, n, bev (f32 or f16);
         // outputs keep, n_keep, boxes, scores, labels, class_probs, features
+        if (pos == 5)
+        {
+            return io[pos].desc.format == TensorFormat::kLINEAR
+                && (io[pos].desc.type == DataType::kFLOAT || io[pos].desc.type == DataType::kHALF);
+        }
         static bool const kInt[] = {false, false, true, false, true, false, true, true, false, false, true, false, false};
         return linearOf(io[pos].desc, kInt[pos]);
     }
@@ -783,11 +795,22 @@ public:
             nCand, K, words, mP.iouThreshold, mask);
         greedySweep<<<1, kSweepThreads, 2 * 64 * words * sizeof(unsigned long long), stream>>>(mask, nCand, words,
             mP.maxDet, keep, nKeep);
-        gatherKept<<<mP.maxDet, 128, 0, stream>>>(keep, nKeep, boxes, static_cast<float const*>(inputs[1]),
-            static_cast<int32_t const*>(inputs[2]), static_cast<float const*>(inputs[3]), C,
-            static_cast<float const*>(inputs[5]), F, Hb, Wb, mP, static_cast<float*>(outputs[2]),
-            static_cast<float*>(outputs[3]), static_cast<int32_t*>(outputs[4]), static_cast<float*>(outputs[5]),
-            static_cast<float*>(outputs[6]));
+        auto const* scores = static_cast<float const*>(inputs[1]);
+        auto const* labels = static_cast<int32_t const*>(inputs[2]);
+        auto const* probs = static_cast<float const*>(inputs[3]);
+        auto* out = reinterpret_cast<float* const*>(outputs);
+        if (in[5].type == DataType::kHALF)
+        {
+            gatherKept<__half><<<mP.maxDet, 128, 0, stream>>>(keep, nKeep, boxes, scores, labels, probs, C,
+                static_cast<__half const*>(inputs[5]), F, Hb, Wb, mP, out[2], out[3],
+                static_cast<int32_t*>(outputs[4]), out[5], out[6]);
+        }
+        else
+        {
+            gatherKept<float><<<mP.maxDet, 128, 0, stream>>>(keep, nKeep, boxes, scores, labels, probs, C,
+                static_cast<float const*>(inputs[5]), F, Hb, Wb, mP, out[2], out[3],
+                static_cast<int32_t*>(outputs[4]), out[5], out[6]);
+        }
         return cudaPeekAtLastError() == cudaSuccess ? 0 : -1;
     }
 

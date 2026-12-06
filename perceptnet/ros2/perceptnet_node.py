@@ -200,18 +200,21 @@ class PerceptNetNode(Node):
             self.model.score_threshold = threshold
 
     def _use_tensorrt(self, lidar_engine: str, camera_engine: str) -> None:
-        """Serve the LiDAR backbone + head and the camera backbone + neck from TensorRT
-        engines (CUDA + TensorRT only); anything missing stays in PyTorch, with a warning."""
+        """Serve the LiDAR stage and the camera backbone + neck from TensorRT engines (CUDA +
+        TensorRT only); anything missing stays in PyTorch, with a warning. An end-to-end LiDAR
+        engine (scripts/build_engines.py) runs the whole stage, points to detections; a dense one
+        the backbone and head."""
         from perceptnet.optimization.build_trt import tensorrt_available
 
         if not (torch.cuda.is_available() and tensorrt_available()):
             self.get_logger().warn("use_tensorrt=true but CUDA/TensorRT is unavailable: running PyTorch")
             return
-        from perceptnet.optimization.trt_runtime import TRTBackboneHead
+        from perceptnet.optimization.trt_runtime import attach_lidar_engine
 
         if lidar_engine and Path(_resolve(lidar_engine)).exists():
-            self.model.lidar.dense_backend = TRTBackboneHead(_resolve(lidar_engine))
-            self.get_logger().info(f"LiDAR backbone + head: TensorRT {lidar_engine}")
+            kind = attach_lidar_engine(self.model, _resolve(lidar_engine))
+            what = "points to detections" if kind == "e2e" else "backbone + head"
+            self.get_logger().info(f"LiDAR {what}: TensorRT {lidar_engine}")
         else:
             self.get_logger().warn(f"lidar_engine {lidar_engine!r} not found: LiDAR network in PyTorch")
         if self.model.camera is not None:

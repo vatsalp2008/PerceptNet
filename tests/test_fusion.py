@@ -8,6 +8,7 @@ from perceptnet.data.calibration import Calibration
 from perceptnet.models.fusion import (
     ROIFusionHead,
     boxes_lidar_to_image_rois,
+    boxes_lidar_to_image_rois_torch,
     roi_align_features,
 )
 from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
@@ -50,6 +51,21 @@ def test_empty_boxes():
     calib = make_calib()
     rois, valid = boxes_lidar_to_image_rois(np.zeros((0, 7)), calib, (375, 1242))
     assert rois.shape == (0, 4) and valid.shape == (0,)
+
+
+def test_torch_projection_matches_numpy():
+    # boxes ahead, straddling the image border, partly and wholly behind the camera, rotated
+    rng = np.random.default_rng(0)
+    boxes = np.c_[rng.uniform(-10, 60, 300), rng.uniform(-30, 30, 300), rng.uniform(-2, 1, 300),
+                  rng.uniform(0.5, 5, (300, 3)), rng.uniform(-np.pi, np.pi, 300)]
+    calib = make_calib()
+    want_rois, want_valid = boxes_lidar_to_image_rois(boxes, calib, (375, 1242))
+    rois, valid = boxes_lidar_to_image_rois_torch(torch.as_tensor(boxes), calib, (375, 1242))
+    assert torch.equal(valid, torch.as_tensor(want_valid))
+    assert np.allclose(rois.numpy(), want_rois, atol=1e-9, rtol=0)
+    assert 0 < int(valid.sum()) < len(boxes)                      # both kinds occur
+    empty_rois, empty_valid = boxes_lidar_to_image_rois_torch(torch.zeros((0, 7)), calib, (375, 1242))
+    assert empty_rois.shape == (0, 4) and empty_valid.shape == (0,)
 
 
 # --------------------------------------------------------------------------- #
