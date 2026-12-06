@@ -178,3 +178,13 @@ def test_val_frames_need_a_final_declared_use_which_is_logged(tmp_path):
     rec = json.loads(entry.read_text())
     assert rec["reason"] == "final model" and rec["val_frames"] == 3
     assert rec["lidar_checkpoint"] == "a/m.pth" and short_path(None) is None    # no user paths kept
+
+
+def test_short_paths_name_no_user(monkeypatch):
+    from perceptnet.evaluation.protocol import short_path
+
+    monkeypatch.setenv("USER", "someone")
+    assert short_path("/scratch/someone/kitti") == "<user>/kitti"         # a data root under the user's dir
+    assert short_path("/scratch/someone/runs/B1-pp-p0-core-s0/pointpillars.pth") == "B1-pp-p0-core-s0/pointpillars.pth"
+    assert short_path("/data/someones_kitti/x") == "someones_kitti/x"      # whole components only
+    assert short_path("relative/path.pth") == "relative/path.pth"

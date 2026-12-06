@@ -12,6 +12,19 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   split, trailed the reference by 2.9 / 4.6 / 4.6 Car / Ped / Cyc on val).
 - **Rule.** Adopt the bundle if P1 ≥ P0 + 1.0 dev mAP and no class drops past its threshold
   (Car 0.5, Ped 1.0, Cyc 1.5).
+- **Outcome (2026-12-05): adopted.** Two-seed dev means from `evaluate.py`, compared with
+  `scripts/compare_arms.py` (paired drive-level bootstrap: 740 frames, 24 drives, 1,000 resamples):
+
+  | | P0 | P1 | P1 − P0 | 95% interval |
+  |---|---|---|---|---|
+  | Car | 63.14 | 72.63 | +9.49 | [+7.24, +13.43] |
+  | Pedestrian | 44.04 | 51.52 | +7.48 | [+4.45, +9.02] |
+  | Cyclist | 74.81 | 74.27 | −0.54 | [−1.89, +1.90] |
+  | mAP | 60.66 | 66.14 | +5.47 | [+4.05, +7.23] |
+
+  The gain is well above the hypothesis (+2 to +4). P3 and P4 build on P1. The training job's own
+  last-epoch evaluation (`experiments/registry.csv`) differs from `evaluate.py` by up to 0.04 AP;
+  decisions use `evaluate.py`.
 
 ## B2 — parity diagnostic (logged val use)
 - The bundle with OpenPCDet's geometry (range, 32 points / 16k / 40k pillars, anchor z, 4096 /

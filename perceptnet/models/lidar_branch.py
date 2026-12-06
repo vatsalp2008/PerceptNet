@@ -361,8 +361,10 @@ def anchor_class_ids(feature_h: int, feature_w: int, cfg: PointPillarsConfig) ->
 
 
 def limit_period(val, offset: float = 0.5, period: float = math.pi):
-    """Wrap ``val`` into ``[-offset * period, (1 - offset) * period)``."""
-    return val - torch.floor(val / period + offset) * period
+    """Wrap ``val`` into ``[-offset * period, (1 - offset) * period)``. Multiplies by the float32
+    reciprocal of ``period``, as PyTorch does on CUDA, so every device and the TensorRT plugins
+    agree (ADR-010)."""
+    return val - torch.floor(val * float32_reciprocal(period) + offset) * period
 
 
 def direction_targets(headings: torch.Tensor, dir_offset: float = 0.78539, num_bins: int = 2) -> torch.Tensor:

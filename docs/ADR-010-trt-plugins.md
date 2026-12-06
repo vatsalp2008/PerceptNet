@@ -1,7 +1,8 @@
 # ADR-010: Pre- and post-processing as TensorRT plugins
 
-**Status:** Accepted (December 2026). The feasibility spike passed; the pre-processing plugins
-work; post-processing and the end-to-end engine are in progress.
+**Status:** Accepted (December 2026). The feasibility spike passed. The pre- and
+post-processing plugins work and reproduce the reference exactly; the end-to-end engine is in
+progress.
 
 ## Context
 
@@ -45,7 +46,7 @@ the outputs easy to compare.
 Where the reference itself is not deterministic, it is made deterministic first:
 - ties at the 12,000-pillar cut;
 - unstable sorts in NMS;
-- CPU versus GPU division in pillar indices.
+- CPU versus GPU division in pillar indices, heading wrapping and the feature gather.
 
 **NVIDIA's open-source PointPillars plugins** serve as reference only. They use the deprecated
 IPluginV2 interface, pick pillars in arrival order (so their pillar sets differ from ours), and
@@ -110,7 +111,64 @@ CUDA multiplies by the float32 reciprocal, while on the CPU it really divides. P
 were computed that way, so a point lying on a cell boundary could fall into neighbouring pillars
 on CPU and GPU: 92 of 122,320 points of one KITTI scan did. The reference now writes the
 reciprocal multiply out (`lidar_branch.float32_reciprocal`), which is what every GPU result used,
-so trained models and published numbers are unchanged. The plugin computes it the same way.
+so trained models and published numbers are unchanged. The plugin computes it the same way. Heading
+wrapping (`limit_period`) and the BEV feature gather divided the same way and now do the same.
+
+## Post-processing plugins (P3.3)
+
+**`perceptnet::AnchorTopK`** (`csrc/trt_plugins/postprocess.cu`) turns the head's maps into the
+first stage's candidates:
+1. a 32-bit key per anchor: the inverted bits of its best class probability, or an invalid key
+   below the score threshold (probabilities are non-negative, so their bits order like their
+   values);
+2. one stable CUB radix sort of (key, anchor) over all 321,408 anchors, so equal scores keep
+   anchor order;
+3. the first 1,000 decoded with the direction classifier, with their class probabilities.
+
+**`perceptnet::RotatedNMSGather`** takes the candidates to what the fusion head needs:
+1. each candidate's corners and bounds;
+2. a 64-bit suppression mask, one warp per word: a lane clips at most two pairs whose bounds
+   overlap, with `rotated_torch`'s Sutherland–Hodgman clipping, and two ballots assemble the word;
+3. the greedy sweep, 64 candidates at a time. One thread decides a block from its diagonal words,
+   the warp folds the kept rows into the rest of the removed set, and three more warps load the
+   next block meanwhile. It stops at 100 kept;
+4. each kept candidate's box, score, label and class probabilities, and the BEV feature vector
+   under its center.
+
+**Matching PyTorch bit for bit.** The arithmetic that decides selections uses explicitly rounded
+operations (`__fmul_rn` and friends, which the compiler never fuses into FMAs) in the order
+PyTorch's kernels round. Two details of PyTorch had to be copied:
+- it sums the polygon area's 8 vertex slots as a warp-shuffle tree, ((0+1)+(2+3))+((4+5)+(6+7)),
+  not left to right;
+- its min and max propagate NaN, so a box with a NaN corner overlaps nothing (`fminf` would skip
+  the NaN).
+
+Both plugins are tested with `scripts/plugin_parity.py postprocess`, against the specification
+and against the model's own decode, on an RTX A5000:
+
+| Check | Result |
+|---|---|
+| Synthetic head maps: ties at the 1,000-candidate cut, 200 and 0 candidates, boxes equal to their anchors, NaN and ±inf | identical |
+| 40 KITTI tracking scans and all 3,769 KITTI val frames, released PointPillars weights | candidates, keep lists, kept rows and features identical; equal to the model's decode |
+| AnchorTopK + RotatedNMSGather, one scan (CUDA graph) | 0.12–0.14 ms on KITTI scans, 0.17 ms with 1,000 candidates |
+| The PyTorch path they replace (decode, NMS, gather) | 4.7 ms per scan (host clock, with its syncs) |
+
+The keep lists matched on every frame; the acceptance rule had allowed 0.1% of frames to differ
+at IoUs within 1e-6 of the threshold.
+
+**Where the time goes.** On a KITTI scan with 308 candidates (0.119 ms in total):
+- the radix sort over all anchors takes half, 61 µs with its histogram and memsets;
+- the mask takes 18 µs, the sweep 14 µs and scoring 12 µs;
+- decoding, gathering and corners take 15 µs together.
+
+The sort costs the same on every scan; a top-k selection that sorts only the candidates could
+halve the total later. The first version clipped all of a row's overlapping pairs in one thread
+and took 0.34 ms: candidates crowd around objects, so a few threads clipped dozens of pairs each.
+
+**Limits.**
+- RotatedNMSGather implements the spec's class-agnostic rotated NMS.
+- It handles up to 2,048 candidates: the sweep's warp holds one 64-bit word per lane.
+- Score thresholds must be positive.
 
 ## Consequences
 
@@ -124,8 +182,8 @@ so trained models and published numbers are unchanged. The plugin computes it th
 - **CPU-only use:** CPUs and the test suite keep running the PyTorch reference; nothing about
   CPU-only use changes.
 - **Next steps:**
-  1. Finish making the reference deterministic (done: ties at the candidate cut, in NMS and at the
-     pillar cap, and the division above) and cache per-frame digests of candidates and keep lists
-     (P3.1).
-  2. Decoding with top-k, and rotated NMS with feature gathering (P3.3).
+  1. Make the reference deterministic (P3.1). Done: ties at the candidate cut, in NMS and at the
+     pillar cap, and the divisions above. The parity runs compare with the reference directly on
+     every frame, so no cached digests are needed.
+  2. Decoding with top-k, and rotated NMS with feature gathering (P3.3). Done.
   3. One end-to-end engine from points to boxes (P3.4).

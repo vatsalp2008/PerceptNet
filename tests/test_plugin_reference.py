@@ -75,8 +75,37 @@ def test_topk_and_nms_gather_match_the_reference_decode():
                             max_detections=40, dir_offset=c.dir_offset)
     cand = ref.anchor_topk(cls, box, dirs, anchors, 0.0, 300, c.dir_offset)
     nms = ref.rotated_nms_gather(cand, 0.01, 40, out["bev_features"], c)
-    k = nms["keep"][: nms["n"]]
+    m = nms["n"]
+    k = nms["keep"][:m]
     assert torch.equal(cand["anchor"][k], det["anchor_idx"])
     assert torch.equal(cand["boxes"][k], det["boxes"]) and torch.equal(cand["scores"][k], det["scores"])
-    assert torch.equal(nms["features"][: nms["n"]], gather_bev_features(out["bev_features"], det["boxes"], c))
-    assert (nms["keep"][nms["n"]:] == -1).all() and len(det["boxes"]) > 5
+    # the kept rows are what PerceptNet.propose returns
+    assert torch.equal(nms["boxes"][:m], det["boxes"]) and torch.equal(nms["scores"][:m], det["scores"])
+    assert torch.equal(nms["labels"][:m], det["labels"])
+    assert torch.equal(nms["class_probs"][:m], torch.sigmoid(cls[det["anchor_idx"]]))
+    assert torch.equal(nms["features"][:m], gather_bev_features(out["bev_features"], det["boxes"], c))
+    assert (nms["keep"][m:] == -1).all() and (nms["labels"][m:] == -1).all() and len(det["boxes"]) > 5
+    assert not nms["boxes"][m:].any() and not nms["class_probs"][m:].any() and not nms["features"][m:].any()
+    n = cand["n"]
+    assert (cand["anchor"][n:] == -1).all() and not cand["class_probs"][n:].any()
+
+
+def test_gather_fields_reproduce_the_feature_cell():
+    import numpy as np
+
+    c = cfg()
+    f = ref.gather_fields(c.pc_range)
+    x0, y0, _, x1, y1, _ = c.pc_range
+    assert f["bev_origin"] == [x0, y0]
+    # float32 values, computed from the double-precision extent as gather_bev_features does
+    assert f["bev_inv_extent"][0] == float(np.float32(1.0) / np.float32(x1 - x0))
+    assert all(float(np.float32(v)) == v for v in f["bev_inv_extent"])
+
+
+def test_nms_gather_with_no_candidates_is_all_padding():
+    c = cfg()
+    cand = {"boxes": torch.zeros((50, 7)), "scores": torch.zeros(50), "labels": torch.full((50,), -1),
+            "class_probs": torch.zeros((50, 3)), "n": 0}
+    nms = ref.rotated_nms_gather(cand, 0.01, 10, torch.rand(1, 4, 8, 8), c)
+    assert nms["n"] == 0 and (nms["keep"] == -1).all() and (nms["labels"] == -1).all()
+    assert not nms["features"].any() and nms["class_probs"].shape == (10, 3)

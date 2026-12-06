@@ -6,8 +6,10 @@
 // IPluginV3 interfaces (IPluginV3OneCore / Build / Runtime) of TensorRT 10 and later.
 //
 // Plugins: perceptnet::Scale (y = scale * x; the P3.0 toolchain spike), perceptnet::Pillarize
-// (points -> pillars, pillarize.cu) and perceptnet::PillarFeatureScatter (pillars -> BEV canvas,
-// pfn_scatter.cu).
+// (points -> pillars, pillarize.cu), perceptnet::PillarFeatureScatter (pillars -> BEV canvas,
+// pfn_scatter.cu), perceptnet::AnchorTopK (head maps -> decoded candidates) and
+// perceptnet::RotatedNMSGather (candidates -> kept detections and their BEV features;
+// postprocess.cu).
 
 #include "pillarize.cuh"
 
@@ -23,6 +25,8 @@ using namespace nvinfer1;
 namespace perceptnet
 {
 IPluginCreatorInterface* pillarFeatureScatterCreator(); // pfn_scatter.cu
+IPluginCreatorInterface* anchorTopKCreator();           // postprocess.cu
+IPluginCreatorInterface* rotatedNmsGatherCreator();     // postprocess.cu
 
 namespace
 {
@@ -220,7 +224,8 @@ extern "C" PERCEPTNET_EXPORT IPluginCreatorInterface* const* getCreators(int32_t
 {
     static perceptnet::ScalePluginCreator sScale;
     static perceptnet::PillarizePluginCreator sPillarize;
-    static IPluginCreatorInterface* const kCreators[] = {&sScale, &sPillarize, perceptnet::pillarFeatureScatterCreator()};
+    static IPluginCreatorInterface* const kCreators[] = {&sScale, &sPillarize, perceptnet::pillarFeatureScatterCreator(),
+        perceptnet::anchorTopKCreator(), perceptnet::rotatedNmsGatherCreator()};
     nbCreators = static_cast<int32_t>(sizeof(kCreators) / sizeof(kCreators[0]));
     return kCreators;
 }

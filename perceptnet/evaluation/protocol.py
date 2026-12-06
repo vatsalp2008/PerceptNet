@@ -9,7 +9,9 @@ is overwritten at every sync.
 
 from __future__ import annotations
 
+import getpass
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,12 +22,26 @@ from perceptnet.data.kitti_dataset import read_split
 LEDGER_DIR = Path("outputs") / "val_ledger"
 
 
+def user_names() -> set:
+    """This account's user names, as the environment and the password database give them."""
+    names = {os.environ.get(k) for k in ("USER", "LOGNAME", "USERNAME")}
+    try:
+        names.add(getpass.getuser())
+    except Exception:                           # no user database entry (some containers)
+        pass
+    return {n for n in names if n}
+
+
 def short_path(value) -> Optional[str]:
-    """``<run>/<file>`` of an absolute path: enough to identify a checkpoint, no user names."""
+    """``<run>/<file>`` of an absolute path: enough to identify a checkpoint. The user name, which
+    is often one of the two (``/scratch/<user>/kitti``), becomes ``<user>``."""
     if value is None:
         return None
     p = Path(str(value))
-    return str(Path(p.parent.name) / p.name) if p.is_absolute() else str(p)
+    if not p.is_absolute():
+        return str(p)
+    names = user_names()
+    return str(Path(*["<user>" if part in names else part for part in (p.parent.name, p.name) if part]))
 
 
 def touches_val(frame_ids: Iterable[str]) -> int:

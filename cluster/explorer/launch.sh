@@ -11,7 +11,9 @@
 #   2. otherwise the fastest free GPU on `sharing` faster than a V100 (A100, L40S, L40, A6000), in
 #      1 h segments; training may hold at most SHARING_TRAIN_SLOTS of the partition's two
 #      per-user slots, so profiling jobs on its A5000s are never locked out.
-#   3. otherwise V100, then P100 on `courses-gpu` (8 h segments).
+#   3. otherwise V100, then P100 on `courses-gpu` (8 h segments), if a per-user slot is free
+#      there (`sbatch --test-only` ignores per-user limits, so without a slot a typed request
+#      would only wait in the queue and then start on the slower type it named).
 #   4. nothing free: queue on `courses-gpu`, any GPU.
 # "Free" means Slurm itself expects the job to start within START_SLACK_MIN minutes
 # (`sbatch --test-only`): an idle GPU is not enough, since a nice'd job on a busy
@@ -23,6 +25,7 @@ JOB=$1; shift
 cd "$(dirname "$0")/../.."
 GPU_SLOTS=${GPU_SLOTS:-4}            # per-user running-job limit on `gpu` (QOS)
 SHARING_TRAIN_SLOTS=${SHARING_TRAIN_SLOTS:-1}   # of `sharing`'s 2 per-user slots (QOS), for training
+COURSES_SLOTS=${COURSES_SLOTS:-2}    # per-user running-job limit on `courses-gpu` (QOS)
 START_SLACK_MIN=${START_SLACK_MIN:-20}
 TEST_ARGS=()                         # the caller's sbatch args minus any dependency
 for a in "$@"; do [[ $a == --dependency* ]] || TEST_ARGS+=("$a"); done
@@ -54,6 +57,7 @@ self_job=${SLURM_JOB_ID:-none}
 sharing_jobs=$(squeue -u "$USER" -h -p sharing -o "%i %j" | awk -v me="$self_job" '$1 != me')
 sharing_train=$(printf '%s\n' "$sharing_jobs" | grep -c -E ' pn_(lidar|p[0-9]|b[0-9]|fus)' || true)
 sharing_all=$(printf '%s\n' "$sharing_jobs" | grep -c . || true)
+courses_running=$(squeue -u "$USER" -h -t R -p courses-gpu -o "%i" | awk -v me="$self_job" '$1 != me' | wc -l)
 
 choice=()
 if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
@@ -74,7 +78,7 @@ if [ ${#choice[@]} -eq 0 ] && [ "$sharing_train" -lt "$SHARING_TRAIN_SLOTS" ] &&
     fi
   done
 fi
-if [ ${#choice[@]} -eq 0 ]; then
+if [ ${#choice[@]} -eq 0 ] && [ "$courses_running" -lt "$COURSES_SLOTS" ]; then
   for t in v100-sxm2 p100; do
     try=(-p courses-gpu --gres=gpu:$t:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
     if [ "$(free_gpus courses-gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
@@ -85,7 +89,7 @@ if [ ${#choice[@]} -eq 0 ]; then
 fi
 [ ${#choice[@]} -eq 0 ] && choice=(-p courses-gpu --gres=gpu:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
 
-echo "placement: others_waiting=$others_waiting gpu_running=$gpu_running sharing_train=$sharing_train -> ${choice[*]}"
+echo "placement: others_waiting=$others_waiting gpu_running=$gpu_running sharing_train=$sharing_train courses_running=$courses_running -> ${choice[*]}"
 if [ -n "${DRY_RUN:-}" ]; then
   echo sbatch "${choice[@]}" "$@" "$JOB"
 else

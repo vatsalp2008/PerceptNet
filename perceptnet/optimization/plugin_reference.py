@@ -13,10 +13,11 @@ plugins are tested against these functions, and these functions against the refe
   over each pillar's points, scattered onto the BEV canvas. Padded slots would add the constant
   relu(b'), so it is added once for pillars with fewer than T points instead of over T rows.
 * :func:`anchor_topk`: anchors scoring at least the threshold, best first, equal scores by lower
-  anchor index, cut at K, decoded with the direction classifier. Same as ``decode_detections``
-  before NMS.
+  anchor index, cut at K, decoded with the direction classifier, with their class probabilities.
+  Same as ``decode_detections`` before NMS.
 * :func:`rotated_nms_gather`: greedy rotated-BEV NMS over the candidates in order, at most
-  ``max_det`` kept, and each kept box's BEV feature vector.
+  ``max_det`` kept: the kept rows and each kept box's BEV feature vector, as ``PerceptNet.propose``
+  returns them.
 """
 
 from __future__ import annotations
@@ -119,45 +120,73 @@ def pfn_scatter(points: torch.Tensor, pillars: Dict[str, torch.Tensor], folded: 
 def anchor_topk(cls_preds: torch.Tensor, box_preds: torch.Tensor, dir_preds, anchors: torch.Tensor,
                 score_threshold: float, k: int, dir_offset: float = 0.78539, num_dir_bins: int = 2) -> Dict[str, torch.Tensor]:
     """Up to ``k`` candidates, best first (equal scores by lower anchor index), padded: ``boxes``
-    (k, 7), ``scores`` (k,), ``labels`` (k,), ``anchor`` (k,) (-1 past ``n``), ``n``."""
-    scores, labels = torch.sigmoid(cls_preds).max(dim=1)
+    (k, 7), ``scores`` (k,), ``labels`` (k,), ``anchor`` (k,) (-1 past ``n``), ``class_probs``
+    (k, C), ``n``."""
+    probs = torch.sigmoid(cls_preds)
+    scores, labels = probs.max(dim=1)
     idx = torch.nonzero(scores >= score_threshold, as_tuple=True)[0]
     idx = idx[torch.sort(scores[idx], descending=True, stable=True).indices[:k]]
     n = len(idx)
     boxes = decode_box_predictions(box_preds[idx], anchors[idx])
     if dir_preds is not None:
         boxes = apply_direction(boxes, dir_preds[idx], dir_offset, num_dir_bins)
-    out = {"boxes": torch.zeros((k, 7), device=anchors.device), "scores": torch.zeros(k, device=anchors.device),
-           "labels": torch.full((k,), -1, dtype=torch.long, device=anchors.device),
-           "anchor": torch.full((k,), -1, dtype=torch.long, device=anchors.device), "n": n}
+    dev = anchors.device
+    out = {"boxes": torch.zeros((k, 7), device=dev), "scores": torch.zeros(k, device=dev),
+           "labels": torch.full((k,), -1, dtype=torch.long, device=dev),
+           "anchor": torch.full((k,), -1, dtype=torch.long, device=dev),
+           "class_probs": torch.zeros((k, probs.shape[1]), device=dev), "n": n}
     out["boxes"][:n], out["scores"][:n], out["labels"][:n], out["anchor"][:n] = boxes, scores[idx], labels[idx], idx
+    out["class_probs"][:n] = probs[idx]
     return out
+
+
+def gather_fields(pc_range) -> Dict[str, list]:
+    """BEV origin and float32 inverse extent of the detection range: the cell under a box center
+    is ``trunc((x - x0) * inv_extent_x * W)`` (as ``gather_bev_features``). RotatedNMSGather takes
+    these as its ``bev_origin`` and ``bev_inv_extent`` fields."""
+    x0, y0, _, x1, y1, _ = pc_range
+    return {"bev_origin": [float(x0), float(y0)],
+            "bev_inv_extent": [float32_reciprocal(x1 - x0), float32_reciprocal(y1 - y0)]}
 
 
 def rotated_nms_gather(cand: Dict[str, torch.Tensor], iou_threshold: float, max_det: int,
                        bev_features: torch.Tensor, cfg) -> Dict[str, torch.Tensor]:
-    """Greedy NMS over the candidates in their order; ``keep`` (max_det,) candidate indices (-1 past
-    ``n``) and ``features`` (max_det, C): the BEV features under each kept box's center."""
+    """Greedy NMS over the candidates in their order, padded to ``max_det`` rows: ``keep``
+    (candidate indices, -1 past ``n``), the kept ``boxes``, ``scores``, ``labels`` (-1 past ``n``)
+    and ``class_probs`` when the candidates have them, and ``features`` (max_det, C): the BEV
+    features under each kept box's center."""
+    import numpy as np
+
     n = cand["n"]
     keep = []
     if n:
-        suppress = pairwise_bev_iou(cand["boxes"][:n]) > iou_threshold
-        removed = torch.zeros(n, dtype=torch.bool, device=suppress.device)
+        # the IoUs on the candidates' device; the sweep is boolean, so a host copy changes nothing
+        suppress = (pairwise_bev_iou(cand["boxes"][:n]) > iou_threshold).cpu().numpy()
+        removed = np.zeros(n, dtype=bool)
         for i in range(n):
             if not removed[i]:
                 keep.append(i)
                 if len(keep) == max_det:
                     break
                 removed |= suppress[i]
+    dev = cand["boxes"].device
     C, H, W = bev_features.shape[-3:]
-    out_keep = torch.full((max_det,), -1, dtype=torch.long, device=cand["boxes"].device)
-    feats = torch.zeros((max_det, C), dtype=bev_features.dtype, device=bev_features.device)
+    out = {"keep": torch.full((max_det,), -1, dtype=torch.long, device=dev), "n": len(keep),
+           "boxes": torch.zeros((max_det, 7), device=dev), "scores": torch.zeros(max_det, device=dev),
+           "labels": torch.full((max_det,), -1, dtype=torch.long, device=dev),
+           "features": torch.zeros((max_det, C), dtype=bev_features.dtype, device=bev_features.device)}
+    if "class_probs" in cand:
+        out["class_probs"] = torch.zeros((max_det, cand["class_probs"].shape[1]), device=dev)
     if keep:
-        k = torch.as_tensor(keep, dtype=torch.long, device=out_keep.device)
-        out_keep[: len(keep)] = k
+        k = torch.as_tensor(keep, dtype=torch.long, device=dev)
+        m = len(keep)
+        out["keep"][:m] = k
+        for name in ("boxes", "scores", "labels", "class_probs"):
+            if name in out:
+                out[name][:m] = cand[name][k]
         b = cand["boxes"][k]
         x0, y0, _, x1, y1, _ = cfg.pc_range
-        ix = ((b[:, 0] - x0) / (x1 - x0) * W).long().clamp(0, W - 1)
-        iy = ((b[:, 1] - y0) / (y1 - y0) * H).long().clamp(0, H - 1)
-        feats[: len(keep)] = bev_features.reshape(C, H, W)[:, iy, ix].T
-    return {"keep": out_keep, "n": len(keep), "features": feats}
+        ix = ((b[:, 0] - x0) * float32_reciprocal(x1 - x0) * W).long().clamp(0, W - 1)
+        iy = ((b[:, 1] - y0) * float32_reciprocal(y1 - y0) * H).long().clamp(0, H - 1)
+        out["features"][:m] = bev_features.reshape(C, H, W)[:, iy, ix].T
+    return out

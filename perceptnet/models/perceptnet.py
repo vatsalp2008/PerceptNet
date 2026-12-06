@@ -28,7 +28,7 @@ import torch
 
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.fusion import ROIFusionHead, boxes_lidar_to_image_rois, roi_align_features
-from perceptnet.models.lidar_branch import PointPillars, decode_box_predictions, generate_anchors
+from perceptnet.models.lidar_branch import PointPillars, decode_box_predictions, float32_reciprocal, generate_anchors
 from perceptnet.models.postprocess import decode_detections
 from perceptnet.profiling import stage
 
@@ -50,8 +50,10 @@ def gather_bev_features(bev_features: torch.Tensor, boxes: torch.Tensor, cfg) ->
     if len(boxes) == 0:
         return torch.zeros((0, C), device=bev_features.device)
     x0, y0, _, x1, y1, _ = cfg.pc_range
-    ix = ((boxes[:, 0] - x0) / (x1 - x0) * W).long().clamp(0, W - 1)
-    iy = ((boxes[:, 1] - y0) / (y1 - y0) * H).long().clamp(0, H - 1)
+    # the float32 reciprocal written out (PyTorch's CUDA behaviour) and .long()'s truncation: the
+    # same cell on every device and in the TensorRT plugin (ADR-010)
+    ix = ((boxes[:, 0] - x0) * float32_reciprocal(x1 - x0) * W).long().clamp(0, W - 1)
+    iy = ((boxes[:, 1] - y0) * float32_reciprocal(y1 - y0) * H).long().clamp(0, H - 1)
     return bev_features[0, :, iy, ix].transpose(0, 1)        # (N, C)
 
 

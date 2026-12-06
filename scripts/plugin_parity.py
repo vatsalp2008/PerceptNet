@@ -3,11 +3,15 @@
 
     python scripts/plugin_parity.py pillarize [--tracking-root /path/to/kitti_tracking --seq 0015]
     python scripts/plugin_parity.py pfn_scatter --checkpoint checkpoints/pointpillars/pointpillars.pth [...]
+    python scripts/plugin_parity.py postprocess --checkpoint ... [--tracking-root ...] [--kitti-root ... --split val]
 
 For each case, the plugin runs inside a TensorRT engine and every output is compared exactly
-with perceptnet/optimization/plugin_reference.py. Cases are synthetic clouds (clustered, so the
-pillar cap binds with ties at the cut), an empty cloud, one entirely out of range, and real KITTI
-scans at the spec's settings. Exits 1 on any mismatch; prints the plugin's time per call.
+with perceptnet/optimization/plugin_reference.py. Pillarize cases are synthetic clouds
+(clustered, so the pillar cap binds with ties at the cut), an empty cloud, one entirely out of
+range, and real KITTI scans at the spec's settings. Postprocess (AnchorTopK -> RotatedNMSGather)
+cases are synthetic head maps (ties at the candidate cut, few or no candidates, heavy overlap,
+non-finite values) and the trained model's maps on KITTI scans, also compared with the model's
+own decode. Exits 1 on any mismatch; prints the plugins' time per call.
 """
 
 from __future__ import annotations
@@ -142,6 +146,259 @@ def check_pillarize(engine, cfg, points_np, n_max, label, quiet=False) -> bool:
     return ok
 
 
+CAND_OUTPUTS = ("cand_boxes", "cand_scores", "cand_labels", "cand_anchor", "cand_probs", "cand_n")
+KEPT_OUTPUTS = ("keep", "n_keep", "boxes", "scores", "labels", "class_probs", "features")
+MAP_INPUTS = ("cls_preds", "box_preds", "dir_preds", "bev_features")
+
+
+def postprocess_engine(trt, logger, cfg, post, shapes, anchors):
+    """AnchorTopK -> RotatedNMSGather on the head's maps and BEV features, the anchors a constant."""
+    import numpy as np
+
+    from perceptnet.optimization.plugin_reference import gather_fields
+    from perceptnet.optimization.plugins import plugin_layer
+
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    inputs = {name: network.add_input(name, trt.float32, tuple(shapes[name])) for name in MAP_INPUTS}
+    a = np.ascontiguousarray(anchors.detach().cpu().numpy().astype(np.float32))
+    const = network.add_constant(tuple(a.shape), trt.Weights(a)).get_output(0)
+    topk = plugin_layer(network, "AnchorTopK", [inputs["cls_preds"], inputs["box_preds"], inputs["dir_preds"], const],
+                        num_classes=int(cfg.num_classes), num_anchors=int(cfg.num_anchors_per_loc),
+                        k=int(post["nms_pre"]), score_threshold=float(post["score_threshold"]),
+                        dir_offset=float(cfg.dir_offset), num_dir_bins=int(cfg.num_dir_bins))
+    nms = plugin_layer(network, "RotatedNMSGather", [topk.get_output(i) for i in (0, 1, 2, 4, 5)] + [inputs["bev_features"]],
+                       iou_threshold=float(post["nms_iou"]), max_det=int(post["max_detections"]),
+                       **gather_fields(cfg.pc_range))
+    for layer, names in ((topk, CAND_OUTPUTS), (nms, KEPT_OUTPUTS)):
+        for i, name in enumerate(names):
+            t = layer.get_output(i)
+            t.name = name
+            network.mark_output(t)
+    config = builder.create_builder_config()
+    config.max_aux_streams = 0
+    blob = builder.build_serialized_network(network, config)
+    if blob is None:
+        raise RuntimeError("engine build failed")
+    return trt.Runtime(logger).deserialize_cuda_engine(bytes(blob))
+
+
+class EngineRunner:
+    """Fixed device buffers bound once, so the same context can also be captured in a CUDA graph."""
+
+    def __init__(self, trt, engine):
+        import torch
+
+        types = {trt.float32: torch.float32, trt.int32: torch.int32}
+        self.ctx = engine.create_execution_context()
+        self.stream = torch.cuda.Stream()
+        self.buffers = {}
+        for i in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(i)
+            self.buffers[name] = torch.zeros(tuple(engine.get_tensor_shape(name)),
+                                             dtype=types[engine.get_tensor_dtype(name)], device="cuda")
+            self.ctx.set_tensor_address(name, self.buffers[name].data_ptr())
+
+    def __call__(self, inputs: dict) -> dict:
+        import torch
+
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            for name, value in inputs.items():
+                self.buffers[name].copy_(value)
+            self.ctx.execute_async_v3(self.stream.cuda_stream)
+        self.stream.synchronize()
+        return self.buffers
+
+    def time_graph(self, replays=200) -> float:
+        """Milliseconds per replay of the captured engine."""
+        import torch
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self.stream):
+            self.ctx.execute_async_v3(self.stream.cuda_stream)
+        for _ in range(20):
+            graph.replay()
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        for _ in range(replays):
+            graph.replay()
+        torch.cuda.synchronize()
+        return 1e3 * (time.perf_counter() - t) / replays
+
+
+def check_postprocess(runner, maps, anchors, cfg, post, label, quiet=False) -> dict:
+    """The engine's candidates and kept rows vs the specification, and the kept rows vs the model's
+    own decode (``decode_detections`` + ``gather_bev_features``, what ``PerceptNet.propose`` does)."""
+    import torch
+
+    from perceptnet.geometry.rotated_torch import pairwise_bev_iou
+    from perceptnet.models.perceptnet import flatten_head, gather_bev_features
+    from perceptnet.models.postprocess import decode_detections
+    from perceptnet.optimization.plugin_reference import anchor_topk, rotated_nms_gather
+
+    got = runner(maps)
+    cls, box, dirs, _, _ = flatten_head(maps, cfg)
+    cand = anchor_topk(cls, box, dirs, anchors, post["score_threshold"], post["nms_pre"], cfg.dir_offset, cfg.num_dir_bins)
+    kept = rotated_nms_gather(cand, post["nms_iou"], post["max_detections"], maps["bev_features"], cfg)
+
+    def same(a, b):
+        return torch.equal(a.long(), b) if b.dtype == torch.long else torch.equal(a, b)
+
+    n, m = cand["n"], kept["n"]
+    cand_bad = [k for k, ok in (("n", int(got["cand_n"][0]) == n), ("anchor", same(got["cand_anchor"], cand["anchor"])),
+                                ("labels", same(got["cand_labels"], cand["labels"])),
+                                ("scores", same(got["cand_scores"], cand["scores"])),
+                                ("boxes", same(got["cand_boxes"], cand["boxes"])),
+                                ("class_probs", same(got["cand_probs"], cand["class_probs"]))) if not ok]
+    keep_ok = int(got["n_keep"][0]) == m and same(got["keep"], kept["keep"])
+    rows_bad = [k for k in ("boxes", "scores", "labels", "class_probs", "features") if not same(got[k], kept[k])]
+    det = decode_detections(cls, box, dirs, anchors, score_threshold=post["score_threshold"], nms_pre=post["nms_pre"],
+                            nms_iou=post["nms_iou"], max_detections=post["max_detections"], dir_offset=cfg.dir_offset,
+                            num_dir_bins=cfg.num_dir_bins, rotated_nms=True, class_agnostic=True)
+    d = len(det["boxes"])
+    model_ok = (int(got["n_keep"][0]) == d and torch.equal(got["boxes"][:d], det["boxes"])
+                and torch.equal(got["scores"][:d], det["scores"]) and torch.equal(got["labels"][:d].long(), det["labels"])
+                and torch.equal(got["class_probs"][:d], torch.sigmoid(cls[det["anchor_idx"]]))
+                and torch.equal(got["features"][:d], gather_bev_features(maps["bev_features"], det["boxes"], cfg)))
+    result = {"cand": not cand_bad, "keep": keep_ok, "rows": not rows_bad, "model": model_ok, "n": n, "kept": m}
+    if not keep_ok and not cand_bad and n > 1:
+        iou = pairwise_bev_iou(cand["boxes"][:n])
+        result["margin"] = (iou[iou > 0] - post["nms_iou"]).abs().min().item() if (iou > 0).any() else float("nan")
+    ok = all(result[k] for k in ("cand", "keep", "rows", "model"))
+    if not (quiet and ok):
+        why = (["candidates: " + ", ".join(cand_bad)] if cand_bad else []) + ([] if keep_ok else ["keep"]) \
+            + (["kept rows: " + ", ".join(rows_bad)] if rows_bad else []) + ([] if model_ok else ["model decode"])
+        extra = f" (min |IoU - threshold| {result['margin']:.1e})" if "margin" in result else ""
+        print(f"{label:38s} {n:5d} candidates {m:4d} kept: {'ok' if ok else 'MISMATCH ' + '; '.join(why) + extra}")
+    return result
+
+
+def synthetic_maps(kind, shapes, seed):
+    """Head maps and BEV features (on the GPU) that stress one part of the post-processing."""
+    import torch
+
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def normal(shape, scale=1.0, mean=0.0):
+        return torch.randn(shape, generator=g, device="cuda") * scale + mean
+
+    cls_shape = shapes["cls_preds"]
+    maps = {"box_preds": normal(shapes["box_preds"], 0.3), "dir_preds": normal(shapes["dir_preds"]),
+            "bev_features": normal(shapes["bev_features"])}
+    if kind == "ties at the cut":                     # few distinct logits, many saturated to 1.0
+        levels = torch.tensor([-4.0, -2.0, -1.0, 0.0, 1.0, 3.0, 25.0], device="cuda")
+        maps["cls_preds"] = levels[torch.randint(0, len(levels), cls_shape, generator=g, device="cuda")]
+    elif kind == "few candidates":
+        cls = torch.full(cls_shape, -8.0, device="cuda")
+        flat = cls.view(-1)
+        pick = torch.randint(0, flat.numel(), (200,), generator=g, device="cuda")
+        flat[pick] = normal((200,), 1.0, 1.0)
+        maps["cls_preds"] = cls
+    elif kind == "no candidates":
+        maps["cls_preds"] = torch.full(cls_shape, -8.0, device="cuda")
+    elif kind == "heavy overlap":                     # boxes are the anchors themselves
+        maps["cls_preds"] = normal(cls_shape, 1.5, -1.0)
+        maps["box_preds"] = torch.zeros(shapes["box_preds"], device="cuda")
+    elif kind == "non-finite values":
+        maps["cls_preds"] = normal(cls_shape, 1.5, -1.0)
+        for name, count in (("cls_preds", 300), ("box_preds", 300), ("dir_preds", 300)):
+            flat = maps[name].view(-1)
+            pick = torch.randint(0, flat.numel(), (count,), generator=g, device="cuda")
+            flat[pick] = torch.tensor([float("nan"), float("inf"), -float("inf")], device="cuda")[
+                torch.randint(0, 3, (count,), generator=g, device="cuda")]
+    else:
+        raise ValueError(kind)
+    return maps
+
+
+def run_postprocess(args, trt, logger, spec) -> bool:
+    import numpy as np
+    import torch
+    import yaml
+
+    from perceptnet.models.builder import build_lidar
+
+    lcfg = yaml.safe_load((REPO / "configs" / "kitti_pointpillars.yaml").read_text())
+    post = lcfg["postprocess"]
+    if post.get("rotated_nms") is False or post.get("class_agnostic_nms") is False:
+        raise SystemExit("RotatedNMSGather implements class-agnostic rotated NMS")
+    model = build_lidar(lcfg, args.checkpoint, "cuda").eval()
+
+    def head_maps(points):
+        with torch.no_grad():
+            out = model([torch.from_numpy(np.ascontiguousarray(points)).cuda()])
+        return {name: out[name].contiguous() for name in MAP_INPUTS}
+
+    probe = head_maps(np.zeros((1, 4), np.float32) + np.float32([10.0, 0.0, -1.0, 0.5]))
+    shapes = {name: tuple(t.shape) for name, t in probe.items()}
+    H, W = shapes["cls_preds"][-2:]
+    anchors = model.get_anchors(H, W).to("cuda")
+    runner = EngineRunner(trt, postprocess_engine(trt, logger, spec, post, shapes, anchors))
+    ok = True
+    for i, kind in enumerate(("ties at the cut", "few candidates", "no candidates", "heavy overlap", "non-finite values")):
+        r = check_postprocess(runner, synthetic_maps(kind, shapes, i), anchors, spec, post, f"synthetic, {kind}")
+        ok &= all(r[k] for k in ("cand", "keep", "rows", "model"))
+
+    def summarize(results, what):
+        nonlocal ok
+        total = len(results)
+        counts = {k: sum(r[k] for r in results) for k in ("cand", "keep", "rows", "model")}
+        print(f"{what}: candidates identical on {counts['cand']} of {total} frames, keep lists on {counts['keep']}, "
+              f"kept rows and features on {counts['rows']}, equal to the model's decode on {counts['model']}")
+        margins = [r["margin"] for r in results if "margin" in r]
+        if margins:
+            print(f"  keep-list differences: min |IoU - threshold| per frame {', '.join(f'{v:.1e}' for v in margins)}")
+        # the plan's acceptance: candidates on every frame, keep lists on >= 99.9% (only at IoU within 1e-6
+        # of the threshold), and what the engine returns is what the model returns wherever the keep lists agree
+        ok &= (counts["cand"] == total and counts["keep"] >= 0.999 * total and all(v <= 1e-6 for v in margins)
+               and all(r["rows"] and r["model"] for r in results if r["keep"]))
+
+    maps = probe
+    if args.tracking_root:
+        from perceptnet.data.kitti_tracking import KittiTrackingSequence
+
+        seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=True)
+        results, ref_ms = [], []
+        for f in [f for f in seq.frames if seq.has_points(f)][: args.frames]:
+            maps = head_maps(seq.points(f))
+            results.append(check_postprocess(runner, maps, anchors, spec, post, f"KITTI {args.seq}/{f:06d}, camera view"))
+            ref_ms.append(time_reference_decode(maps, anchors, spec, post))
+        summarize(results, f"KITTI tracking {args.seq}")
+        print(f"PyTorch decode + NMS + gather: {np.median(ref_ms):.3f} ms per scan (median, host clock)")
+    if args.kitti_root:
+        from perceptnet.data.kitti_dataset import KITTIDataset, read_split
+
+        data = KITTIDataset(args.kitti_root, "training", frame_ids=read_split(args.split), load_image=False)
+        results = []
+        for fid in data.frame_ids:
+            maps = head_maps(data.get_points(fid))
+            results.append(check_postprocess(runner, maps, anchors, spec, post, f"KITTI {args.split} {fid}", quiet=True))
+        summarize(results, f"KITTI {args.split}")
+    runner(maps)
+    print(f"AnchorTopK + RotatedNMSGather: {runner.time_graph():.3f} ms per scan (CUDA graph)")
+    return ok
+
+
+def time_reference_decode(maps, anchors, cfg, post) -> float:
+    """Host milliseconds of the PyTorch path the plugins replace (decode, NMS, gather, class probabilities)."""
+    import torch
+
+    from perceptnet.models.perceptnet import flatten_head, gather_bev_features
+    from perceptnet.models.postprocess import decode_detections
+
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    cls, box, dirs, _, _ = flatten_head(maps, cfg)
+    det = decode_detections(cls, box, dirs, anchors, score_threshold=post["score_threshold"], nms_pre=post["nms_pre"],
+                            nms_iou=post["nms_iou"], max_detections=post["max_detections"], dir_offset=cfg.dir_offset,
+                            num_dir_bins=cfg.num_dir_bins, rotated_nms=True, class_agnostic=True)
+    torch.sigmoid(cls[det["anchor_idx"]])
+    gather_bev_features(maps["bev_features"], det["boxes"], cfg)
+    torch.cuda.synchronize()
+    return 1e3 * (time.perf_counter() - t)
+
+
 def main(argv=None) -> int:
     import numpy as np
     import tensorrt as trt
@@ -153,14 +410,16 @@ def main(argv=None) -> int:
     from perceptnet.training import build_pointpillars_config
 
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("plugin", choices=["pillarize", "pfn_scatter"])
+    p.add_argument("plugin", choices=["pillarize", "pfn_scatter", "postprocess"])
     p.add_argument("--checkpoint", default=str(REPO / "checkpoints" / "pointpillars" / "pointpillars.pth"),
-                   help="pfn_scatter: weights whose pillar feature net is folded into the plugin")
+                   help="pfn_scatter: weights whose pillar feature net is folded into the plugin; "
+                        "postprocess: the model whose head maps are decoded")
     p.add_argument("--tracking-root", default=None, help="KITTI tracking root for real scans")
     p.add_argument("--seq", default="0015")
     p.add_argument("--frames", type=int, default=40)
     p.add_argument("--kitti-root", default=None,
-                   help="pillarize: also check every frame of --split of the KITTI object set (an equality check)")
+                   help="pillarize, postprocess: also check every frame of --split of the KITTI object set "
+                        "(an equality check)")
     p.add_argument("--split", default="val")
     args = p.parse_args(argv)
     load_plugins()
@@ -170,6 +429,10 @@ def main(argv=None) -> int:
                                max_points_per_pillar=8, max_pillars=60)
     rng = np.random.default_rng(0)
     ok = True
+    if args.plugin == "postprocess":
+        ok = run_postprocess(args, trt, logger, spec)
+        print("parity: PASS" if ok else "parity: FAIL")
+        return 0 if ok else 1
     if args.plugin == "pfn_scatter":
         from perceptnet.data.kitti_tracking import KittiTrackingSequence
         from perceptnet.models.builder import build_lidar
