@@ -10,6 +10,10 @@ profile's settings for that class. A source replaces today's if its MOTA on the 
 is at least 0.5 higher and it still wins when each sequence is held out in turn: the best source
 on the other sequences, scored on the held-out one, against today's on it (the check
 ``scripts/tune_tracker.py`` applies to tracker settings). Val is not used (ADR-009).
+
+The report also counts each source's errors (misses, false positives, ID switches) per sequence
+at its pooled score threshold. Sequences without the class have no MOTA of their own, so the
+held-out check cannot see their false positives; the counts can.
 """
 
 from __future__ import annotations
@@ -26,8 +30,9 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
 from perceptnet.data.kitti_tracking import TUNING_SEQS, KittiTrackingSequence  # noqa: E402
+from perceptnet.evaluation.kitti_mot import errors_per_sequence, eval_kitti_mot  # noqa: E402
 from perceptnet.tracking.tracker import load_tracking_profile  # noqa: E402
-from tune_tracker import CLASSES, TOLERANCE, finite_mean, load_track_module, mota  # noqa: E402
+from tune_tracker import CLASSES, TOLERANCE, finite_mean, load_track_module, run_tracks  # noqa: E402
 
 
 def compare(rows: dict, base: str, n_seqs: int) -> dict:
@@ -45,6 +50,21 @@ def compare(rows: dict, base: str, n_seqs: int) -> dict:
     adopt = (best != base and rows[best]["mota"] >= rows[base]["mota"] + TOLERANCE / 100
              and held_pick > held_base)
     return {"best": best, "chosen": best if adopt else base, "held_out_best": held_pick, "held_out_base": held_base}
+
+
+def score(gts, trk, cls: str) -> dict:
+    """Pooled MOTA, MOTA per sequence, and the errors per sequence at the pooled threshold."""
+    pooled = eval_kitti_mot(gts, trk, cls.lower())
+    return {"mota": pooled["MOTA"],
+            "per_seq": [eval_kitti_mot([g], [t], cls.lower())["MOTA"] for g, t in zip(gts, trk)],
+            "errors": errors_per_sequence(gts, trk, cls, pooled["best_threshold"])}
+
+
+def split_errors(errors: list) -> tuple:
+    """Misses + false positives + ID switches in the sequences with the class, and in those without."""
+    total = [e["FN"] + e["FP"] + e["IDS"] for e in errors]
+    return (sum(t for t, e in zip(total, errors) if e["num_gt"]),
+            sum(t for t, e in zip(total, errors) if not e["num_gt"]))
 
 
 def main(argv=None):
@@ -71,15 +91,14 @@ def main(argv=None):
               "classes": {}}
     for cls in args.classes:
         cfg = profile[cls].to_dict()
-        rows = {}
-        for name in sources:
-            m = mota(track, seqs, detectors[name], gts, cls, cfg)
-            rows[name] = {"mota": m[-1], "per_seq": m[:-1]}
+        rows = {name: score(gts, run_tracks(track, seqs, detectors[name], cls, cfg), cls) for name in sources}
         verdict = compare(rows, base, len(seqs))
         report["classes"][cls] = {"sources": rows, **verdict}
         table = ", ".join(f"{n} {100 * r['mota']:.2f}" for n, r in rows.items())
         print(f"{cls}: {table}; held out: best {100 * verdict['held_out_best']:.2f}, "
               f"{base} {100 * verdict['held_out_base']:.2f} -> {verdict['chosen']}", flush=True)
+        errs = ", ".join("{} {} / {}".format(n, *split_errors(r["errors"])) for n, r in rows.items())
+        print(f"  errors in sequences with / without the class: {errs}", flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")

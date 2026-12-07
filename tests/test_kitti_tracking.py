@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from perceptnet.data.kitti_tracking import KittiTrackingSequence, load_tracking_calib
 
@@ -264,6 +265,10 @@ def test_tracker_inputs_take_the_better_detections_only_when_held_out_agrees(tmp
     car = json.loads(out.read_text())["classes"]["Car"]
     assert car["sources"]["better"]["mota"] > car["sources"]["today"]["mota"] + 0.005
     assert car["best"] == car["chosen"] == "better"
+    for row in car["sources"].values():                 # errors per sequence, at the pooled threshold
+        errors = row["errors"]
+        n_err = sum(e["FN"] + e["FP"] + e["IDS"] for e in errors)
+        assert 1 - n_err / sum(e["num_gt"] for e in errors) == pytest.approx(row["mota"])
     # one sequence: nothing can be held out, so today's input stays
     load("compare_tracker_inputs").main(["--root", str(tmp_path), "--sources", *sources, "--seqs", "0",
                                          "--classes", "Car", "--out", str(out)])

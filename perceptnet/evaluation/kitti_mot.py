@@ -268,19 +268,8 @@ def eval_kitti_mot(
     track-score threshold, ``MOTA, MOTP, MODA, IDS, FRAG, MT, PT, ML, recall,
     precision, F1, TP, FP, FN, num_gt, FAR, best_threshold``. Ratios are in [0, 1].
     """
-    cls = cls.lower()
-    if len(gt_seqs) != len(trk_seqs):
-        raise ValueError("gt_seqs and trk_seqs must have the same number of sequences")
-    seqs, avg_scores = [], []
-    n_traj = 0
-    for gt_frames, trk_frames in zip(gt_seqs, trk_seqs):
-        if len(gt_frames) != len(trk_frames):
-            raise ValueError("every sequence needs tracker output for each GT frame (empty is fine)")
-        frames = [_Frame(g, t, cls, max_truncation, max_occlusion, min_height) for g, t in zip(gt_frames, trk_frames)]
-        seqs.append(frames)
-        avg_scores.append(_sequence_track_scores(trk_frames, cls))
-        n_traj += len({int(i) for fr in frames for i in fr.gt_ids})
-
+    seqs, avg_scores, n_trajs = _prepare(gt_seqs, trk_seqs, cls.lower(), max_truncation, max_occlusion, min_height)
+    n_traj = sum(n_trajs)
     base = _clear_mot(seqs, avg_scores, n_traj, min_overlap, -10000.0, 1.0)
     thresholds, recalls = get_thresholds(base["_tp_scores"], max(base["_num_gt_incl_ignored_tp"], 1))
     sums = {"sMOTA": 0.0, "MOTA": 0.0, "MOTP": 0.0}
@@ -300,6 +289,45 @@ def eval_kitti_mot(
         "best_threshold": best_threshold,
         "num_gt_trajectories": n_traj,
     })
+    return out
+
+
+def _prepare(gt_seqs, trk_seqs, cls, max_truncation, max_occlusion, min_height):
+    """Frames, mean track scores and the number of GT trajectories, per sequence."""
+    if len(gt_seqs) != len(trk_seqs):
+        raise ValueError("gt_seqs and trk_seqs must have the same number of sequences")
+    seqs, avg_scores, n_trajs = [], [], []
+    for gt_frames, trk_frames in zip(gt_seqs, trk_seqs):
+        if len(gt_frames) != len(trk_frames):
+            raise ValueError("every sequence needs tracker output for each GT frame (empty is fine)")
+        frames = [_Frame(g, t, cls, max_truncation, max_occlusion, min_height) for g, t in zip(gt_frames, trk_frames)]
+        seqs.append(frames)
+        avg_scores.append(_sequence_track_scores(trk_frames, cls))
+        n_trajs.append(len({int(i) for fr in frames for i in fr.gt_ids}))
+    return seqs, avg_scores, n_trajs
+
+
+def errors_per_sequence(
+    gt_seqs: Sequence[Sequence[dict]],
+    trk_seqs: Sequence[Sequence[dict]],
+    cls: str,
+    threshold: float,
+    min_overlap: float = 0.25,
+    max_truncation: int = 0,
+    max_occlusion: int = 2,
+    min_height: float = 25.0,
+) -> List[dict]:
+    """Per sequence, the counts behind MOTA at one track-score threshold: ``num_gt, TP, FP, FN, IDS``.
+
+    With the ``best_threshold`` of :func:`eval_kitti_mot` over the same sequences they add up to
+    its counts, so they show where a pooled MOTA's errors are, including the false positives in
+    sequences without the class (whose MOTA alone is undefined).
+    """
+    seqs, avg_scores, n_trajs = _prepare(gt_seqs, trk_seqs, cls.lower(), max_truncation, max_occlusion, min_height)
+    out = []
+    for frames, avg, n_traj in zip(seqs, avg_scores, n_trajs):
+        m = _clear_mot([frames], [avg], n_traj, min_overlap, threshold, 1.0)
+        out.append({k: m[k] for k in ("num_gt", "TP", "FP", "FN", "IDS")})
     return out
 
 

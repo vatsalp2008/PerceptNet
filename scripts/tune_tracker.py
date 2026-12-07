@@ -104,10 +104,15 @@ def candidates(noise: dict):
         yield cfg, complexity
 
 
+def run_tracks(track, seqs, detectors, cls, cfg) -> list:
+    """The tracker's output for ``cls`` with ``cfg``, per sequence."""
+    config = {cls: TrackerConfig.from_dict(cfg)}
+    return [track.run_sequence(s, d, (cls,), config, ego_motion=s.poses is not None) for s, d in zip(seqs, detectors)]
+
+
 def mota(track, seqs, detectors, gts, cls, cfg) -> list:
     """Per-sequence MOTA of ``cls`` with ``cfg`` (for leave-one-out), and the pooled one last."""
-    config = {cls: TrackerConfig.from_dict(cfg)}
-    trk = [track.run_sequence(s, d, (cls,), config, ego_motion=s.poses is not None) for s, d in zip(seqs, detectors)]
+    trk = run_tracks(track, seqs, detectors, cls, cfg)
     per_seq = [eval_kitti_mot([g], [t], cls.lower())["MOTA"] for g, t in zip(gts, trk)]
     return per_seq + [eval_kitti_mot(gts, trk, cls.lower())["MOTA"]]
 

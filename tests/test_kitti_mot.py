@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from perceptnet.data.kitti_tracking import oxts_to_poses
-from perceptnet.evaluation.kitti_mot import eval_kitti_mot, get_thresholds
+from perceptnet.evaluation.kitti_mot import errors_per_sequence, eval_kitti_mot, get_thresholds
 from perceptnet.tracking.kalman_filter_3d import KalmanFilter3D
 from perceptnet.tracking.tracker import Tracker
 
@@ -108,6 +108,22 @@ def test_score_sweep_drops_low_score_tracks():
     assert m["MOTA"] == pytest.approx(1.0) and m["FP"] == 0 and m["best_threshold"] > 0.2
     # without the sweep (every track kept) the ghost costs one FP per frame
     assert m["AMOTA"] <= 1.0
+
+
+def test_errors_per_sequence_add_up_to_the_pooled_counts():
+    # sequence 0: two cars, one tracked and one missed; sequence 1: no car, a false positive in 10 frames
+    gt0, trk0, gt1, trk1 = [], [], [], []
+    for f in range(50):
+        gt0.append(gt_frame([(0, "car", CAR, 0, 0), (1, "car", shifted(10.0), 0, 0)]))
+        trk0.append(trk_frame([(0, "car", CAR, 0.9)]))
+        gt1.append(gt_frame([]))
+        trk1.append(trk_frame([(5, "car", shifted(30.0), 0.9)] if f < 10 else []))
+    pooled = eval_kitti_mot([gt0, gt1], [trk0, trk1], "car")
+    per = errors_per_sequence([gt0, gt1], [trk0, trk1], "car", pooled["best_threshold"])
+    for k in ("num_gt", "TP", "FP", "FN", "IDS"):
+        assert sum(e[k] for e in per) == pooled[k]
+    assert per[1]["num_gt"] == 0 and per[1]["FP"] == 10 and pooled["MOTA"] == pytest.approx(0.4)
+    assert eval_kitti_mot([gt1], [trk1], "car")["MOTA"] == float("-inf")   # undefined on its own
 
 
 def test_get_thresholds_spans_recall():
