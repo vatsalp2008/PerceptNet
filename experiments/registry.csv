@@ -13,3 +13,8 @@ A3-fh-h0-core-s1,A3,fh,h0,train_core,dev,1,done,69.53,48.78,73.97,64.09,fusion o
 A3-fh-h1-core-s0,A3,fh,h1,train_core,dev,0,done,69.50,49.57,76.21,65.10,fusion on B1-pp-p1-core-s0; 51.55 at 50% dropout; 48.85 also without camera
 A3-fh-h1-core-s1,A3,fh,h1,train_core,dev,1,done,69.91,52.26,80.12,67.43,fusion on B1-pp-p1-core-s0; 52.12 at 50% dropout; 50.80 also without camera
 A2-cp-c1s-core-s0,A2,cp,c1s,train_core,dev,0,done,66.76,50.13,71.04,62.64,gate C2 (20 epochs; P1 data recipe)
+A3-fh-h1p3-core-s0,A3,fh,h1p3,train_core,dev,0,done,72.69,50.46,78.86,67.34,fusion with the chosen policy on B3-pp-p3-core-s0; 63.72 at 50% dropout
+A3-fh-h1p3-core-s1,A3,fh,h1p3,train_core,dev,1,done,72.62,55.62,82.66,70.30,fusion with the chosen policy on B3-pp-p3-core-s1; 63.00 at 50% dropout
+A2-cp-c3-core-s1,A2,cp,c3,train_core,dev,1,done,71.80,52.25,70.49,64.84,gate C3 (P3 data recipe; 80 epochs)
+F1-pp-f3-train-s0,F1,pp,p3,train,val,0,done,,,,,val 78.76 / 48.34 / 62.82; mAP 63.31 (the logged final evaluation)
+F1-fh-h1-train-s0,F1,fh,h1,train,val,0,done,,,,,val fusion 78.76 / 48.34 / 56.66; mAP 61.25; image removed: Cyclist 64.40

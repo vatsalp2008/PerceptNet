@@ -276,3 +276,41 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - Per the plan (decision point 3), a tracker that misses Pedestrian > 75 in the spec goes back
     to the project owner. Changing the tracker's inputs after this result would be chosen with
     val in view, so it is a question for them, not a quiet fix.
+
+## F1 — the final models, scored once on val
+- **Models.**
+  - `F1-pp-f3-train-s0`: P3's recipe on the full train split, seed 0, last epoch.
+  - `F1-fh-h1-train-s0`: H1's recipe on it, with the full-train YOLO's last epoch and the
+    per-class policy chosen on dev, recorded in the checkpoint.
+- **Acceptance** (the plan's, fixed before training):
+  - PointPillars: Car ≥ 77.4, Cyclist ≥ 61.9, Pedestrian ≥ about 50.
+  - Fusion (A3):
+    - at least LiDAR-only in every robustness scenario;
+    - every class within 0.5 of LiDAR-only;
+    - under 8% lost at 50% point dropout.
+- **Outcome (2026-12-07): PointPillars meets Car and Cyclist; fusion fails on cyclists.**
+  Val, Moderate 3D AP (R40):
+
+  | Model | Car | Pedestrian | Cyclist | mAP |
+  |---|---|---|---|---|
+  | v1.2 LiDAR-only | 78.76 | 48.34 | 62.82 | 63.31 |
+  | v1.2 fusion, its policy | 78.76 | 48.34 | 56.66 | 61.25 |
+  | v1.2 fusion, image removed at test time | 78.76 | 48.34 | 64.40 | 63.83 |
+  | v1.0.0 LiDAR-only | 75.33 | 44.91 | 59.22 | 59.82 |
+  | v1.0.0 fusion | 81.25 | 51.25 | 55.92 | 62.81 |
+
+  - PointPillars gains 3.4–3.6 AP on every class over v1.0.0.
+    - It meets the spec's Car > 75 and Cyclist > 60.
+    - Pedestrian (48.34) misses both the spec's 55 and the plan's ~50.
+    - Against the OpenPCDet reference weights run through this pipeline (78.41 / 51.42 /
+      62.90), it is +0.35 on Car and −0.08 on Cyclist.
+  - **The fusion head's cyclist re-scoring reverses on val:**
+    - −6.16 AP against LiDAR-only, where dev showed +6.05;
+    - the same head without the image is +1.58;
+    - v1.0.0's head also lost cyclists on val (−3.30).
+
+    One difference from dev: the dev heads used the YOLO fine-tuned on train_core, the final
+    head the full-train one. Whether that explains the reversal is untested.
+  - Car and Pedestrian pass through, so they equal LiDAR-only exactly.
+- **nuScenes-mini, zero-shot, one sweep** (nuScenes mAP): LiDAR-only 18.45 (v1.0.0: 11.3), fusion
+  27.44 (16.6). The fusion gain is mostly on cyclists, and there are only 23 of them.
