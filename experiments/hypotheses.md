@@ -253,3 +253,26 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - MOTA is lower than in the first tuning (77–81 for pedestrians and cyclists), as expected with
     detections that are new to the detector on six of the sequences.
   - The `tuned` profile in `configs/tracking.yaml` now holds this result.
+- **Acceptance on val (2026-12-07), the final models, scored once.** AB3DMOT's 11 val sequences,
+  MOTA (recall / precision, ID switches):
+
+  | Detections, profile | Car | Pedestrian | Cyclist |
+  |---|---|---|---|
+  | Fusion, tuned | 86.26 (91.7 / 96.1, 0) | 65.73 (85.8 / 81.7, 6) | 63.35 (65.1 / 98.1, 0) |
+  | Fusion, spec | 86.01 (91.8 / 95.9, 0) | 64.67 (82.9 / 82.5, 4) | 63.35 (65.1 / 98.1, 0) |
+  | LiDAR-only, spec | 86.01 (91.8 / 95.9, 0) | 64.67 (82.9 / 82.5, 4) | 77.74 (95.2 / 84.8, 0) |
+  | v1.0.0 fusion, spec | 87.16 (91.1 / 97.5, 1) | 74.90 (80.2 / 94.3, 3) | 61.20 (62.9 / 98.4, 0) |
+  | v1.0.0 LiDAR-only, spec | 85.46 (91.7 / 95.5, 0) | 63.00 (82.7 / 81.3, 4) | 64.91 (70.5 / 93.5, 0) |
+
+  - Car ≥ spec − 0.5 and at most 5 more ID switches per class: met.
+  - Pedestrian MOTA > 75: missed (65.73), and below v1.0.0's 74.90.
+  - **Why: the policy was chosen for AP, and tracking rewards something else.** At the tracker's
+    fixed score threshold (0.1), the head's re-scoring mostly trades recall for precision.
+    - For pedestrians that was v1.0.0's gain: precision 81 → 94%, MOTA +11.9. The policy passes
+      them through, because on dev the head lowered their AP.
+    - For cyclists the re-scoring cuts recall from 95 to 65% and costs 14 MOTA against the
+      LiDAR-only tracks. On dev the same re-scoring raised their AP by 6.
+  - The v1.2 LiDAR model tracks better than v1.0.0's in every class (Cyclist +12.8 MOTA).
+  - Per the plan (decision point 3), a tracker that misses Pedestrian > 75 in the spec goes back
+    to the project owner. Changing the tracker's inputs after this result would be chosen with
+    val in view, so it is a question for them, not a quiet fix.
