@@ -63,6 +63,18 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
     whatever nuScenes shows; nuScenes-mini is still scored once, for the record.
   - The fusion half of the rule (< 8% at 50% dropout) is checked with the H1 head trained on P3.
   - The seeds disagree widely on Pedestrian (P3: 50.5 and 55.6).
+- **Outcome (2026-12-06): P4 is not adopted.** nuScenes-mini, LiDAR-only, scored once; two-seed
+  means of the nuScenes mAP, with each seed in brackets:
+
+  | Arm | 1 sweep | 3 sweeps |
+  |---|---|---|
+  | P3 | 14.87 (14.29, 15.45) | 25.36 (22.86, 27.85) |
+  | P4 | 26.29 (27.29, 25.29) | 37.57 (38.96, 36.18) |
+
+  - Both nuScenes criteria pass by a wide margin: +11.42 with 1 sweep, +12.21 with 3.
+  - KITTI dev Cyclist drops 3.71 (threshold 1.5), so the rule rejects P4.
+  - The plan's nuScenes target ("clearly better, KITTI AP within 0.5") stays open. Beam
+    simulation on fewer frames would be a new hypothesis with its own runs.
 
 ## A3 — the fusion head trained on thinned scans (H0 / H1)
 - **Arms.** Two seeds each, on the P1 LiDAR model (train_core) and the YOLO v8m fine-tuned on
@@ -100,6 +112,23 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - C2: 20 epochs on train_core; the losses fall and dev AP is well above zero.
   - C3: two seeds × 80 epochs with P1's data recipe. Go if Pedestrian ≥ P1 + 3.0 with Car and
     Cyclist ≥ P1 − 1.0; iterate once at +1.5 to +3.0; stop below +1.5.
+- **C0 passed (2026-12-05).** RTX A5000, untrained weights: LiDAR stage 9.22 ms p50 (10.78 p99)
+  with the TensorRT FP16 network (3.51 ms of it), against 17.94 ms in PyTorch.
+- **C2 passed (2026-12-06).** 20 epochs with P1's data recipe (`c1s`), seed 0:
+  - mean loss 19.3 in epoch 1, 4.3 in epoch 20;
+  - dev 3D AP 66.76 / 50.13 / 71.04 (Car / Ped / Cyc), mAP 62.64;
+  - BEV AP 83.55 / 60.85 / 71.58.
+
+  Car's gap between BEV and 3D (17 points) is the one to watch in C3.
+- **Amendment (2026-12-06, before C3 ran).** B3 adopted P3, so C3 runs arm `c3`: P3's data recipe,
+  in which objects thinned by point dropout are ignore regions. C3 is compared against P3 with
+  the same thresholds:
+  - go if Pedestrian ≥ P3 + 3.0 with Car and Cyclist ≥ P3 − 1.0;
+  - iterate once at +1.5 to +3.0;
+  - stop below +1.5.
+
+  The comparison is `compare_arms`'s two-seed means with the paired drive-level bootstrap, as
+  in B1 and B3.
 
 ## P3.5 — mixed-precision INT8 (the decision is the project owner's)
 - Written while the runs were in progress: the first arm's result (below) was in, B and C were

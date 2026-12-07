@@ -55,7 +55,7 @@ gpu_running=$(squeue -u "$USER" -h -t R -p gpu -o "%i" | wc -l)
 # segment submitting its successor does not count itself (its slot is free once it ends)
 self_job=${SLURM_JOB_ID:-none}
 sharing_jobs=$(squeue -u "$USER" -h -p sharing -o "%i %j" | awk -v me="$self_job" '$1 != me')
-sharing_train=$(printf '%s\n' "$sharing_jobs" | grep -c -E ' pn_(lidar|p[0-9]|b[0-9]|fus)' || true)
+sharing_train=$(printf '%s\n' "$sharing_jobs" | grep -c -E ' pn_(lidar|fus|[pbcf][0-9])' || true)
 sharing_all=$(printf '%s\n' "$sharing_jobs" | grep -c . || true)
 courses_running=$(squeue -u "$USER" -h -t R -p courses-gpu -o "%i" | awk -v me="$self_job" '$1 != me' | wc -l)
 
