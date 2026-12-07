@@ -25,11 +25,15 @@
 #   h0  fusion head, current recipe, on LIDAR_RUN (default the P1 train_core model) and the YOLO
 #       fine-tuned on train_core (plan A3)
 #   h1  h0 + point dropout in the head's training scans, jitter only from boxes with >= 5 points
+#   h1p3 h1 on p3's train_core model of the same seed (the recipe chosen in B3)
+#   f3  the final PointPillars: p3's recipe on the full train split, seed 0. Its in-training
+#       validation runs on dev, which it trained on (a progress signal only): val is scored once,
+#       by scripts/evaluate.py --final, and logged
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0 or h1}; shift
+ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3 or f3}; shift
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -56,13 +60,14 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
-if [ "$ARM" = h0 ] || [ "$ARM" = h1 ]; then
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ]; then
   R=${RUNS:-/scratch/$USER/perceptnet_runs}
+  [ "$ARM" = h1p3 ] && LIDAR_RUN=B3-pp-p3-core-s$SEED
   export LIDAR_RUN=${LIDAR_RUN:-B1-pp-p1-core-s0}
   export CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m_core/weights/last.pt}
   export RUN=A3-fh-$ARM-core-s$SEED
   export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
-  [ "$ARM" = h1 ] && EXTRA+=" --set train.point_dropout_prob=0.5 targets.jitter_min_points=5"
+  [ "$ARM" != h0 ] && EXTRA+=" --set train.point_dropout_prob=0.5 targets.jitter_min_points=5"
   echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"
   exec bash cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -J "pn_fus_${ARM}s${SEED}" "$@"
 fi
@@ -83,6 +88,8 @@ case $ARM in
       # p1's data recipe (its loss and PFN settings belong to the anchor model or are in the config)
       SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]:0:4}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl)
       [ "$ARM" = c1s ] && SETS+=(train.epochs=20) ;;
+  f3) SPLIT=train; SETS=(dataset.train_split=train dataset.val_split=dev "${BUNDLE[@]}" "${PDSAFE[@]}"
+                         augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
   c3) SPLIT=core; CONFIG=configs/kitti_centerpillar.yaml
       SETS=("${CORE[@]}" "${BUNDLE[@]:0:4}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
   b2) SPLIT=train; CONFIG=configs/diagnostics/openpcdet_geometry.yaml
@@ -90,7 +97,7 @@ case $ARM in
   *) echo "unknown arm $ARM" >&2; exit 2 ;;
 esac
 PHASE=B1; MODEL=pp
-case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; esac   # b2 kept the B1 prefix of its first submission
+case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; f3) PHASE=F1 ;; esac   # b2 kept the B1 prefix of its first submission
 RUN=$PHASE-$MODEL-$ARM-$SPLIT-s$SEED
 export RUN EXTRA="--seed $SEED --config $CONFIG --set ${SETS[*]}"
 echo "$RUN: $EXTRA"

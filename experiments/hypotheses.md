@@ -47,6 +47,22 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   (spec) and LiDAR-only ≤ 12%, take the best clean dev mAP.
 - **Rule (P4).** Adopt beam simulation if LiDAR-only nuScenes-mini mAP (1 sweep) ≥ P3 + 3.0,
   3-sweep not worse than −1.0, and KITTI dev within the class thresholds; nuScenes-mini used once.
+- **Outcome (2026-12-06): P3.** Dev, two seeds each (3D AP Car / Ped / Cyc, mAP; LiDAR-only loss at
+  50% point dropout):
+
+  | Arm | Car | Ped | Cyc | mAP | Loss at 50% dropout |
+  |---|---|---|---|---|---|
+  | P1 | 72.63 | 51.52 | 74.27 | 66.14 | 24%, 18% |
+  | P3 | 72.66 | 52.94 | 74.72 | 66.77 | 5%, 7% |
+  | P4 | 72.64 | 52.31 | 71.00 | 65.32 | 3%, 1% |
+
+  - P1 fails the LiDAR-only limit (12%).
+  - P3 − P1, paired drive-level bootstrap: Pedestrian +1.43 [+0.02, +1.95], mAP +0.64
+    [−0.16, +0.91].
+  - P4 − P3: Cyclist −3.71 [−5.24, +0.85], past its threshold (1.5). P4 fails its own rule
+    whatever nuScenes shows; nuScenes-mini is still scored once, for the record.
+  - The fusion half of the rule (< 8% at 50% dropout) is checked with the H1 head trained on P3.
+  - The seeds disagree widely on Pedestrian (P3: 50.5 and 55.6).
 
 ## A3 — the fusion head trained on thinned scans (H0 / H1)
 - **Arms.** Two seeds each, on the P1 LiDAR model (train_core) and the YOLO v8m fine-tuned on
@@ -63,6 +79,17 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 
   The per-class fusion policy is then chosen on dev for the adopted head
   (`scripts/select_fusion_policy.py`).
+- **Outcome (2026-12-06): H1.** Dev, fusion mAP, two-seed means:
+
+  | Head | Clean | 50% dropout | 50% dropout, no camera |
+  |---|---|---|---|
+  | H0 | 65.52 | 51.06 | 49.06 |
+  | H1 | 66.27 | 51.84 | 49.83 |
+
+  - Clean per class, H1 against H0: Car +0.26, Pedestrian +0.90, Cyclist +1.07.
+  - Seeds vary by up to 3 mAP.
+  - On dev fusion trails LiDAR-only on Car (69.5 against 72.4) and leads on Cyclist (+3 to +5):
+    the case the per-class policy is for.
 
 ## A2 — CenterPillar (gates in ADR-012)
 - **Hypothesis.** A center-based head with a stride-1 path for small objects gains at least 3.0
