@@ -180,3 +180,57 @@ the camera during the warm-up, and the replays above show no stall.
 **The tracker.** A batched implementation (`tracker_backend: batched`) gives the same tracks. With
 the drive's object counts it is slower than the reference, 2.26 against 1.48 ms per scan, so the
 reference stays the default.
+
+## Update: a fixed-size second stage, and inputs that never wait (December 2026)
+
+Plan P4. With the LiDAR stage in one engine, the per-scan time went mostly to the host. The
+remaining costs were:
+- about sixty kernel launches from Python for the second stage;
+- a float copy of the image, made on the CPU;
+- an upload from pageable memory;
+- a camera-view crop that waited for its point count.
+
+Four changes, each checked for identical outputs:
+
+- **The second stage at a fixed size** (`perceptnet/models/fusion_stage.py`). The engine's
+  detections arrive padded to 100 rows, with their count on the GPU. ROI projection, ROIAlign,
+  the fusion head and the decoding run on all 100 rows, captured once per image size in a CUDA
+  graph and replayed; the count is read only when `predict()` returns the rows. A replay equals
+  the stage run eagerly, bit for bit, with no host synchronization (`tests/test_fusion_stage.py`,
+  on a GPU). Fusion AP on all 3,769 val frames is the same with and without it.
+- **The camera takes the image's bytes** (`network_input`). The node passes the decoded image in
+  a pinned buffer. The camera converts it on the GPU through a 256-entry table built with the
+  CPU path's own expression, so the network gets exactly the float path's input
+  (`tests/test_camera_input.py`, on CPU and GPU). The copy is a quarter of the size and does
+  not wait.
+- **The points are uploaded from a pinned buffer** reused every scan; each scan ends with a
+  device synchronization, so a buffer is never overwritten in flight.
+- **The camera-view crop happens in the engine's buffer.** `TRTLidarE2E` takes the crop's mask:
+  a running count on the GPU gives each kept point its slot, in order, and dropped points go to
+  a spare row the engine never reads. The engine sees exactly `points[keep]`, and the count
+  stays on the GPU (`scripts/plugin_parity.py e2e`: 41 of 41 scans bit for bit, no host
+  synchronization).
+
+Offline, drive 0015, fusion, RTX A5000, both runs profiled (`scripts/benchmark.py --node`):
+
+| Per scan | Before | After |
+|---|---|---|
+| Input: decode, pairing, image, upload, camera-view crop | 2.68 ms | 1.26 ms |
+| Model | 9.82 ms | 4.49 ms |
+| Copy back, tracking, objects | 2.93 ms | 1.55 ms |
+| Median / p99 | 15.49 / 18.71 ms | 7.39 / 9.39 ms |
+| Host synchronizations | 7 | 2 |
+
+The tracker's own code is unchanged; its share also depends on the CPU load of the shared node.
+
+The ROS 2 replay, same drive and engines:
+
+| Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
+|---|---|---|---|---|
+| – | 1x | 368 / 8 | 10 / 12 ms | 2 / 5 / 2 / 0 ms |
+| – | 2x | 359 / 17 | 9 / 12 ms | 2 / 4 / 2 / 0 ms |
+| ✓ | 1x | 368 / 8 | 13 / 18 ms | 2 / 4 / 3 / 4 ms |
+
+Every skipped scan is among the first 50, while the stream starts. Before these changes the replay
+took 13 / 16 ms at 1x, 12 / 17 ms at 2x and 19 / 23 ms with a viewer. The pipeline benchmark (stages in sequence, each
+synchronized) went from 8.58 to 5.20 ms per frame (README).

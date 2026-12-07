@@ -108,6 +108,34 @@ Full pipeline per frame, stage by stage (each stage synchronized; camera and LiD
 
 Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 81.26, Pedestrian 51.25, Cyclist 55.91) vs the TensorRT FP16 camera (Car 81.24, Pedestrian 51.26, Cyclist 55.91); deployed (trt-e2e-fp16 LiDAR engine and the camera engine) (Car 81.25, Pedestrian 51.42, Cyclist 55.92).
 
+**NVIDIA RTX A5000, fixed-size second stage from a CUDA graph, camera from image bytes (plan P4)** — torch 2.14.1+cu126, TensorRT 11.5.0.63; latency over 50 val frames, AP on 3769 val frames.
+
+| Metric | trt-e2e-fp16 |
+|---|---|
+| Latency p50 (ms) | 2.0 |
+| Latency p95 (ms) | 2.1 |
+| Latency p99 (ms) | 2.1 |
+| FPS | 488.3 |
+| Backbone+head p50 (ms) | — |
+| 3D AP Car Mod. (R40) | 75.31 |
+| 3D mAP Mod. (R40) | 59.77 |
+| BEV mAP Mod. (R40) | 67.14 |
+| Car AP drop vs FP32 | — |
+| mAP drop vs FP32 | — |
+
+Full pipeline per frame, stage by stage (each stage synchronized; camera and LiDAR could overlap on separate streams). LiDAR backend: trt-e2e-fp16 (most precise GPU backend whose Moderate 3D AP is within 1.0 of PyTorch FP32 on every class; a less precise one within that limit replaces it only when at least 10% faster end to end).
+
+| Stage | p50 (ms) | p95 (ms) | p99 (ms) | spec budget (ms) |
+|---|---|---|---|---|
+| Camera branch (YOLO v8m FPN, TensorRT FP16) | 2.03 | 2.04 | 2.09 | < 5 |
+| LiDAR branch (trt-e2e-fp16) | 1.86 | 1.89 | 1.90 | < 15 |
+| Fusion head (ROI + MLP + re-scoring) | 0.44 | 0.46 | 0.47 | < 5 with tracking |
+| Tracking (AB3DMOT, per class) | 0.88 | 1.59 | 1.66 | (in the fusion budget) |
+| **End-to-end (sequential)** | 5.20 | 5.94 | 5.99 | < 25 |
+| FPS (end-to-end, mean) | 190.3 | | | > 40 |
+
+Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 81.26, Pedestrian 51.25, Cyclist 55.91) vs the TensorRT FP16 camera (Car 81.24, Pedestrian 51.26, Cyclist 55.91); deployed (trt-e2e-fp16 LiDAR engine and the camera engine) (Car 81.25, Pedestrian 51.42, Cyclist 55.92).
+
 ## Modality robustness — KITTI val (3D AP R40, Moderate)
 
 _3769 val frames; every corruption is seeded per frame, so models see identical inputs._

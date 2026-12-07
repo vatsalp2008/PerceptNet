@@ -38,17 +38,43 @@ released weights are listed with the release that ships them.
   `configs/kitti_centerpillar.yaml`). It keeps PointPillars' pillars and backbone and adds
   CenterPoint-style center heads, with pedestrians and cyclists on a stride-1 path.
   `scripts/train_lidar.py`, evaluation and `PerceptNet` take either detector.
-- **Per-class fusion policies:** `class_policy` in `configs/fusion.yaml`, chosen on dev with
-  `scripts/cache_fusion_outputs.py` and `scripts/select_fusion_policy.py`.
+- **Per-class fusion policies:** per class, a score source and a box source, or passthrough
+  (the LiDAR detections unchanged). Chosen on dev with `scripts/cache_fusion_outputs.py` and
+  `scripts/select_fusion_policy.py` on the two-seed means, and recorded in the heads they were
+  chosen for (`scripts/set_fusion_policy.py`).
+  - `build_perceptnet` applies a head's own policy; `class_policy` in `configs/fusion.yaml`
+    overrides it, and `{}` forces the plain scoring.
+  - v1.0.0's head records none, so its behaviour is unchanged.
+- **Fixed-size second stage** (`perceptnet/models/fusion_stage.py`). With the end-to-end engine,
+  ROI projection, ROIAlign, the fusion head and decoding run on the engine's 100 padded
+  detections, replayed from a CUDA graph per image size. A replay equals the eager stage bit for
+  bit, and fusion AP on val is unchanged. The stage takes 0.44 ms, against 1.72 ms.
+- **Camera input as bytes** (`perceptnet.models.camera_branch.network_input`). An `(H, W, 3)`
+  uint8 image is uploaded as is and converted on the GPU through a table built with the CPU path's
+  own expression, giving the network the same input bit for bit. The camera stage takes 2.03 ms,
+  against 3.15 ms from float images.
+- **Masked point loads:** `TRTLidarE2E(points, keep=mask)` compacts the kept points in the engine's
+  buffer, in order, without the host learning their count. The ROS node uses it for the
+  camera-view crop.
+- **Cluster jobs:**
+  - `final_eval.sbatch`: the final models' one logged val evaluation;
+  - `fusion_policy.sbatch`: the policy selection;
+  - `latency_suite.sbatch`: engine parity, pipeline and node benchmarks;
+  - arms `h1p3`, `f3` and `fh` in `experiments.sh`.
+
+  Training logs report peak GPU memory.
 - **Comparing runs:** a paired drive-level bootstrap of two arms' dev results
   (`scripts/compare_arms.py`, `perceptnet/evaluation/bootstrap.py`, ADR-009).
 
 ### Changed
 
-- **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 13 ms per scan (16 ms p99) with
-  the end-to-end LiDAR engine, or 19 ms (23) with a viewer, down from 30 (41) in 1.0.0
-  ([ADR-007](docs/ADR-007-ros2.md)). With the network-only engine it takes 20 ms (23). The node
-  changes:
+- **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 10 ms per scan (12 ms p99) with
+  the end-to-end LiDAR engine, or 13 ms (18) with a viewer, down from 30 (41) in 1.0.0
+  ([ADR-007](docs/ADR-007-ros2.md)). With the network-only engine it took 20 ms (23). Host
+  synchronizations per scan went from 17 to 2. The node changes:
+  - the second stage at a fixed size, from a CUDA graph;
+  - the image passed as bytes and the points uploaded from pinned buffers, without waits;
+  - the camera-view crop compacted in the LiDAR engine's buffer;
   - scans cropped to the camera's view on the GPU;
   - the camera network on a second CUDA stream;
   - one copy back of the detections;
@@ -65,6 +91,12 @@ released weights are listed with the release that ships them.
   cyclists, so FP16 ships; INT8 engines remain available.
 - **Fusion stage on the GPU:** boxes are projected into the image where they are
   (`boxes_lidar_to_image_rois_torch`), so the fusion stage no longer copies them to the host.
+  The full pipeline (stages in sequence) takes 5.20 ms per frame (5.99 ms p99), against 8.58
+  ms. `scripts/benchmark.py` now times the path `predict()` runs.
+- **Val tracking is logged:** `scripts/track.py` needs `--final --reason` to score AB3DMOT's
+  validation sequences, as `evaluate.py` and `robustness.py` do for val frames (ADR-009).
+- **Cluster placement:** `launch.sh` tries `sharing`'s H200 and H100 first, and counts every job
+  already queued for a GPU type before calling it free.
 - **Deterministic reference.** Stable sorts in decoding and NMS, pillar-cap ties broken by cell,
   and explicit float32 reciprocals where PyTorch's CPU and CUDA kernels divided differently. The
   GPU outputs, and so every published number, are unchanged.

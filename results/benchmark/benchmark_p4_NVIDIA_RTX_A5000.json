@@ -1,0 +1,178 @@
+{
+  "meta": {
+    "gpu": "NVIDIA RTX A5000",
+    "torch": "2.14.1+cu126",
+    "frames_latency": 50,
+    "eval_frames": 3769,
+    "eval_split": "val",
+    "int8_calibration": "entropy",
+    "int8_keep_fp16": [],
+    "tensorrt": "11.5.0.63",
+    "title": "fixed-size second stage from a CUDA graph, camera from image bytes (plan P4)",
+    "sources": {
+      "trt-e2e-fp16, pipeline": "one run (cluster/explorer/latency_suite.sbatch, TAG=p4), v1.0.0's models"
+    }
+  },
+  "results": {
+    "trt-e2e-fp16": {
+      "end_to_end": {
+        "label": "trt-e2e-fp16",
+        "runs": 500,
+        "p50_ms": 2.0420998334884644,
+        "p95_ms": 2.1003625355660915,
+        "p99_ms": 2.1234464831650257,
+        "mean_ms": 2.0478017330169678,
+        "min_ms": 2.0071715116500854,
+        "max_ms": 2.1693427115678787,
+        "fps": 488.328525109083
+      },
+      "dense": null,
+      "ap3d_moderate_R40": {
+        "Car": 75.31164019542203,
+        "Pedestrian": 44.88604207303865,
+        "Cyclist": 59.107059404976056
+      },
+      "map3d_moderate_R40": 59.76824722447892,
+      "apbev_moderate_R40": {
+        "Car": 87.3611746002036,
+        "Pedestrian": 49.84702230271061,
+        "Cyclist": 64.2229322301573
+      }
+    }
+  },
+  "pipeline": {
+    "lidar_backend": "trt-e2e-fp16",
+    "lidar_backend_rule": "most precise GPU backend whose Moderate 3D AP is within 1.0 of PyTorch FP32 on every class; a less precise one within that limit replaces it only when at least 10% faster end to end",
+    "camera_backend": "TensorRT FP16",
+    "stages": {
+      "camera": {
+        "p50_ms": 2.0264163613319397,
+        "p95_ms": 2.0447656512260437,
+        "p99_ms": 2.08610400557518,
+        "mean_ms": 2.024063759793838
+      },
+      "lidar": {
+        "p50_ms": 1.864016056060791,
+        "p95_ms": 1.8909101374447346,
+        "p99_ms": 1.9004029780626297,
+        "mean_ms": 1.8651600368320942
+      },
+      "fusion": {
+        "p50_ms": 0.44251512736082077,
+        "p95_ms": 0.45538973063230515,
+        "p99_ms": 0.47004118561744684,
+        "mean_ms": 0.44383570551872253
+      },
+      "tracking": {
+        "p50_ms": 0.8773272857069969,
+        "p95_ms": 1.5863639302551746,
+        "p99_ms": 1.656716875731945,
+        "mean_ms": 0.9217903080085913
+      },
+      "end_to_end": {
+        "p50_ms": 5.204387940466404,
+        "p95_ms": 5.936501640826464,
+        "p99_ms": 5.985995531082153,
+        "mean_ms": 5.254849810153246,
+        "fps": 190.30039603945164
+      }
+    },
+    "image_input": "uint8 HWC, pinned",
+    "stages_float_image": {
+      "camera": {
+        "p50_ms": 3.14535666257143,
+        "p95_ms": 3.1654007732868195,
+        "p99_ms": 3.204393945634365,
+        "mean_ms": 3.147802297025919
+      },
+      "lidar": {
+        "p50_ms": 1.8523121252655983,
+        "p95_ms": 1.8785267136991024,
+        "p99_ms": 1.8862229213118553,
+        "mean_ms": 1.853858722994725
+      },
+      "fusion": {
+        "p50_ms": 0.4384322091937065,
+        "p95_ms": 0.45213978737592697,
+        "p99_ms": 0.46328986063599575,
+        "mean_ms": 0.43977751086155575
+      },
+      "tracking": {
+        "p50_ms": 0.8718613535165787,
+        "p95_ms": 1.587280910462141,
+        "p99_ms": 1.6669967211782932,
+        "mean_ms": 0.9289218237002691
+      },
+      "end_to_end": {
+        "p50_ms": 6.315228529274464,
+        "p95_ms": 7.054702658206224,
+        "p99_ms": 7.133429534733295,
+        "mean_ms": 6.370360354582469,
+        "fps": 156.97699099245742
+      }
+    },
+    "stages_pytorch_camera": {
+      "camera": {
+        "p50_ms": 8.703826926648617,
+        "p95_ms": 8.942921832203865,
+        "p99_ms": 9.18509554117918,
+        "mean_ms": 8.7308654623727
+      },
+      "lidar": {
+        "p50_ms": 1.856270246207714,
+        "p95_ms": 1.8802276812493801,
+        "p99_ms": 1.9022631645202637,
+        "mean_ms": 1.8580977121988933
+      },
+      "fusion": {
+        "p50_ms": 0.4439232870936394,
+        "p95_ms": 0.4623360000550747,
+        "p99_ms": 0.4749363847076893,
+        "mean_ms": 0.44551095614830655
+      },
+      "tracking": {
+        "p50_ms": 0.8929679170250893,
+        "p95_ms": 1.6103744506835938,
+        "p99_ms": 1.672605685889721,
+        "mean_ms": 0.9477243013679981
+      },
+      "end_to_end": {
+        "p50_ms": 11.951764114201069,
+        "p95_ms": 12.620263081043959,
+        "p99_ms": 12.869486007839441,
+        "mean_ms": 11.982198432087898,
+        "fps": 83.45713899396256
+      }
+    },
+    "fusion_checkpoint": "checkpoints/fusion/fusion_head.pth",
+    "budget_ms": {
+      "camera": 5.0,
+      "lidar": 15.0,
+      "fusion+tracking": 5.0,
+      "end_to_end": 25.0
+    },
+    "fusion_ap3d_moderate_R40": {
+      "pytorch_camera": {
+        "Car": 81.25536931707667,
+        "Pedestrian": 51.25030532828298,
+        "Cyclist": 55.90976607847477
+      },
+      "tensorrt_camera": {
+        "Car": 81.24375808632631,
+        "Pedestrian": 51.2593793961997,
+        "Cyclist": 55.90986376787418
+      },
+      "deployed": {
+        "Car": 81.24774977085562,
+        "Pedestrian": 51.419455436940375,
+        "Cyclist": 55.91644418474525
+      },
+      "frames": 3769,
+      "deployed_unpadded_second_stage": {
+        "Car": 81.24774977085562,
+        "Pedestrian": 51.419455436940375,
+        "Cyclist": 55.91644418474525
+      }
+    }
+  }
+}

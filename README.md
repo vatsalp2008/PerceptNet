@@ -28,7 +28,7 @@ renders the whole drive.*
 >
 > **Met:** fusion beats LiDAR-only by +3.0 mAP (Car +5.9, Pedestrian +6.3); LiDAR-only Car
 > reaches 75.3 (> 75); with half the LiDAR points dropped, fusion loses 7% of its mAP (< 8%);
-> the full pipeline runs in 8.6 ms (117.7 FPS) on an RTX A5000, inside every per-stage budget,
+> the full pipeline runs in 5.2 ms (190 FPS) on an RTX A5000, inside every per-stage budget,
 > with the whole LiDAR stage in one TensorRT engine (2.1 ms); FP16 ships (INT8 is 20% faster but
 > loses about 1.5 AP on pedestrians and cyclists);
 > the ROS 2 node keeps up with the 10 Hz sensor, fusing each scan with its own camera image;
@@ -160,21 +160,30 @@ and INT8 loses about 1.5 on pedestrians and cyclists ([ADR-004](docs/ADR-004-ten
 The v1.0.0 measurements with the network-only engines, PyTorch on the CPU (769 ms per frame)
 included, are in [`results/RESULTS.md`](results/RESULTS.md).
 
-Full pipeline with the TensorRT FP16 engines, one frame at a time (20 warm-up and 300 timed runs
-over 50 val frames, a CUDA sync around each stage):
+Full pipeline with the TensorRT FP16 engines, one frame at a time, the image given as its decoded
+bytes as the ROS node gives it (one warm-up pass over the 50 val frames, then 300 timed runs, a
+CUDA sync around each stage;
+[`results/benchmark/benchmark_p4_NVIDIA_RTX_A5000.json`](results/benchmark/benchmark_p4_NVIDIA_RTX_A5000.json)):
 
 | Stage | p50 (ms) | p99 (ms) | Spec budget (ms) |
 |---|---|---|---|
-| Camera: YOLO v8m backbone + FPN | 3.27 | 4.16 | < 5 |
-| LiDAR: one engine, points to detections and features | 2.11 | 2.18 | < 15 |
-| Fusion head: ROI projection, ROIAlign, MLP, re-scoring | 1.72 | 2.01 | < 5 with tracking |
-| Tracking: AB3DMOT, three classes | 1.20 | 2.17 | |
-| **End to end, stages in sequence** | **8.58** | **10.00** | **< 25** |
-| FPS (mean) | **117.7** | | > 40 |
+| Camera: YOLO v8m backbone + FPN, from the image's bytes | 2.03 | 2.09 | < 5 |
+| LiDAR: one engine, points to detections and features | 1.86 | 1.90 | < 15 |
+| Fusion head: ROI projection, ROIAlign, MLP, re-scoring, one CUDA graph | 0.44 | 0.47 | < 5 with tracking |
+| Tracking: one copy to the host, AB3DMOT, three classes | 0.88 | 1.66 | |
+| **End to end, stages in sequence** | **5.20** | **5.99** | **< 25** |
+| FPS (mean) | **190.3** | | > 40 |
 
-The pipeline took 17.45 ms (57.6 FPS) with the network-only LiDAR engine. The deployed engines
-leave fusion AP where it was: 81.25 / 51.42 / 55.92 against 81.26 / 51.25 / 55.91 in PyTorch
-(Car / Pedestrian / Cyclist).
+- **The second stage runs at a fixed size.** It works on the LiDAR engine's 100 padded
+  detections, so it is captured once per image size in a CUDA graph and replayed: one launch
+  instead of about sixty from Python. The detection count is read only at the end.
+- **The camera takes the image's bytes** and converts them on the GPU through a 256-entry table
+  that gives the network exactly the float path's input. From float images the camera takes
+  3.15 ms.
+- **Earlier timings.** Before these changes the pipeline took 8.58 ms; with the network-only
+  LiDAR engine, 17.45 ms (57.6 FPS).
+- **Accuracy is unchanged.** Fusion AP is 81.25 / 51.42 / 55.92 (Car / Pedestrian / Cyclist)
+  with and without the fixed-size stage, against 81.26 / 51.25 / 55.91 in PyTorch.
 
 ### Modality robustness — KITTI val, Moderate 3D AP (R40)
 
@@ -260,9 +269,9 @@ subscribers standing in for RViz):
 
 | GPU, backend | Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
 |---|---|---|---|---|---|
-| RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 367 / 9 | 13 / 16 ms | 3 / 8 / 3 / 0 ms |
-| RTX A5000, TensorRT FP16, one LiDAR engine | – | 2x | 356 / 20 | 12 / 17 ms | 3 / 7 / 3 / 0 ms |
-| RTX A5000, TensorRT FP16, one LiDAR engine | ✓ | 1x | 366 / 10 | 19 / 23 ms | 3 / 8 / 3 / 5 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 368 / 8 | 10 / 12 ms | 2 / 5 / 2 / 0 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | – | 2x | 359 / 17 | 9 / 12 ms | 2 / 4 / 2 / 0 ms |
+| RTX A5000, TensorRT FP16, one LiDAR engine | ✓ | 1x | 368 / 8 | 13 / 18 ms | 2 / 4 / 3 / 4 ms |
 | RTX A5000, TensorRT FP16, network-only engine | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
 | RTX A5000, TensorRT FP16, network-only engine | ✓ | 1x | 368 / 8 | 25 / 32 ms | 3 / 15 / 3 / 5 ms |
 | V100, PyTorch | – | 1x | 367 / 9 | 36 / 39 ms | 3 / 31 / 3 / 0 ms |
@@ -276,6 +285,13 @@ subscribers standing in for RViz):
   to 13 ms (16 ms p99). The node's warm-up also runs the second stage on synthetic proposals:
   an engine keeps its own score threshold, so the empty warm-up scan no longer reaches ROIAlign
   and the fusion head, and the first real scan paid their set-up (25 s on a fresh node).
+- **Nothing in a scan waits for the host any more, which took 3 ms more off.** The changes:
+  - the second stage runs at a fixed size from a CUDA graph;
+  - the camera network takes the image's bytes;
+  - the points' upload and camera-view crop no longer wait for their count.
+
+  A scan now takes 10 ms (12 ms p99), against 13 (16) before, with 2 host synchronizations
+  instead of 7 ([ADR-007](docs/ADR-007-ros2.md)).
 - **The host was the bottleneck, not the model.** The same replay first took 46 ms per scan on
   the A5000 (76 ms p99), and the model 19 of it. Most of the rest came from two thread pools on
   the job's six CPUs: after each NumPy matrix product OpenBLAS's threads kept spinning, and
