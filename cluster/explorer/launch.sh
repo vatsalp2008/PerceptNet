@@ -41,6 +41,13 @@ free_gpus() {  # <partition> <gpu type>: idle GPUs of that type on usable nodes
     END { print free + 0 }'
 }
 
+unclaimed_gpus() {  # <partition> <gpu type>: free_gpus minus this user's jobs already queued for
+  # that type there (back-to-back submissions would otherwise all count the same idle GPU)
+  local queued
+  queued=$(squeue -u "$USER" -h -t PD -p "$1" -o "%b" | grep -c "gpu:$2:" || true)
+  echo $(( $(free_gpus "$1" "$2") - queued ))
+}
+
 starts_soon() {  # <placement args...>: does Slurm expect this job to start within the slack?
   local est
   est=$(sbatch --test-only "$@" ${TEST_ARGS[@]+"${TEST_ARGS[@]}"} "$JOB" 2>&1 \
@@ -64,7 +71,7 @@ choice=()
 if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
   for t in h200 a100; do
     try=(-p gpu --gres=gpu:$t:1 --time=03:10:00 --nice=1000 --export=ALL,TIME_BUDGET_MIN=180)
-    if [ "$(free_gpus gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+    if [ "$(unclaimed_gpus gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")
       break
     fi
@@ -73,7 +80,7 @@ fi
 if [ ${#choice[@]} -eq 0 ] && [ "$sharing_train" -lt "$SHARING_TRAIN_SLOTS" ] && [ "$sharing_all" -lt 2 ]; then
   for t in h200 h100 a100 l40s l40 a6000; do
     try=(-p sharing --gres=gpu:$t:1 --time=00:59:00 --export=ALL,TIME_BUDGET_MIN=52)
-    if [ "$(free_gpus sharing $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+    if [ "$(unclaimed_gpus sharing $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")
       break
     fi
@@ -82,7 +89,7 @@ fi
 if [ ${#choice[@]} -eq 0 ] && [ "$courses_running" -lt "$COURSES_SLOTS" ]; then
   for t in v100-sxm2 p100; do
     try=(-p courses-gpu --gres=gpu:$t:1 --time=08:00:00 --export=ALL,TIME_BUDGET_MIN=460)
-    if [ "$(free_gpus courses-gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
+    if [ "$(unclaimed_gpus courses-gpu $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")
       break
     fi

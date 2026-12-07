@@ -29,11 +29,14 @@
 #   f3  the final PointPillars: p3's recipe on the full train split, seed 0. Its in-training
 #       validation runs on dev, which it trained on (a progress signal only): val is scored once,
 #       by scripts/evaluate.py --final, and logged
+#   fh  the final fusion head: h1's recipe on f3's model of the same seed and the YOLO v8m
+#       fine-tuned on the full train split, its last epoch (its best.pt was picked on val)
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
-# A2 for the CenterPillar arms (model cp; pp otherwise).
+# A2 for the CenterPillar arms (model cp; pp otherwise), A3 for the fusion heads (model fh), F1 for
+# the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3 or f3}; shift
+ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, f3 or fh}; shift
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -60,12 +63,17 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
-if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ]; then
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ]; then
   R=${RUNS:-/scratch/$USER/perceptnet_runs}
+  RUN=A3-fh-$ARM-core-s$SEED
   [ "$ARM" = h1p3 ] && LIDAR_RUN=B3-pp-p3-core-s$SEED
-  export LIDAR_RUN=${LIDAR_RUN:-B1-pp-p1-core-s0}
+  if [ "$ARM" = fh ]; then
+    LIDAR_RUN=F1-pp-f3-train-s$SEED
+    CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m/weights/last.pt}
+    RUN=F1-fh-h1-train-s$SEED
+  fi
+  export RUN LIDAR_RUN=${LIDAR_RUN:-B1-pp-p1-core-s0}
   export CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m_core/weights/last.pt}
-  export RUN=A3-fh-$ARM-core-s$SEED
   export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
   [ "$ARM" != h0 ] && EXTRA+=" --set train.point_dropout_prob=0.5 targets.jitter_min_points=5"
   echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"

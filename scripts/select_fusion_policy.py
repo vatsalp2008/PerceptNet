@@ -1,9 +1,12 @@
 #!/usr/bin/env python
 """Choose the per-class fusion policy on dev from cached head outputs (plan A3, ADR-009).
 
-    python scripts/select_fusion_policy.py --cache outputs/fusion_cache/h0 --data-root /path/to/kitti
+    python scripts/select_fusion_policy.py --cache outputs/fusion_cache/h1_s0 outputs/fusion_cache/h1_s1 \
+        --data-root /path/to/kitti
 
-Inputs are the caches of ``scripts/cache_fusion_outputs.py``: one per robustness scenario.
+Inputs are the caches of ``scripts/cache_fusion_outputs.py``: one directory per seed, holding one
+file per robustness scenario. The rule runs on the seeds' mean AP (ADR-009: decisions on
+two-seed means); each seed's scores are in the report as well.
 Each class can take one of these presets:
 
 * geometric mean of LiDAR and head scores, refined box (the first fusion model's choice);
@@ -77,29 +80,49 @@ def lidar_only(rec):
     return {k: rec.get(k, torch.zeros(0)) for k in ("boxes", "scores", "labels")}
 
 
+def mean_rows(rows: list) -> dict:
+    """Average ``{policy: {class: AP, "mAP": ...}}`` rows (one per seed)."""
+    return {n: {k: float(np.mean([r[n][k] for r in rows])) for k in rows[0][n]} for n in rows[0]}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--cache", required=True, help="directory of <scenario>.pt from cache_fusion_outputs.py")
+    p.add_argument("--cache", required=True, nargs="+",
+                   help="directories of <scenario>.pt from cache_fusion_outputs.py, one per seed")
     p.add_argument("--data-root", required=True)
-    p.add_argument("--out", default=None, help="report JSON (default: <cache>/policy.json)")
+    p.add_argument("--out", default=None,
+                   help="report JSON (default: <cache>/policy.json; with several seeds, next to the first)")
     args = p.parse_args(argv)
-    caches = {f.stem: torch.load(f, weights_only=False) for f in sorted(Path(args.cache).glob("*.pt"))}
-    if "full" not in caches:
-        raise SystemExit("the cache needs the 'full' scenario")
-    classes = tuple(caches["full"]["classes"])
-    ids = [r["frame_id"] for r in caches["full"]["frames"]]
+    seeds = [{f.stem: torch.load(f, weights_only=False) for f in sorted(Path(d).glob("*.pt"))} for d in args.cache]
+    for d, caches in zip(args.cache, seeds):
+        if "full" not in caches:
+            raise SystemExit(f"{d}: the cache needs the 'full' scenario")
+    scenarios = [s for s in seeds[0] if all(s in c for c in seeds)]
+    classes = tuple(seeds[0]["full"]["classes"])
+    ids = [r["frame_id"] for r in seeds[0]["full"]["frames"]]
+    for d, caches in zip(args.cache, seeds):
+        if tuple(caches["full"]["classes"]) != classes or [r["frame_id"] for r in caches["full"]["frames"]] != ids:
+            raise SystemExit(f"{d}: the seeds' caches must cover the same classes and frames")
     data = KITTIDataset(args.data_root, "training", classes=classes, frame_ids=ids, load_image=False)
     gt = [data.get_annotation(fid) for fid in ids]
-    report = {"scenarios": {}, "rule": f"best full-sensor AP within {TOLERANCE} AP of LiDAR-only in every scenario"}
-    for scen, cache in caches.items():
-        frames = cache["frames"]
-        row = {"lidar_only": evaluate(frames, lidar_only, data, classes, gt)}
-        for name, preset in PRESETS.items():
-            if name != "passthrough":
-                policy = parse_class_policy({c: preset for c in classes}, list(classes))
-                row[name] = evaluate(frames, Decoder(policy, "head"), data, classes, gt)
-        report["scenarios"][scen] = row
-        print(scen, {k: round(v["mAP"], 2) for k, v in row.items()}, flush=True)
+    report = {"seeds": [str(d) for d in args.cache],
+              "rule": f"best full-sensor AP within {TOLERANCE} AP of LiDAR-only in every scenario (seed means)"}
+    per_seed = []
+    for d, caches in zip(args.cache, seeds):
+        rows = {}
+        for scen in scenarios:
+            frames = caches[scen]["frames"]
+            row = {"lidar_only": evaluate(frames, lidar_only, data, classes, gt)}
+            for name, preset in PRESETS.items():
+                if name != "passthrough":
+                    policy = parse_class_policy({c: preset for c in classes}, list(classes))
+                    row[name] = evaluate(frames, Decoder(policy, "head"), data, classes, gt)
+            rows[scen] = row
+            print(d, scen, {k: round(v["mAP"], 2) for k, v in row.items()}, flush=True)
+        per_seed.append(rows)
+    report["scenarios"] = {scen: mean_rows([rows[scen] for rows in per_seed]) for scen in scenarios}
+    if len(per_seed) > 1:
+        report["per_seed"] = per_seed
     chosen = {}
     for c in classes:
         ok = [n for n in PRESETS if n != "passthrough"
@@ -111,17 +134,23 @@ def main(argv=None):
     policy_cfg = {c: (dict(PRESETS[n]) if isinstance(PRESETS[n], dict) else PRESETS[n]) for c, n in chosen.items()}
     policy = parse_class_policy(policy_cfg, list(classes))
     # without an image: keep the head on zero-filled features only where it does not lose to LiDAR-only
-    head_without_camera = {s: evaluate(caches[s]["frames"], Decoder(policy, "head"), data, classes, gt)["mAP"]
-                           for s in CAMERA_DROPOUT if s in caches}
+    head_without_camera = {
+        s: float(np.mean([evaluate(caches[s]["frames"], Decoder(policy, "head"), data, classes, gt)["mAP"]
+                          for caches in seeds]))
+        for s in CAMERA_DROPOUT if s in scenarios}
     no_camera = "head" if all(m >= report["scenarios"][s]["lidar_only"]["mAP"]
                               for s, m in head_without_camera.items()) else "lidar"
     report["head_without_camera_mAP"] = head_without_camera
     final = {}
-    for scen, cache in caches.items():
-        final[scen] = {"fusion": evaluate(cache["frames"], Decoder(policy, no_camera), data, classes, gt),
+    for scen in scenarios:
+        fused = [evaluate(caches[scen]["frames"], Decoder(policy, no_camera), data, classes, gt) for caches in seeds]
+        final[scen] = {"fusion": mean_rows([{"f": f} for f in fused])["f"],
                        "lidar_only": report["scenarios"][scen]["lidar_only"]}
+        if len(seeds) > 1:
+            final[scen]["fusion_per_seed"] = fused
     report.update({"chosen": chosen, "no_camera": no_camera, "chosen_policy_scores": final})
-    out = Path(args.out or Path(args.cache) / "policy.json")
+    default = Path(args.cache[0]) / "policy.json" if len(args.cache) == 1 else Path(args.cache[0]).parent / "policy.json"
+    out = Path(args.out) if args.out else default
     out.write_text(json.dumps(report, indent=2) + "\n")
     print("\nchosen:", chosen, "no_camera:", no_camera)
     for scen, r in final.items():

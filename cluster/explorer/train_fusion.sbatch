@@ -15,6 +15,11 @@
 source cluster/explorer/common.sh
 LIDAR_RUN=${LIDAR_RUN:-pointpillars}
 RUN=${RUN:-fusion${NO_CAMERA:+_no_camera}}
+# a head trained on a LiDAR model that is still training would silently use unfinished weights
+if [ -f "$RUNS/$LIDAR_RUN/last.pth" ] && [ ! -f "$RUNS/$LIDAR_RUN/DONE" ]; then
+  echo "LiDAR run $LIDAR_RUN has not finished (no DONE file)" >&2
+  exit 1
+fi
 python scripts/train_fusion.py --data-root "$DATA_ROOT" --lidar-checkpoint "$RUNS/$LIDAR_RUN/pointpillars.pth" \
     --checkpoint-dir "$RUNS/$RUN" --resume auto --workers $((SLURM_CPUS_PER_TASK - 1)) \
     --time-budget-min "${TIME_BUDGET_MIN:-460}" \

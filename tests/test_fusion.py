@@ -356,6 +356,18 @@ def test_policy_selection_on_synthetic_caches(tmp_path):
     final = report["chosen_policy_scores"]["full"]
     assert final["fusion"]["Cyclist"] == final["lidar_only"]["Cyclist"]      # exactly LiDAR-only
 
+    # two seeds: the rule runs on their mean AP, and each seed's scores are reported
+    cache2 = tmp_path / "cache_s1"
+    cache2.mkdir()
+    frames2 = [{**f, "box_refine": f["box_refine"] * 0.5} for f in frames]
+    torch.save({"scenario": "full", "classes": ("Car", "Pedestrian", "Cyclist"), "frames": frames2}, cache2 / "full.pt")
+    sel.main(["--cache", str(cache), str(cache2), "--data-root", str(fixture)])
+    report2 = json.loads((tmp_path / "policy.json").read_text())
+    assert report2["chosen"]["Cyclist"] == "passthrough" and len(report2["per_seed"]) == 2
+    full2 = report2["chosen_policy_scores"]["full"]
+    seeds_ap = [s["Car"] for s in full2["fusion_per_seed"]]
+    assert full2["fusion"]["Car"] == pytest.approx(sum(seeds_ap) / 2)
+
 
 def test_second_stage_warm_up_reaches_roialign_and_the_head():
     # an end-to-end LiDAR engine keeps its own score threshold, so a synthetic scan gives no
