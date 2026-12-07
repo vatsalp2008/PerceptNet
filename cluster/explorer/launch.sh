@@ -8,9 +8,10 @@
 #   1. H200, then A100 on `gpu` -- only if none of this user's other jobs are pending on
 #      gpu/gpu-short (they keep priority) and a per-user slot is free. Such segments are
 #      short (3 h) and --nice'd, so any job submitted later waits at most one segment.
-#   2. otherwise the fastest free GPU on `sharing` faster than a V100 (A100, L40S, L40, A6000), in
-#      1 h segments; training may hold at most SHARING_TRAIN_SLOTS of the partition's two
-#      per-user slots, so profiling jobs on its A5000s are never locked out.
+#   2. otherwise the fastest free GPU on `sharing` faster than a V100 (H200, H100, A100, L40S,
+#      L40, A6000), in 1 h segments; training may hold at most SHARING_TRAIN_SLOTS of the
+#      partition's two per-user slots, so profiling jobs on its A5000s are never locked out
+#      (a pending profiling job also counts against the two, so it gets the next free slot).
 #   3. otherwise V100, then P100 on `courses-gpu` (8 h segments), if a per-user slot is free
 #      there (`sbatch --test-only` ignores per-user limits, so without a slot a typed request
 #      would only wait in the queue and then start on the slower type it named).
@@ -70,7 +71,7 @@ if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
   done
 fi
 if [ ${#choice[@]} -eq 0 ] && [ "$sharing_train" -lt "$SHARING_TRAIN_SLOTS" ] && [ "$sharing_all" -lt 2 ]; then
-  for t in a100 l40s l40 a6000; do
+  for t in h200 h100 a100 l40s l40 a6000; do
     try=(-p sharing --gres=gpu:$t:1 --time=00:59:00 --export=ALL,TIME_BUDGET_MIN=52)
     if [ "$(free_gpus sharing $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")

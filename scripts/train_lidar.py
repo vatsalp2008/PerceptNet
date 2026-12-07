@@ -362,7 +362,10 @@ def main(argv=None):
                         extra={"run": manifest, "rng": rng_state()})
         torch.save(model.state_dict(), ckpt_dir / "pointpillars.pth")
         epoch_times.append(time.time() - t_epoch)
-        print(f"epoch {epoch + 1}/{epochs} done in {epoch_times[-1]:.0f}s; saved {ckpt_dir / 'last.pth'}",
+        # peak training memory, so a run's needs are known before it lands on a smaller GPU
+        peak = (f"; peak GPU memory {torch.cuda.max_memory_allocated(device) / 2**30:.1f} GiB"
+                if device.type == "cuda" else "")
+        print(f"epoch {epoch + 1}/{epochs} done in {epoch_times[-1]:.0f}s{peak}; saved {ckpt_dir / 'last.pth'}",
               flush=True)
 
         last = epoch + 1 == epochs
