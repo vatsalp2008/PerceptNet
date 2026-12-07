@@ -474,15 +474,6 @@ def run_e2e(args, spec) -> bool:
                       and bool((second["labels"][n:] == -1).all()) and not second["features"][n:].any())
             if not (all(torch.equal(first[k], second[k]) for k in first) and padded):
                 bad.append(label)
-            # a masked load (the ROS node's camera-view crop on the GPU) equals indexing first
-            keep = (torch.rand(len(pts), generator=gen) < 0.7).cuda()
-            indexed = {k: v.clone() for k, v in runner(pts[keep]).items()}
-            with profiling.count_syncs() as counted:
-                masked = runner(pts, keep=keep)
-            torch.cuda.synchronize()
-            masked_syncs += counted["n"]
-            if not all(torch.equal(indexed[k], masked[k]) for k in indexed):
-                bad_masked.append(label)
             with torch.no_grad():
                 ref = net.propose(pts)
             got = {"boxes": second["boxes"][:n], "labels": second["labels"][:n].long()}
@@ -494,6 +485,16 @@ def run_e2e(args, spec) -> bool:
                 score_diff.append(abs(float(second["scores"][i] - ref["scores"][j])))
                 box_diff.append(float((second["boxes"][i] - ref["boxes"][j]).abs().max()))
                 feat_diff.append(float((second["features"][i] - ref["features"][j]).abs().max()))
+            # a masked load (the ROS node's camera-view crop on the GPU) equals indexing first; last,
+            # since the runner's outputs are reused buffers and `second` points into them
+            keep = (torch.rand(len(pts), generator=gen) < 0.7).cuda()
+            indexed = {k: v.clone() for k, v in runner(pts[keep]).items()}
+            with profiling.count_syncs() as counted:
+                masked = runner(pts, keep=keep)
+            torch.cuda.synchronize()
+            masked_syncs += counted["n"]
+            if not all(torch.equal(indexed[k], masked[k]) for k in indexed):
+                bad_masked.append(label)
         q = lambda v: f"{np.percentile(v, 99):.2e}" if v else "-"  # noqa: E731
         print(f"e2e {precision}: {len(scans) - len(bad)} of {len(scans)} scans reproducible and padded as specified; "
               f"{syncs} host synchronizations in {len(scans)} engine calls")
