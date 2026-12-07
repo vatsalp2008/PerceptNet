@@ -271,6 +271,7 @@ def test_tracker_inputs_take_the_better_detections_only_when_held_out_agrees(tmp
         assert 1 - n_err / sum(e["num_gt"] for e in errors) == pytest.approx(row["mota"])
     held = car["held_out_pooled"]                       # diagnostic: chosen without each held-out sequence
     assert held["picks"] == ["better", "better"] and held["mota_pick"] > held["mota_base"]
+    assert held["mota"]["better"] == held["mota_pick"] and held["mota"]["today"] == held["mota_base"]
     # one sequence: nothing can be held out, so today's input stays
     load("compare_tracker_inputs").main(["--root", str(tmp_path), "--sources", *sources, "--seqs", "0",
                                          "--classes", "Car", "--out", str(out)])
