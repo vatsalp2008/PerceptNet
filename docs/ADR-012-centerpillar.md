@@ -1,7 +1,8 @@
 # ADR-012: CenterPillar, a second LiDAR detector for small objects
 
-**Status:** Proposed (December 2026). Gates C0 (latency) and C2 (it trains) passed; C3, two seeds
-of full-length training on train_core, decides whether it ships.
+**Status:** Stopped at gate C3 (December 2026). It passed C0 (latency) and C2 (it trains), but with
+full-length training it did not gain on pedestrians: −0.56 Pedestrian AP on dev against PointPillars
+P3, and −6.07 on cyclists. It does not ship; the code stays, tested, for future work.
 
 ## Context
 
@@ -66,7 +67,7 @@ heads stands in for them (`dense_backend`).
 |---|---|---|---|
 | C0 | LiDAR stage on an RTX A5000 with a TensorRT FP16 network, before training | ≤ 13 ms (budget 15) | passed: 9.22 ms p50, 10.78 p99 |
 | C2 | 20 epochs on train_core (`experiments.sh c1s`, P1's data recipe) | it trains: losses fall, dev AP well above zero | passed: dev 3D AP 66.76 / 50.13 / 71.04, mAP 62.64 |
-| C3 | two seeds × 80 epochs on train_core (`experiments.sh c3`), with the data recipe PointPillars adopted in B3 (P3) | go if Pedestrian ≥ +3.0 dev AP over P3 with Car and Cyclist ≥ −1.0; iterate once at +1.5–3.0; stop below +1.5 | running |
+| C3 | two seeds × 80 epochs on train_core (`experiments.sh c3`), with the data recipe PointPillars adopted in B3 (P3) | go if Pedestrian ≥ +3.0 dev AP over P3 with Car and Cyclist ≥ −1.0; iterate once at +1.5–3.0; stop below +1.5 | **stop**: Car −1.08, Pedestrian −0.56, Cyclist −6.07 (two seeds, dev) |
 
 C3 was first written against P1. B3 then adopted P3 for PointPillars, so C3 was moved to P3's
 recipe and P3 as the baseline before it ran (`experiments/hypotheses.md`).

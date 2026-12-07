@@ -18,3 +18,4 @@ A3-fh-h1p3-core-s1,A3,fh,h1p3,train_core,dev,1,done,72.62,55.62,82.66,70.30,fusi
 A2-cp-c3-core-s1,A2,cp,c3,train_core,dev,1,done,71.80,52.25,70.49,64.84,gate C3 (P3 data recipe; 80 epochs)
 F1-pp-f3-train-s0,F1,pp,p3,train,val,0,done,,,,,val 78.76 / 48.34 / 62.82; mAP 63.31 (the logged final evaluation)
 F1-fh-h1-train-s0,F1,fh,h1,train,val,0,done,,,,,val fusion 78.76 / 48.34 / 56.66; mAP 61.25; image removed: Cyclist 64.40
+A2-cp-c3-core-s0,A2,cp,c3,train_core,dev,0,done,71.38,52.31,66.73,63.47,gate C3 (P3 data recipe; 80 epochs): stop

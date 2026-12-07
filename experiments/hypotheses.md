@@ -186,6 +186,20 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 
   The comparison is `compare_arms`'s two-seed means with the paired drive-level bootstrap, as
   in B1 and B3.
+- **Outcome (2026-12-07): stop.** Two seeds × 80 epochs, P3's data recipe, against P3, dev:
+
+  | | P3 | C3 | C3 − P3 | 95% interval |
+  |---|---|---|---|---|
+  | Car | 72.66 | 71.59 | −1.08 | [−2.40, +1.22] |
+  | Pedestrian | 52.94 | 52.38 | −0.56 | [−3.58, +0.99] |
+  | Cyclist | 74.72 | 68.65 | −6.07 | [−11.73, −1.84] |
+  | mAP | 66.77 | 64.20 | −2.57 | [−4.28, −1.00] |
+
+  - Pedestrian is below the +1.5 that would allow one more iteration, so CenterPillar stops at
+    C3.
+  - Cyclist is clearly worse: the interval excludes zero.
+  - Per seed (Car / Ped / Cyc): s0 71.38 / 52.31 / 66.73, s1 71.80 / 52.25 / 70.49.
+  - Pedestrian > 55 goes back to the project owner (ADR-012).
 
 ## P3.5 — mixed-precision INT8 (the decision is the project owner's)
 - Written while the runs were in progress: the first arm's result (below) was in, B and C were
