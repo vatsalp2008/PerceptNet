@@ -304,6 +304,62 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
     and it still wins with each sequence held out in turn. Val is not used.
   - Whether a changed tracker is then scored on val again (a second, logged look, motivated by
     the first) is the project owner's call.
+- **A4b outcome (2026-12-07): by the rule, today's input stays for every class.** MOTA on the ten
+  tuning sequences with the `tuned` profile (`scripts/compare_tracker_inputs.py`):
+
+  | Class | Fused, dev policy (today's) | LiDAR-only | Fused, geometric score | Rule's held-out check: best / today's |
+  |---|---|---|---|---|
+  | Car | 84.23 | 84.24 | 84.05 | 86.66 / 84.29 |
+  | Pedestrian | 67.70 | 67.70 | 78.29 | 65.56 / 65.56 |
+  | Cyclist | 70.84 | 50.29 | 70.84 | 75.48 / 75.48 |
+
+  - **Car.** No source is 0.5 higher.
+    - Today's input passes cars through, so it is the LiDAR-only one.
+    - The 0.01 between them comes from the GPUs: the two caches were computed on a V100 and an
+      A5000. Scores differ by up to 0.001, which moves a detection or two per sequence across the
+      score cut-off or NMS.
+  - **Cyclist.** Today's input already uses the geometric score.
+    - LiDAR-only is 20.6 lower here; on val it is 14.4 higher (77.74 against 63.35).
+    - As with AP on dev and val, the head's cyclist re-scoring helps on one set of drives and
+      hurts on the other.
+  - **Pedestrian: the pooled MOTA and the rule's check disagree.**
+    - Pooled, the geometric score makes 140 fewer errors (287 against 427, on 1,322
+      pedestrians). Most are misses:
+      - fewer in 0017 (770 pedestrians: 195 → 56) and 0011 (195: 94 → 53);
+      - more in 0007 (66: 11 → 49) and 0009 (28: 0 → 15).
+    - The rule's check averages per-sequence MOTA with equal weight per sequence, each sequence at
+      its own best track-score threshold. Today's input wins three small sequences (0004, 0007,
+      0009) by 20 to 52 points, so it is picked in every fold.
+    - Weighted by pedestrians, those per-sequence results tie: 247 against 251 errors.
+    - **So the pooled gain comes from the threshold.** AB3DMOT's MOTA uses one track-score
+      threshold for all the sequences it pools.
+      - The LiDAR pedestrian scores need a different threshold per sequence: in 0017 today's
+        input makes 62 errors at its own threshold and 214 at the pooled one.
+      - The head's scores work with one threshold (251 errors at the sequences' own thresholds,
+        287 at the pooled one).
+    - Sequence 0017 holds 58% of the pedestrians and all of the gain: 142 fewer errors there, 2
+      more in the other sequences together.
+  - **Diagnostic, added after the run** (`held_out_pooled`, not part of the rule). Each sequence
+    is held out in turn; the track-score threshold is chosen on the other nine and the held-out
+    sequence is scored at it. Pooled MOTA over the held-out sequences:
+
+    | Class | Today's | LiDAR-only | Geometric | Source picked on the other nine |
+    |---|---|---|---|---|
+    | Car | 82.72 | 82.72 | 84.05 | 79.87 (geometric when 0020 is held out, else LiDAR-only or today's) |
+    | Pedestrian | 64.37 | 64.37 | 76.48 | 65.73 (today's when 0017 is held out, else geometric) |
+    | Cyclist | 67.51 | 38.16 | 67.51 | 67.51 (today's in every fold) |
+
+    - Pedestrian: the head's scores keep their gain when the threshold never sees the sequence
+      it is scored on (+12.1).
+    - Picking the source on the other nine gains only 1.4. Without 0017 the two sources are about
+      even, and today's is picked for 0017.
+    - Car: the geometric score is 1.3 higher here, but 0.18 lower pooled. The rule keeps today's
+      input.
+  - **What it means.** The check came from `scripts/tune_tracker.py`, where it guards a search
+    over many settings. It measures per-sequence MOTA at per-sequence thresholds, with equal weight
+    per sequence, which is not what the acceptance's pooled MOTA measures. The registered verdict
+    stands. Whether the tracker takes the head's pedestrian scores, and whether val is then scored
+    again (logged), goes to the project owner with decision point 3.
 
 ## F1 — the final models, scored once on val
 - **Models.**
