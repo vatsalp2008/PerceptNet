@@ -223,3 +223,48 @@ def test_tracker_tuning_runs_on_cached_detections(tmp_path):
     tuned = load_tracking_profile(cfg, "tuned", ("Car",))["Car"]
     assert tuned.iou_threshold == 0.1 and tuned.max_age == 3               # the spec's gate and age stay
     assert load_tracking_profile(cfg, "spec", ("Car",))["Car"].coast_frames == 0
+
+
+def test_tracker_inputs_take_the_better_detections_only_when_held_out_agrees(tmp_path):
+    import importlib.util
+    import shutil
+
+    make_sequence(tmp_path, n_frames=6)
+    tr = tmp_path / "training"
+    for d in ("velodyne", "image_02"):
+        shutil.copytree(tr / d / "0000", tr / d / "0001")
+    for d in ("label_02", "calib"):
+        shutil.copy(tr / d / "0000.txt", tr / d / "0001.txt")
+    repo = Path(__file__).resolve().parent.parent
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, repo / "scripts" / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    track = load("track")
+    rng = np.random.default_rng(0)
+
+    def detections(miss):
+        def detect(seq_, frame):
+            g = seq_.gt(frame)
+            keep = rng.random(len(g["ids"])) >= miss
+            return {"boxes": g["boxes"][keep], "scores": np.full(int(keep.sum()), 0.8), "names": g["names"][keep]}
+        return detect
+
+    for name, miss in (("today", 0.6), ("better", 0.0)):
+        for s in ("0", "1"):
+            seq = KittiTrackingSequence(tmp_path, s)
+            track.cached_detections(tmp_path / name / f"{seq.seq}.npz", seq, detections(miss), ("Car",))
+    sources = [f"today={tmp_path / 'today'}", f"better={tmp_path / 'better'}"]
+    out = tmp_path / "inputs.json"
+    load("compare_tracker_inputs").main(["--root", str(tmp_path), "--sources", *sources, "--seqs", "0", "1",
+                                         "--classes", "Car", "--out", str(out)])
+    car = json.loads(out.read_text())["classes"]["Car"]
+    assert car["sources"]["better"]["mota"] > car["sources"]["today"]["mota"] + 0.005
+    assert car["best"] == car["chosen"] == "better"
+    # one sequence: nothing can be held out, so today's input stays
+    load("compare_tracker_inputs").main(["--root", str(tmp_path), "--sources", *sources, "--seqs", "0",
+                                         "--classes", "Car", "--out", str(out)])
+    assert json.loads(out.read_text())["classes"]["Car"]["chosen"] == "today"

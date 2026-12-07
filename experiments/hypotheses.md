@@ -290,6 +290,20 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - Per the plan (decision point 3), a tracker that misses Pedestrian > 75 in the spec goes back
     to the project owner. Changing the tracker's inputs after this result would be chosen with
     val in view, so it is a question for them, not a quiet fix.
+- **A4b: what the tracker is fed (2026-12-07, written before the runs, after the val result
+  above).**
+  - **Hypothesis.** Each class's tracker input should be chosen for MOTA, not for AP: at the
+    tracker's threshold the head's re-scoring trades recall for precision.
+  - **Sources compared, per class:**
+    - the fused detections with the dev policy (today's input);
+    - the LiDAR-only detections;
+    - the fused detections with the head's geometric score for every class (v1.0.0's scoring).
+  - **Where and how.** The ten tuning sequences only, with the seed-0 train_core pair and the
+    `tuned` profile (`scripts/compare_tracker_inputs.py`).
+  - **Rule.** A class's best source replaces today's input if its MOTA is at least 0.5 higher
+    and it still wins with each sequence held out in turn. Val is not used.
+  - Whether a changed tracker is then scored on val again (a second, logged look, motivated by
+    the first) is the project owner's call.
 
 ## F1 — the final models, scored once on val
 - **Models.**
