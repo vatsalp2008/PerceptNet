@@ -14,6 +14,12 @@ on the other sequences, scored on the held-out one, against today's on it (the c
 The report also counts each source's errors (misses, false positives, ID switches) per sequence
 at its pooled score threshold. Sequences without the class have no MOTA of their own, so the
 held-out check cannot see their false positives; the counts can.
+
+``held_out_pooled`` is a diagnostic, not part of the rule (added after A4b's run, see
+experiments/hypotheses.md): with each sequence held out in turn, the source *and* its track-score
+threshold are chosen on the other sequences by pooled MOTA, and the held-out sequence's errors at
+that threshold are summed over the folds. Unlike the rule's check, it weighs sequences by their
+objects and keeps one threshold for all of them, as the pooled MOTA does.
 """
 
 from __future__ import annotations
@@ -60,6 +66,28 @@ def score(gts, trk, cls: str) -> dict:
             "errors": errors_per_sequence(gts, trk, cls, pooled["best_threshold"])}
 
 
+def held_out_pooled(tracks: dict, gts: list, cls: str, base: str) -> dict:
+    """Diagnostic (see the module docstring): MOTA over the held-out sequences of the source and
+    threshold chosen without each, and of ``base`` with its threshold chosen the same way."""
+    n = len(gts)
+    if n < 2:
+        return {}
+    errors, num_gt, picks = {"pick": 0, "base": 0}, 0, []
+    for k in range(n):
+        rest = [j for j in range(n) if j != k]
+        fits = {name: eval_kitti_mot([gts[j] for j in rest], [trk[j] for j in rest], cls.lower())
+                for name, trk in tracks.items()}
+        pick = max(fits, key=lambda name: fits[name]["MOTA"])
+        picks.append(pick)
+        for role, name in (("pick", pick), ("base", base)):
+            e = errors_per_sequence([gts[k]], [tracks[name][k]], cls, fits[name]["best_threshold"])[0]
+            errors[role] += e["FN"] + e["FP"] + e["IDS"]
+        num_gt += e["num_gt"]
+    if not num_gt:
+        return {}
+    return {"picks": picks, "mota_pick": 1 - errors["pick"] / num_gt, "mota_base": 1 - errors["base"] / num_gt}
+
+
 def split_errors(errors: list) -> tuple:
     """Misses + false positives + ID switches in the sequences with the class, and in those without."""
     total = [e["FN"] + e["FP"] + e["IDS"] for e in errors]
@@ -91,14 +119,19 @@ def main(argv=None):
               "classes": {}}
     for cls in args.classes:
         cfg = profile[cls].to_dict()
-        rows = {name: score(gts, run_tracks(track, seqs, detectors[name], cls, cfg), cls) for name in sources}
+        tracks = {name: run_tracks(track, seqs, detectors[name], cls, cfg) for name in sources}
+        rows = {name: score(gts, trk, cls) for name, trk in tracks.items()}
         verdict = compare(rows, base, len(seqs))
-        report["classes"][cls] = {"sources": rows, **verdict}
+        diagnostic = held_out_pooled(tracks, gts, cls, base)
+        report["classes"][cls] = {"sources": rows, **verdict, "held_out_pooled": diagnostic}
         table = ", ".join(f"{n} {100 * r['mota']:.2f}" for n, r in rows.items())
         print(f"{cls}: {table}; held out: best {100 * verdict['held_out_best']:.2f}, "
               f"{base} {100 * verdict['held_out_base']:.2f} -> {verdict['chosen']}", flush=True)
         errs = ", ".join("{} {} / {}".format(n, *split_errors(r["errors"])) for n, r in rows.items())
         print(f"  errors in sequences with / without the class: {errs}", flush=True)
+        if diagnostic:
+            print(f"  held out, pooled (diagnostic): picked {100 * diagnostic['mota_pick']:.2f}, {base} "
+                  f"{100 * diagnostic['mota_base']:.2f}; picks {' '.join(diagnostic['picks'])}", flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
