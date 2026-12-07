@@ -21,10 +21,12 @@ fusion:
   # (geometric) | head probabilities only (head) | LiDAR scores + refined boxes (first_stage)
   score_fusion: geometric
   # per-class choice of score and box (plan A3), e.g. {Car: {score: geometric, box: refined}, Cyclist: passthrough};
-  # passthrough keeps the class's LiDAR detections exactly. null: score_fusion and refined boxes for every class
+  # passthrough keeps the class's LiDAR detections exactly. null: the head's own policy, chosen on dev for it and
+  # recorded in its checkpoint (scripts/set_fusion_policy.py), else score_fusion and refined boxes for every
+  # class (v1.0.0's head). A mapping here overrides the head's; {} forces the plain scoring.
   class_policy: null
-  no_camera: head            # without an image: run the head on zero-filled image features (head) or pass the
-                             # LiDAR detections through unchanged (lidar)
+  no_camera: null            # without an image: run the head on zero-filled image features (head) or pass the
+                             # LiDAR detections through unchanged (lidar). null: the head's own choice, else head
 
 # Second-stage proposal targets (by the class of the best-matching GT box).
 targets:

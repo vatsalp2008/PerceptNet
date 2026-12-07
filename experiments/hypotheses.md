@@ -75,6 +75,16 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - KITTI dev Cyclist drops 3.71 (threshold 1.5), so the rule rejects P4.
   - The plan's nuScenes target ("clearly better, KITTI AP within 0.5") stays open. Beam
     simulation on fewer frames would be a new hypothesis with its own runs.
+- **Outcome (2026-12-06): the fusion half passes, narrowly.** H1 heads on P3, two seeds, dev,
+  mAP on full scans and at 50% point dropout:
+
+  | Model | Full | 50% dropout | Loss |
+  |---|---|---|---|
+  | Fusion, per-class policy (A3, below) | 68.82 | 63.36 | 7.9% |
+  | Fusion, no policy | 68.09 | 63.04 | 7.4% |
+  | LiDAR-only | 66.80 | 62.94 | 5.8% |
+
+  Both fusion variants are under the 8% limit, so P3 stands.
 
 ## A3 — the fusion head trained on thinned scans (H0 / H1)
 - **Arms.** Two seeds each, on the P1 LiDAR model (train_core) and the YOLO v8m fine-tuned on
@@ -102,6 +112,32 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - Seeds vary by up to 3 mAP.
   - On dev fusion trails LiDAR-only on Car (69.5 against 72.4) and leads on Cyclist (+3 to +5):
     the case the per-class policy is for.
+- **Outcome (2026-12-06): the per-class policy.** Chosen by the rule on the H1 heads trained on
+  P3 (two seeds, dev, `scripts/select_fusion_policy.py`):
+  - Car: passthrough;
+  - Pedestrian: passthrough;
+  - Cyclist: geometric score, refined box;
+  - no camera: the head on zero-filled image features.
+
+  Two-seed means, Moderate 3D AP (Car / Ped / Cyc):
+
+  | Scenario | LiDAR-only | Fusion, geometric everywhere | Fusion, chosen policy |
+  |---|---|---|---|
+  | Full | 72.65 / 53.04 / 74.71 | 71.64 / 51.87 / 80.76 | 72.65 / 53.04 / 80.76 |
+  | No camera | 72.65 / 53.04 / 74.71 | 72.51 / 51.62 / 79.44 | 72.65 / 53.04 / 79.44 |
+  | 50% dropout | 67.74 / 50.04 / 71.03 | 68.21 / 48.62 / 72.27 | 67.74 / 50.04 / 72.29 |
+  | No camera + 50% dropout | 67.74 / 50.04 / 71.03 | 67.64 / 50.06 / 72.08 | 67.74 / 50.04 / 72.08 |
+
+  - On full sensors every preset loses on Car (best −1.01) and Pedestrian (best −1.17), past
+    the 0.5 tolerance, so both pass through and equal LiDAR-only.
+  - Cyclist gains in every scenario: +6.05 on full sensors, +4.73 without the camera. Most of
+    the gain is the second stage's re-scoring and refinement; the camera adds about 1.3.
+  - With the policy, fusion mAP is at least LiDAR-only in all four cached scenarios: 68.82 /
+    68.38 / 63.36 / 63.29, against 66.80 / 66.80 / 62.94 / 62.94.
+  - The other two robustness scenarios (90% dropout, LiDAR missing) are checked on dev with
+    `scripts/robustness.py` before val.
+  - The policy is recorded in the heads' checkpoints (`scripts/set_fusion_policy.py`) and goes
+    with the final head, which is trained the same way.
 
 ## A2 — CenterPillar (gates in ADR-012)
 - **Hypothesis.** A center-based head with a stride-1 path for small objects gains at least 3.0
@@ -168,3 +204,17 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   Pedestrian's choice fails the held-out check, so it stays at the spec's settings. The `tuned`
   profile in `configs/tracking.yaml` holds the result provisionally until the final models'
   detections are tuned the same way.
+- **Final tuning: which detections (2026-12-06, written before the run).** The tuning uses the
+  detections of the seed-0 train_core pair chosen on dev: P3's LiDAR model, its H1 head and the
+  per-class policy. The final models' detections are not used, because those models trained on
+  most of the tuning frames, so their detections there would be cleaner than on new drives.
+  `perceptnet/data/splits/tracking_overlap.json` gives the drives:
+
+  | Tuning sequences | Their drives are in | Unseen by the train_core pair | Unseen by the final models |
+  |---|---|---|---|
+  | 0000, 0003, 0009 | dev | yes | no |
+  | 0004, 0007, 0020 | object val | yes | yes |
+  | 0002, 0005, 0011, 0017 | train_core | no | no |
+
+  The rule and the search are the first tuning's. The result replaces the provisional `tuned`
+  profile. The val sequences are then scored once, with the final models.

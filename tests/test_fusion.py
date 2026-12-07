@@ -385,3 +385,42 @@ def test_second_stage_warm_up_reaches_roialign_and_the_head():
     net.warm_up_second_stage(torch.zeros(3, 375, 1242), make_calib(), (375, 1242))
     assert calls == [(3, 375, 1242)] and head_calls == [8]
     PerceptNet(PointPillars(small_cfg()).eval()).warm_up_second_stage(torch.zeros(3, 375, 1242), make_calib(), (375, 1242))
+
+
+def test_a_policy_chosen_on_dev_travels_with_its_head(tmp_path):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    import yaml
+
+    from perceptnet.models.builder import build_fusion_head, build_lidar, build_perceptnet
+    from perceptnet.training import save_checkpoint
+
+    repo = Path(__file__).resolve().parent.parent
+    lcfg = yaml.safe_load((repo / "configs" / "kitti_pointpillars.yaml").read_text())
+    fcfg = yaml.safe_load((repo / "configs" / "fusion.yaml").read_text())
+    head = build_fusion_head(fcfg, build_lidar(lcfg, None, "cpu").backbone.out_channels, 64)
+    ckpt = tmp_path / "A3-fh-h1p3-core-s0" / "fusion_head.pth"
+    save_checkpoint(ckpt, head, extra={"camera": False, "image_channels": 64})
+    plain = build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False)
+    assert plain.class_policy is None and plain.no_camera == "head"       # no policy recorded: as v1.0.0
+
+    report = tmp_path / "policy.json"
+    report.write_text(json.dumps({"chosen": {"Car": "passthrough", "Pedestrian": "passthrough", "Cyclist": "geometric"},
+                                  "no_camera": "lidar", "seeds": ["/scratch/someone/runs/A3-fh-h1p3-core-s0"]}))
+    spec = importlib.util.spec_from_file_location("set_fusion_policy", repo / "scripts" / "set_fusion_policy.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.main(["--policy", str(report), "--checkpoint", str(ckpt)])
+    saved = torch.load(ckpt, map_location="cpu", weights_only=False)
+    assert all(torch.equal(saved["model"][k], v) for k, v in head.state_dict().items())   # weights untouched
+    assert saved["extra"]["class_policy_source"]["chosen_on"] == ["A3-fh-h1p3-core-s0"]  # names, no user paths
+
+    net = build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False)
+    assert net.class_policy == {0: "passthrough", 1: "passthrough", 2: {"score": "geometric", "box": "refined"}}
+    assert net.no_camera == "lidar" and net.class_policy_source["report"] == "policy.json"
+    fcfg["fusion"]["class_policy"] = {}                                    # the config can force the plain scoring
+    assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).class_policy is None
+    fcfg["fusion"]["class_policy"] = {"Car": "passthrough"}               # ... or name another policy
+    assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).class_policy == {0: "passthrough"}

@@ -192,11 +192,26 @@ def build_perceptnet(
     if state is not None:
         head.load_state_dict(state)
     head = head.to(device).eval()
-    return PerceptNet.from_config(
+    policy, no_camera = head_policy(fusion_cfg["fusion"], meta)
+    net = PerceptNet.from_config(
         lidar, post, fusion_head=head, camera_branch=camera, fpn_level=cam_level,
         fpn_stride=fusion_cfg.get("camera", {}).get("fpn_stride", 8),
         score_fusion=fusion_cfg["fusion"].get("score_fusion", "geometric"),
-        class_policy=parse_class_policy(fusion_cfg["fusion"].get("class_policy"),
-                                        list(lidar_cfg.get("dataset", {}).get("classes", ("Car", "Pedestrian", "Cyclist")))),
-        no_camera=fusion_cfg["fusion"].get("no_camera", "head"),
+        class_policy=parse_class_policy(policy, list(lidar_cfg.get("dataset", {}).get("classes",
+                                                                                      ("Car", "Pedestrian", "Cyclist")))),
+        no_camera=no_camera,
     )
+    net.class_policy_source = meta.get("class_policy_source") if policy is meta.get("class_policy") else "config"
+    return net
+
+
+def head_policy(fusion_section: dict, meta: dict):
+    """The per-class policy and no-camera mode a head runs with: the config's when it names one
+    (``{}``: none), otherwise the one recorded in the head's checkpoint, chosen on dev for that
+    head (``scripts/set_fusion_policy.py``, plan A3), otherwise none. A policy is chosen for one
+    head, so it travels with it: heads without one, like v1.0.0's, keep the plain scoring."""
+    policy, no_camera = fusion_section.get("class_policy"), fusion_section.get("no_camera")
+    if policy is None and meta.get("class_policy") is not None:
+        policy = meta["class_policy"]
+        no_camera = no_camera or meta.get("no_camera")
+    return policy, no_camera or "head"

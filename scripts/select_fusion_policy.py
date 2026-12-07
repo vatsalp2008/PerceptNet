@@ -40,10 +40,9 @@ sys.path.insert(0, str(REPO))
 from perceptnet.data.kitti_dataset import KITTIDataset  # noqa: E402
 from perceptnet.evaluation.kitti_eval import kitti_eval  # noqa: E402
 from perceptnet.evaluation.runner import detections_to_anno  # noqa: E402
-from perceptnet.models.perceptnet import PerceptNet, parse_class_policy  # noqa: E402
+from perceptnet.models.perceptnet import POLICY_PRESETS, PerceptNet, parse_class_policy  # noqa: E402
 
-PRESETS = {"geometric": {"score": "geometric", "box": "refined"}, "head": {"score": "head", "box": "refined"},
-           "first_stage": {"score": "first_stage", "box": "refined"}, "passthrough": "passthrough"}
+PRESETS = POLICY_PRESETS
 TOLERANCE = 0.5
 CAMERA_DROPOUT = ("camera_dropout", "camera_dropout+lidar_drop_50")
 
