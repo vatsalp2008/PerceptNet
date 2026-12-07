@@ -87,7 +87,8 @@ class FusionStage:
                 self._compute(static_in, shape)
         torch.cuda.current_stream(dev).wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        # thread_local: other threads (the ROS node's) may use CUDA while this one captures
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
             static_out = self._compute(static_in, shape)
         self.captures += 1
         return static_in, static_out, graph
