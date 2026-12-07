@@ -19,6 +19,8 @@ TRACK_ROOT=${TRACK_ROOT:-/scratch/$USER/kitti_tracking}
 LIDAR=$RUNS/${LIDAR_RUN:-pointpillars}/pointpillars.pth
 FUSION=$RUNS/${FUSION_RUN:-fusion}/fusion_head.pth
 COMMON=(--root "$TRACK_ROOT" --lidar-checkpoint "$LIDAR" --final --reason "${REASON:?set REASON (ADR-009)}")
+# the LiDAR run's own config: its recipe's model settings
+[ -f "$RUNS/${LIDAR_RUN:-pointpillars}/config.yaml" ] && COMMON+=(--lidar-config "$RUNS/${LIDAR_RUN:-pointpillars}/config.yaml")
 python scripts/track.py "${COMMON[@]}" --out outputs/tracking/lidar.json \
     --save-dir "$RUNS/tracking/lidar/data" ${EXTRA:-}
 python scripts/track.py "${COMMON[@]}" --no-ego-motion --out outputs/tracking/lidar_no_ego.json \
