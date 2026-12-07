@@ -239,3 +239,17 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 
   The rule and the search are the first tuning's. The result replaces the provisional `tuned`
   profile. The val sequences are then scored once, with the final models.
+- **Final tuning (2026-12-07).** MOTA on the ten tuning sequences, and with each sequence held out
+  in turn (chosen / spec):
+
+  | Class | Chosen | Tuning sequences | Held out in turn |
+  |---|---|---|---|
+  | Car | two-stage association above score 0.3 | 84.23 / 83.64 | 84.99 / 84.70 |
+  | Pedestrian | coast 1 frame, Kalman noise measured on these sequences | 67.70 / 65.13 | 64.41 / 63.87 |
+  | Cyclist | the spec's (the search chose min_hits 2, coast 2 frames, measured noise) | 76.13 / 70.84 | 73.97 / 75.48 |
+
+  - Cyclist's choice fails the held-out check, so it stays at the spec's settings, as Pedestrian
+    did in the first tuning.
+  - MOTA is lower than in the first tuning (77–81 for pedestrians and cyclists), as expected with
+    detections that are new to the detector on six of the sequences.
+  - The `tuned` profile in `configs/tracking.yaml` now holds this result.
