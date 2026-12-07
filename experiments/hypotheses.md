@@ -314,3 +314,23 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
   - Car and Pedestrian pass through, so they equal LiDAR-only exactly.
 - **nuScenes-mini, zero-shot, one sweep** (nuScenes mAP): LiDAR-only 18.45 (v1.0.0: 11.3), fusion
   27.44 (16.6). The fusion gain is mostly on cyclists, and there are only 23 of them.
+- **Robustness on val:** fusion is at least LiDAR-only in four scenarios of six. The two it
+  fails are those where it uses the camera with enough points. mAP, with Cyclist in brackets:
+
+  | Scenario | LiDAR-only | Fusion |
+  |---|---|---|
+  | Full | 63.31 (62.81) | 61.25 (56.65) |
+  | No camera | 63.31 (62.81) | 63.84 (64.41) |
+  | 50% dropout | 58.46 (54.28) | 57.97 (52.83) |
+  | 90% dropout | 25.80 (9.57) | 28.81 (18.60) |
+  | No camera + 50% dropout | 58.46 (54.28) | 58.53 (54.49) |
+  | LiDAR missing | 0.00 | 0.43 (the camera-only fallback) |
+
+  - Fusion loses 5.4% of its mAP at 50% dropout, under the 8% limit.
+  - It is still below LiDAR-only there, and on full sensors; A3's criteria fail on val.
+  - At loose IoU (Car 0.5, others 0.25) fusion still trails LiDAR-only on cyclists by 7.7 AP
+    (67.13 against 74.81). The head ranks real cyclists down; this is not about box precision.
+  - KITTI's C++ devkit reproduces every number above to within 0.01.
+- **Ledger note.** The evaluation was split over faster GPUs after its main pass: the first
+  job's loose-IoU step had started (and logged) when it was cancelled, so the val ledger holds
+  one extra `evaluate` entry for the same models and reason.
