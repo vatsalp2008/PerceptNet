@@ -53,18 +53,33 @@ def check_val_use(frame_ids, final: bool, reason: Optional[str], what: str, repo
                   record: Optional[dict] = None) -> None:
     """Exit unless a use of val frames is declared final; log the use when it is."""
     n = touches_val(frame_ids)
-    if not n:
-        return
+    if n:
+        _require_final(n, "val frames", "--split dev", final, reason, what, repo, {"val_frames": n, **(record or {})})
+
+
+def check_val_sequences(seqs, val_seqs, final: bool, reason: Optional[str], what: str, repo: Path,
+                        record: Optional[dict] = None) -> None:
+    """The tracking counterpart of :func:`check_val_use`: AB3DMOT's validation sequences
+    (``val_seqs``) are the tracker's val, scored once per final model; the tracker is tuned on
+    the other ten (ADR-009)."""
+    n = len(set(seqs) & set(val_seqs))
+    if n:
+        _require_final(n, "val tracking sequences", "--seqs tune", final, reason, what, repo,
+                       {"val_sequences": n, **(record or {})})
+
+
+def _require_final(n: int, unit: str, instead: str, final: bool, reason: Optional[str], what: str, repo: Path,
+                   record: dict) -> None:
     if not (final and reason):
-        raise SystemExit(f"{what} would score {n} val frames. Val is reserved for each final model's one "
-                         f"evaluation (ADR-009): rerun with --final --reason '<why>', or choose on --split dev.")
+        raise SystemExit(f"{what} would score {n} {unit}. Val is reserved for each final model's one "
+                         f"evaluation (ADR-009): rerun with --final --reason '<why>', or choose on {instead}.")
     from perceptnet.training import source_version
 
     now = datetime.now(timezone.utc)
-    entry = {"utc": now.isoformat(timespec="seconds"), "what": what, "reason": reason, "val_frames": n,
+    entry = {"utc": now.isoformat(timespec="seconds"), "what": what, "reason": reason,
              "code": source_version(repo),
              "argv": [short_path(a) if str(a).startswith("/") else a for a in sys.argv[1:]],
-             **{k: short_path(v) if isinstance(v, str) and v.startswith("/") else v for k, v in (record or {}).items()}}
+             **{k: short_path(v) if isinstance(v, str) and v.startswith("/") else v for k, v in record.items()}}
     out = Path(repo) / LEDGER_DIR / f"{now.strftime('%Y%m%dT%H%M%SZ')}_{what}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(entry, indent=2) + "\n")

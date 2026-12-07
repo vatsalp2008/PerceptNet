@@ -30,10 +30,16 @@ runs cannot separate a 1-point change from seed noise.
   (`experiments/val_ledger.csv`), plus explicitly logged diagnostics (e.g. a reference-model
   parity run). Comparisons that check outputs for *equality* (plugin parity, refactors that must
   not change results, a release's assets reproducing its published numbers) may run on val:
-  they select nothing. Final models and the B2 diagnostic train on the full train split with
-  `val_split: val`, so their periodic training-time evaluations score val too; those curves are
-  for watching a run, never for choosing an epoch or a setting (the last epoch is taken, and the
-  run's one logged evaluation is what gets reported).
+  they select nothing. The B2 diagnostic trained on the full train split with `val_split: val`,
+  so its periodic training-time evaluations scored val too; those curves were for watching the
+  run, never for choosing an epoch or a setting. Final models validate on dev while they train
+  instead: dev is part of their training data, so the curve only shows progress, and val is
+  scored once, by the logged evaluation job (`cluster/explorer/final_eval.sbatch`). Their
+  `config.yaml` names dev as `val_split`, so that job passes `--split val` explicitly. The last
+  epoch is always taken.
+- **The tracker's val** is AB3DMOT's 11 validation sequences. `scripts/track.py` asks for
+  `--final --reason` before scoring them and logs the use, as `evaluate.py` and `robustness.py`
+  do for val frames; tuning uses the other ten (`--seqs tune`).
 - **Checkpoints.** Always the last epoch. No best-epoch selection anywhere, the camera
   included (`last.pt`, not Ultralytics' `best.pt`).
 - **Seeds and decisions.** Two seeds per arm (0 and 1), a third only when a decision is

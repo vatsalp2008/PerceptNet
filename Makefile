@@ -108,7 +108,7 @@ robustness: ## modality-dropout robustness study on val (needs trained checkpoin
 
 track: ## detector + AB3DMOT on KITTI tracking val sequences (AB3DMOT's KITTI 3D MOT protocol)
 	$(call need,$(LIDAR_CKPT))
-	$(PY) scripts/track.py --lidar-checkpoint $(LIDAR_CKPT) --save-dir outputs/tracking/lidar/data
+	$(PY) scripts/track.py --lidar-checkpoint $(LIDAR_CKPT) --save-dir outputs/tracking/lidar/data $(VAL_USE)
 
 track-plot: ## world-frame trajectories of one tracking drive (SEQ=0001): ground truth vs tracker output
 	$(PY) scripts/plot_tracks.py --root data/kitti_tracking --seq $(or $(SEQ),0001) --results outputs/tracking/lidar/data \

@@ -180,6 +180,21 @@ def test_val_frames_need_a_final_declared_use_which_is_logged(tmp_path):
     assert rec["lidar_checkpoint"] == "a/m.pth" and short_path(None) is None    # no user paths kept
 
 
+def test_val_tracking_sequences_need_a_final_declared_use_which_is_logged(tmp_path):
+    import json
+
+    from perceptnet.data.kitti_tracking import AB3DMOT_VAL_SEQS, TUNING_SEQS
+    from perceptnet.evaluation.protocol import check_val_sequences
+
+    check_val_sequences(list(TUNING_SEQS), AB3DMOT_VAL_SEQS, False, None, "track", tmp_path)   # tuning: fine
+    with pytest.raises(SystemExit, match="--seqs tune"):
+        check_val_sequences(list(AB3DMOT_VAL_SEQS)[:2], AB3DMOT_VAL_SEQS, False, None, "track", tmp_path)
+    check_val_sequences(list(AB3DMOT_VAL_SEQS), AB3DMOT_VAL_SEQS, True, "final tracker", "track", tmp_path)
+    (entry,) = (tmp_path / "outputs" / "val_ledger").glob("*_track.json")
+    rec = json.loads(entry.read_text())
+    assert rec["val_sequences"] == len(AB3DMOT_VAL_SEQS) == 11 and rec["reason"] == "final tracker"
+
+
 def test_short_paths_name_no_user(monkeypatch):
     from perceptnet.evaluation.protocol import short_path
 

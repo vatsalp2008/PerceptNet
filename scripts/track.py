@@ -19,7 +19,9 @@ own ``evaluate.py``.
 spec's, also given by ``--track-iou`` / ``--max-age`` / ``--min-hits``). ``--det-cache DIR``
 stores each sequence's detections the first time and reuses them afterwards, so tracker
 settings can be compared without the GPU (``scripts/tune_tracker.py``). ``--seqs`` takes
-sequence ids, ``val`` (AB3DMOT's, the default) or ``tune`` (the other ten, ADR-009).
+sequence ids, ``val`` (AB3DMOT's, the default) or ``tune`` (the other ten, ADR-009). Scoring
+the val sequences is a final model's one evaluation: it needs ``--final --reason`` and is logged
+in the val ledger, as for KITTI val frames.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.kitti_tracking import AB3DMOT_VAL_SEQS, TUNING_SEQS, KittiTrackingSequence  # noqa: E402
+from perceptnet.evaluation.protocol import check_val_sequences  # noqa: E402
 from perceptnet.evaluation.kitti_mot import eval_kitti_mot, format_mot_table, write_kitti_tracking_file  # noqa: E402
 from perceptnet.models.fusion import boxes_lidar_to_image_rois  # noqa: E402
 from perceptnet.tracking.tracker import DEFAULT_BACKEND, Tracker, TrackerConfig, load_tracking_profile  # noqa: E402
@@ -112,9 +115,16 @@ def main(argv=None):
     p.add_argument("--out", default=str(REPO / "outputs" / "tracking" / "val.json"))
     p.add_argument("--save-dir", default=None, help="write KITTI tracking-format results <seq>.txt here")
     p.add_argument("--device", default="auto")
+    p.add_argument("--final", action="store_true",
+                   help="scoring AB3DMOT's val sequences: a final model's one evaluation (ADR-009)")
+    p.add_argument("--reason", default=None, help="with --final: why val is used (goes into the val ledger)")
     args = p.parse_args(argv)
     classes = tuple(args.classes)
     args.seqs = expand_seqs(args.seqs)
+    check_val_sequences(args.seqs, AB3DMOT_VAL_SEQS, args.final, args.reason, "track", REPO,
+                        record={"lidar_checkpoint": None if args.oracle else args.lidar_checkpoint,
+                                "fusion_checkpoint": None if args.oracle else args.fusion_checkpoint,
+                                "tracking_profile": args.profile, "oracle": args.oracle})
     model_detect = None
 
     if args.oracle:

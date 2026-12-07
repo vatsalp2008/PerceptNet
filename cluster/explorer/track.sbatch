@@ -5,7 +5,8 @@
 # Runs LiDAR-only detections, then fused ones when the fusion head exists, plus the
 # no-ego-motion ablation for the LiDAR run. KITTI-format results go to
 # $RUNS/tracking/<name>/data/ for AB3DMOT's own evaluate.py.
-# Env: TRACK_ROOT (default /scratch/$USER/kitti_tracking), LIDAR_RUN, FUSION_RUN, CAMERA_WEIGHTS, EXTRA.
+# Env: TRACK_ROOT (default /scratch/$USER/kitti_tracking), LIDAR_RUN, FUSION_RUN, CAMERA_WEIGHTS, EXTRA,
+# and REASON: the val sequences are scored once per final model and logged (ADR-009).
 #SBATCH --job-name=pn_track
 #SBATCH --partition=courses-gpu
 #SBATCH --gres=gpu:1
@@ -17,7 +18,7 @@ source cluster/explorer/common.sh
 TRACK_ROOT=${TRACK_ROOT:-/scratch/$USER/kitti_tracking}
 LIDAR=$RUNS/${LIDAR_RUN:-pointpillars}/pointpillars.pth
 FUSION=$RUNS/${FUSION_RUN:-fusion}/fusion_head.pth
-COMMON=(--root "$TRACK_ROOT" --lidar-checkpoint "$LIDAR")
+COMMON=(--root "$TRACK_ROOT" --lidar-checkpoint "$LIDAR" --final --reason "${REASON:?set REASON (ADR-009)}")
 python scripts/track.py "${COMMON[@]}" --out outputs/tracking/lidar.json \
     --save-dir "$RUNS/tracking/lidar/data" ${EXTRA:-}
 python scripts/track.py "${COMMON[@]}" --no-ego-motion --out outputs/tracking/lidar_no_ego.json \
