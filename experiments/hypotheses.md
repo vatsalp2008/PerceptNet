@@ -138,6 +138,27 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
     `scripts/robustness.py` before val.
   - The policy is recorded in the heads' checkpoints (`scripts/set_fusion_policy.py`) and goes
     with the final head, which is trained the same way.
+- **Dev acceptance (2026-12-06): passes on the two-seed means, not on every seed.** All six
+  robustness scenarios, the heads with their policy (`scripts/robustness.py --split dev`), mAP:
+
+  | Scenario | LiDAR-only (s0 / s1) | Fusion (s0 / s1) | Means: fusion − LiDAR-only |
+  |---|---|---|---|
+  | Full | 65.49 / 68.11 | 67.34 / 70.30 | +2.02 |
+  | No camera | 65.49 / 68.11 | 67.83 / 68.92 | +1.58 |
+  | 50% dropout | 62.34 / 63.54 | 63.72 / 63.00 | +0.42 |
+  | 90% dropout | 21.56 / 21.32 | 23.99 / 22.16 | +1.64 |
+  | No camera + 50% dropout | 62.34 / 63.54 | 62.52 / 64.06 | +0.35 |
+  | LiDAR missing | 0.00 / 0.00 | 0.07 / 0.07 | +0.07 |
+
+  - On the means every criterion holds:
+    - fusion is at least LiDAR-only in every scenario;
+    - every class stays within 0.5 of LiDAR-only (Car and Pedestrian equal it, Cyclist is
+      higher everywhere);
+    - fusion loses 7.9% at 50% dropout.
+  - Seed 1 alone fails at 50% dropout: fusion trails LiDAR-only by 0.54 mAP (Cyclist −1.64),
+    and it loses 10.4% of its mAP (seed 0: 5.4%).
+  - The final head is one seed, so its val numbers can fall on either side. The logged val
+    evaluation reports them as they come.
 
 ## A2 — CenterPillar (gates in ADR-012)
 - **Hypothesis.** A center-based head with a stride-1 path for small objects gains at least 3.0
