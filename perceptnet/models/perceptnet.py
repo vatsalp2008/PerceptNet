@@ -27,6 +27,7 @@ from typing import Optional
 import torch
 
 from perceptnet.data.calibration import Calibration
+from perceptnet.models.camera_branch import image_hw, is_hwc_uint8
 from perceptnet.models.fusion import ROIFusionHead, boxes_lidar_to_image_rois_torch, roi_align_features
 from perceptnet.models.lidar_branch import PointPillars, decode_box_predictions, float32_reciprocal, generate_anchors
 from perceptnet.models.postprocess import decode_detections
@@ -75,6 +76,9 @@ def flatten_head(out: dict, cfg):
 SCORE_FUSION = ("geometric", "head", "first_stage")
 BOX_SOURCES = ("refined", "lidar")
 PASSTHROUGH = "passthrough"
+# the per-class settings the dev selection chooses among (scripts/select_fusion_policy.py)
+POLICY_PRESETS = {"geometric": {"score": "geometric", "box": "refined"}, "head": {"score": "head", "box": "refined"},
+                  "first_stage": {"score": "first_stage", "box": "refined"}, "passthrough": PASSTHROUGH}
 
 
 def parse_class_policy(policy: Optional[dict], classes) -> Optional[dict]:
@@ -94,6 +98,21 @@ def parse_class_policy(policy: Optional[dict], classes) -> Optional[dict]:
             raise ValueError(f"class_policy {name}: {spec} (score in {SCORE_FUSION}, box in {BOX_SOURCES})")
         out[classes.index(name)] = {"score": score, "box": box}
     return out
+
+
+_POLICY_MASKS = {}
+
+
+def _policy_masks(specs, device):
+    """Per class: does its detection keep the LiDAR box, and is the class passed through. Device
+    tensors made once per policy and device: a copy from the host inside a CUDA graph capture
+    would fail (:class:`perceptnet.models.fusion_stage.FusionStage`)."""
+    key = (tuple(s if s == PASSTHROUGH else (s["score"], s["box"]) for s in specs), str(device))
+    if key not in _POLICY_MASKS:
+        _POLICY_MASKS[key] = (
+            torch.tensor([s == PASSTHROUGH or s["box"] == "lidar" for s in specs], device=device),
+            torch.tensor([s == PASSTHROUGH for s in specs], device=device))
+    return _POLICY_MASKS[key]
 
 
 class PerceptNet:
@@ -152,6 +171,10 @@ class PerceptNet:
         self.fpn_stride = fpn_stride
         self.overlap_camera = True     # on CUDA, run the camera on a side stream during the LiDAR stage
         self.lidar_engine = None       # TRTLidarE2E: the whole LiDAR stage in one TensorRT engine (P3.4)
+        # with that engine on CUDA, the second stage runs at a fixed size from a CUDA graph (P4)
+        self.use_fusion_stage = True
+        self.fusion_cuda_graph = True
+        self.fusion_stage = None       # FusionStage, made at first use
         self._anchors = {}
         self._side_stream = None
 
@@ -230,13 +253,11 @@ class PerceptNet:
     def _propose_engine(self, points: torch.Tensor) -> dict:
         """:meth:`propose` through the end-to-end engine: the same detections and features (ADR-010),
         with one host synchronization, for the number of detections."""
+        from perceptnet.models.fusion_stage import engine_proposals
+
         with stage("lidar_engine"):
             out = self.lidar_engine(points.to(self.device))
-        n = int(out["n_detections"][0])
-        det = {k: out[k][:n].clone() for k in ("boxes", "scores", "class_probs", "features")}
-        det["labels"] = out["labels"][:n].long()
-        det["bev_features"] = None                    # not an engine output (only training needs it)
-        return det
+        return engine_proposals(out)
 
     # ------------------------------------------------------------------ #
     # Stage 2: camera ROI features + fusion head
@@ -267,19 +288,55 @@ class PerceptNet:
         ``camera``: the image's :meth:`camera_features`, if already started.
         """
         if image_shape is None:
-            image_shape = tuple(torch.as_tensor(image).shape[-2:])
+            image_shape = image_hw(image)
         camera = camera if camera is not None else self.camera_features(image)
-        fmap = camera["fmap"]
-        if camera["stream"] is not None:                  # wait for the side stream, keep its output alive
-            main = torch.cuda.current_stream(fmap.device)
-            main.wait_stream(camera["stream"])
-            fmap.record_stream(main)
+        fmap = self._camera_map(camera)
         with stage("roi"):
             # projected where the boxes are: on the GPU nothing is copied back to the host (plan P4)
             rois, valid = boxes_lidar_to_image_rois_torch(boxes, calib, image_shape)
             roi_size = self.fusion.roi_size if self.fusion is not None else 7
             feats = roi_align_features(fmap, rois, output_size=roi_size, spatial_scale=1.0 / self.fpn_stride)
             return feats, valid.to(feats.device)
+
+    @staticmethod
+    def _camera_map(camera: dict) -> torch.Tensor:
+        """The camera's feature map, once the stream it was computed on is done (kept alive for
+        the current one)."""
+        fmap = camera["fmap"]
+        if camera["stream"] is not None:                  # wait for the side stream, keep its output alive
+            main = torch.cuda.current_stream(fmap.device)
+            main.wait_stream(camera["stream"])
+            fmap.record_stream(main)
+        return fmap
+
+    def _fusion_stage_ready(self) -> bool:
+        """The fixed-size second stage applies: the end-to-end engine's padded proposals, on CUDA."""
+        return (self.use_fusion_stage and self.lidar_engine is not None and self.fusion is not None
+                and self.device.type == "cuda")
+
+    def _get_fusion_stage(self):
+        from perceptnet.models.fusion_stage import FusionStage
+
+        if self.fusion_stage is None:
+            self.fusion_stage = FusionStage(self, cuda_graph=self.fusion_cuda_graph)
+        return self.fusion_stage
+
+    def _predict_fixed(self, points, image, calib: Calibration, image_shape, camera: dict) -> dict:
+        """:meth:`predict` with a camera through the end-to-end engine and :class:`FusionStage`. The
+        engine's padded proposals stay on the GPU through the second stage; the frame's one host
+        synchronization reads the detection count at the end."""
+        from perceptnet.models.fusion_stage import count, engine_proposals, take_rows
+
+        if image_shape is None:
+            image_shape = image_hw(image)
+        with stage("propose"), stage("lidar_engine"):
+            raw = self.lidar_engine(torch.as_tensor(points, dtype=torch.float32).to(self.device))
+        with stage("fusion"):
+            padded = self._get_fusion_stage()(raw, self._camera_map(camera), calib, image_shape)
+        n = count(padded)
+        out = take_rows(padded, n)
+        out.update({"modality": "fusion", "camera_used": True, "proposals": engine_proposals(raw, n)})
+        return out
 
     def refine(self, proposals: dict, roi_feats=None, image_valid=None) -> dict:
         """Run the fusion head (with gradients if enabled by the caller)."""
@@ -326,10 +383,10 @@ class PerceptNet:
         probs = torch.stack([cache.setdefault(s["score"], probs_for(s["score"]))[:, c] if s != PASSTHROUGH
                              else torch.full_like(head[:, c], -1.0) for c, s in enumerate(specs)], 1)
         scores, labels = probs.max(dim=1)                 # passthrough classes never win (score -1)
-        use_lidar_box = torch.tensor([s == PASSTHROUGH or s["box"] == "lidar" for s in specs], device=boxes.device)
+        use_lidar_box, passthrough = _policy_masks(specs, boxes.device)
         out_boxes = torch.where(use_lidar_box[labels][:, None], boxes, refined)
         lidar_labels = proposals["labels"]
-        passed = torch.tensor([s == PASSTHROUGH for s in specs], device=boxes.device)[lidar_labels]
+        passed = passthrough[lidar_labels]
         out_boxes = torch.where(passed[:, None], boxes, out_boxes)
         scores = torch.where(passed, proposals["scores"].to(scores.dtype), scores)
         labels = torch.where(passed, lidar_labels, labels)
@@ -357,6 +414,14 @@ class PerceptNet:
                      "features": torch.zeros((n, self.fusion.lidar_proj.in_features), device=dev)}
         roi_feats, valid = self.image_features(image, calib, boxes, image_shape)
         self.decode_refined(proposals, self.refine(proposals, roi_feats, valid), camera_used=True)
+        if self._fusion_stage_ready():
+            # the fixed-size stage too: its CUDA graph for this image size is captured here
+            engine = self.lidar_engine
+            raw = {k: torch.zeros_like(engine.buffers[k]) for k in engine.outputs}
+            raw["boxes"][:n] = boxes
+            raw["scores"][:n], raw["class_probs"][:n] = 0.5, 1.0 / C
+            raw["n_detections"].fill_(n)
+            self._get_fusion_stage()(raw, self._camera_map(self.camera_features(image)), calib, image_shape)
 
     # ------------------------------------------------------------------ #
     @torch.no_grad()
@@ -368,7 +433,10 @@ class PerceptNet:
         if self.camera is None or image is None or calib is None:
             raise ValueError("camera_only needs the camera branch, an image and its calibration")
         img = torch.as_tensor(image)
-        bgr = img.permute(1, 2, 0).clamp(0, 1).mul(255).round().byte().cpu().numpy()[..., ::-1].copy()
+        if is_hwc_uint8(img):
+            bgr = img.cpu().numpy()[..., ::-1].copy()
+        else:
+            bgr = img.permute(1, 2, 0).clamp(0, 1).mul(255).round().byte().cpu().numpy()[..., ::-1].copy()
         det = self.camera.detect(bgr, conf=conf)
         names = self.camera.yolo.names
         cls = map_class_names([names[int(c)] for c in det["labels"]])
@@ -412,6 +480,8 @@ class PerceptNet:
         camera = None
         if camera_used and modality == "fusion" and self.fusion is not None:
             camera = self.camera_features(image)         # needs no proposals: overlaps the LiDAR stage
+            if self._fusion_stage_ready():
+                return self._predict_fixed(points, image, calib, image_shape, camera)
         with stage("propose"):
             proposals = self.propose(points)
         if modality == "lidar_only" or self.fusion is None:

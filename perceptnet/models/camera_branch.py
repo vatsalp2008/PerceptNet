@@ -19,6 +19,63 @@ import numpy as np
 
 from perceptnet.utils import get_device
 
+PAD_VALUE = 114.0 / 255.0          # Ultralytics' letterbox gray
+_LUTS = {}
+
+
+def is_hwc_uint8(image) -> bool:
+    """An ``(H, W, 3)`` uint8 RGB tensor, as decoded (the ROS node's format): the camera uploads
+    the bytes and converts them on the GPU."""
+    import torch
+
+    return isinstance(image, torch.Tensor) and image.dtype == torch.uint8 and image.dim() == 3 and image.shape[-1] == 3
+
+
+def image_hw(image) -> Tuple[int, int]:
+    """``(H, W)`` of a ``(3, H, W)`` / ``(1, 3, H, W)`` float image or an ``(H, W, 3)`` uint8 one."""
+    import torch
+
+    shape = tuple(torch.as_tensor(image).shape)
+    return shape[:2] if is_hwc_uint8(image) else shape[-2:]
+
+
+def _byte_lut(dtype, device):
+    """The 256 values a byte becomes, computed on the CPU exactly as ``rgb_to_tensor`` and the
+    float path do (``float() / 255.0``, then the network's dtype): a gather from it on the GPU
+    gives the same input, bit for bit, whatever the GPU's division does."""
+    import torch
+
+    key = (dtype, str(device))
+    if key not in _LUTS:
+        _LUTS[key] = (torch.arange(256, dtype=torch.uint8).float() / 255.0).to(dtype).to(device)
+    return _LUTS[key]
+
+
+def network_input(image, dtype, device):
+    """The camera network's input for ``image``: ``(1, 3, H', W')`` in ``dtype`` on ``device``, padded
+    at the bottom and right to multiples of 32 with Ultralytics' gray.
+
+    ``image``: a ``(3, H, W)`` / ``(1, 3, H, W)`` float tensor in [0, 1] (KITTIDataset's format),
+    cast before the copy so the transfer moves half the bytes in FP16; or an ``(H, W, 3)`` uint8
+    tensor (pinned memory makes its copy asynchronous), uploaded as bytes and converted on the
+    device through :func:`_byte_lut`, which gives the same values as the float path.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    x = torch.as_tensor(image)
+    if is_hwc_uint8(x):
+        x = x.to(device, non_blocking=True)
+        x = _byte_lut(dtype, device)[x.long()].permute(2, 0, 1)[None]
+    else:
+        x = x[None] if x.dim() == 3 else x
+        x = x.to(dtype).to(device)            # cast first: FP16 halves the host -> GPU copy
+    h, w = x.shape[-2:]
+    pad_h, pad_w = (-h) % 32, (-w) % 32
+    if pad_h or pad_w:
+        x = F.pad(x, (0, pad_w, 0, pad_h), value=PAD_VALUE)
+    return x.contiguous()
+
 
 class CameraBranch:
     """Wraps an Ultralytics YOLO v8 model with FPN feature capture.
@@ -120,15 +177,13 @@ class CameraBranch:
 
         Args:
             image: ``(3, H, W)`` or ``(1, 3, H, W)`` float tensor, RGB, values in [0, 1]
-                (the KITTIDataset ``image`` format).
+                (the KITTIDataset ``image`` format), or an ``(H, W, 3)`` uint8 RGB tensor as
+                decoded, converted on the device to the same values (:func:`network_input`).
         """
         import torch
-        import torch.nn.functional as F
 
         if self._hook_handle is None:
             raise RuntimeError("CameraBranch was built with capture_features=False")
-        x = torch.as_tensor(image)
-        x = x[None] if x.dim() == 3 else x
         net = self.yolo.model
         dtype = torch.float16 if self.half else torch.float32
         if not getattr(self, "_net_ready", False) or next(net.parameters()).dtype != dtype:
@@ -136,11 +191,7 @@ class CameraBranch:
             for p in net.parameters():
                 p.requires_grad_(False)
             self._net_ready = True
-        x = x.to(dtype).to(self.device)            # cast first: FP16 halves the host -> GPU copy
-        h, w = x.shape[-2:]
-        pad_h, pad_w = (-h) % 32, (-w) % 32
-        if pad_h or pad_w:
-            x = F.pad(x, (0, pad_w, 0, pad_h), value=114.0 / 255.0)
+        x = network_input(image, dtype, self.device)
         if self.trt is not None and tuple(x.shape[-2:]) == self.trt_hw and x.shape[0] == 1:
             return {self.trt_level: self.trt(x)[self.trt_level]}
         self._features = None

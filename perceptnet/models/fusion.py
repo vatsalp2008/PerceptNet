@@ -65,22 +65,37 @@ def boxes_lidar_to_image_rois(
     return rois, valid
 
 
-def boxes_lidar_to_image_rois_torch(boxes: torch.Tensor, calib: Calibration, image_shape: Tuple[int, int]):
+_DEVICE_TEMPLATES = {}
+
+
+def _corner_template(device) -> torch.Tensor:
+    """The unit box corners on ``device``, copied there once: a copy from the host inside a CUDA
+    graph capture would fail (:class:`perceptnet.models.fusion_stage.FusionStage`)."""
+    key = str(device)
+    if key not in _DEVICE_TEMPLATES:
+        _DEVICE_TEMPLATES[key] = torch.as_tensor(_CORNER_TEMPLATE, device=device)
+    return _DEVICE_TEMPLATES[key]
+
+
+def boxes_lidar_to_image_rois_torch(boxes: torch.Tensor, calib: Optional[Calibration], image_shape: Tuple[int, int],
+                                    matrices=None):
     """:func:`boxes_lidar_to_image_rois` computed with torch where ``boxes`` are (the GPU, so the
     fusion stage never copies boxes back to the host, plan P4), in the same float64 steps. GPU and
     CPU matrix products may round the last bit of a float64 differently; the ROIs are float32 by
-    the time ROIAlign reads them. Returns ``(rois (N, 4) float64, valid (N,) bool)`` on that device."""
+    the time ROIAlign reads them. Returns ``(rois (N, 4) float64, valid (N,) bool)`` on that device.
+    ``matrices``: ``calib.device_matrices(device)`` already on the device (then ``calib`` may be
+    None); with them nothing is copied from the host, so the call can be captured in a CUDA graph."""
     b = boxes.detach().to(torch.float64)
     dev, n = b.device, len(b)
     h, w = image_shape[:2]
     if n == 0:
         return torch.zeros((0, 4), dtype=torch.float64, device=dev), torch.zeros(0, dtype=torch.bool, device=dev)
     # boxes_to_corners_3d: template * size, rotated about z (einsum's sums: c x + (-s) y + 0 z), moved
-    corners = torch.as_tensor(_CORNER_TEMPLATE, device=dev)[None] * b[:, None, 3:6]          # (N, 8, 3)
+    corners = _corner_template(dev)[None] * b[:, None, 3:6]                                  # (N, 8, 3)
     c, s = torch.cos(b[:, 6])[:, None], torch.sin(b[:, 6])[:, None]
     x, y, z = corners[..., 0], corners[..., 1], corners[..., 2]
     corners = torch.stack([c * x + (-s) * y, s * x + c * y, z], dim=-1) + b[:, None, :3]
-    m1, p2 = calib.device_matrices(dev)
+    m1, p2 = matrices if matrices is not None else calib.device_matrices(dev)
     pts = corners.reshape(-1, 3)
     ones = torch.ones((len(pts), 1), dtype=torch.float64, device=dev)
     rect = (m1 @ torch.cat([pts, ones], 1).T).T[:, :3]
@@ -91,7 +106,7 @@ def boxes_lidar_to_image_rois_torch(boxes: torch.Tensor, calib: Calibration, ima
     depth = depth.reshape(n, 8)
     front = depth > 1e-3
     any_front = front.any(dim=1)
-    inf = torch.tensor(float("inf"), dtype=torch.float64, device=dev)
+    inf = uv.new_full((), float("inf"))                 # a fill on the device, not a host copy
     lo = torch.where(front[..., None], uv, inf).amin(dim=1)
     hi = torch.where(front[..., None], uv, -inf).amax(dim=1)
     rois = torch.where(any_front[:, None], torch.cat([lo, hi], dim=1), torch.zeros_like(lo).repeat(1, 2))

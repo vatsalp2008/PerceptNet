@@ -89,6 +89,7 @@ class ScanProcessor:
         self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
                                  id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
         self.image_shape = None                  # (height, width) of the camera images seen
+        self._pinned_image = None                # on CUDA: the image's bytes, staged for the copy
 
     # ------------------------------------------------------------------ #
     def process_scan(self, msg) -> Optional[ScanResult]:
@@ -131,7 +132,7 @@ class ScanProcessor:
                 t = _lap(st, "upload", t)
             if self.use_fusion and rgb is not None:
                 with profiling.stage("image_tensor"):
-                    image = rgb_to_tensor(rgb)
+                    image = self._image_input(rgb)
                 out = self.model.predict(points, image, self.calib, modality="fusion", image_shape=rgb.shape[:2])
             else:                                  # no image within the skew gate: as a camera dropout
                 out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only")
@@ -145,6 +146,19 @@ class ScanProcessor:
         if rec is not None:
             result.model_ms, result.model_gpu_ms = rec.host_ms(), rec.gpu_ms()
         return result
+
+    def _image_input(self, rgb: np.ndarray):
+        """The camera's input. On CUDA: the decoded bytes in a pinned buffer reused every scan (its
+        copy to the GPU does not wait for the host, and the camera converts it there to the same
+        values, :func:`perceptnet.models.camera_branch.network_input`). Reusing the buffer is safe:
+        every scan ends with a device synchronization, so the previous copy is done. Otherwise
+        the float tensor."""
+        if self.device.type != "cuda":
+            return rgb_to_tensor(rgb)
+        if self._pinned_image is None or tuple(self._pinned_image.shape) != rgb.shape:
+            self._pinned_image = torch.empty(rgb.shape, dtype=torch.uint8).pin_memory()
+        np.copyto(self._pinned_image.numpy(), rgb)
+        return self._pinned_image
 
     def process_image(self, msg) -> Optional[ScanResult]:
         """``camera_only``: detect (monocular fallback) and track in one image message."""

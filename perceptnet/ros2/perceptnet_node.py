@@ -169,6 +169,8 @@ class PerceptNetNode(Node):
         runs on synthetic proposals (an end-to-end LiDAR engine keeps its own threshold): the
         camera, ROIAlign and the fusion head only run when there are proposals."""
         image = torch.zeros(3, 375, 1242)
+        # the fusion path gets what the scan pipeline passes on CUDA: the decoded bytes, pinned
+        frame = torch.zeros((375, 1242, 3), dtype=torch.uint8).pin_memory() if self.device.type == "cuda" else image
         pts = torch.zeros((2000, 4), device=self.device)
         pts[:, 0] = torch.linspace(5.0, 60.0, 2000, device=self.device)        # inside the BEV range
         pts[:, 1] = torch.linspace(-10.0, 10.0, 2000, device=self.device)
@@ -181,9 +183,9 @@ class PerceptNetNode(Node):
                     if self.calib is not None:
                         self.model.predict(None, image, self.calib, modality="camera_only")
                 elif self.use_fusion and self.calib is not None:
-                    self.model.predict(pts, image, self.calib, modality="fusion", image_shape=(375, 1242))
+                    self.model.predict(pts, frame, self.calib, modality="fusion", image_shape=(375, 1242))
                     # and the second stage, which an end-to-end engine never reaches on an empty scan
-                    self.model.warm_up_second_stage(image, self.calib, (375, 1242))
+                    self.model.warm_up_second_stage(frame, self.calib, (375, 1242))
                 else:
                     self.model.predict(pts, modality="lidar_only")
             if not self.camera_only:

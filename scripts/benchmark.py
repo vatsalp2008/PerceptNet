@@ -275,18 +275,27 @@ def main(argv=None):
         deploy_lidar(True)
         img_ds = KITTIDataset(args.data_root, "training", classes=classes, fov_only=lcfg["dataset"].get("fov_only", True),
                               load_image=True, frame_ids=read_split(lcfg["dataset"]["val_split"])[: args.latency_frames])
-        frames = [(s["points"].to(device), s["image"], s["calib"], s["image_shape"])
-                  for s in (img_ds[i] for i in range(len(img_ds)))]
+        samples = [img_ds[i] for i in range(len(img_ds))]
+        # the images as the ROS node passes them: the decoded bytes, pinned (the exact inverse of
+        # the dataset's float conversion); the float tensors are timed too, for comparison
+        frames = [(s["points"].to(device), s["image"].mul(255).round().to(torch.uint8).permute(1, 2, 0)
+                   .contiguous().pin_memory(), s["calib"], s["image_shape"]) for s in samples]
+        frames_float = [(s["points"].to(device), s["image"], s["calib"], s["image_shape"]) for s in samples]
         stats_torch_camera = pipeline_latency(pnet, frames, classes)
-        camera_backend, stats = "PyTorch FP32", stats_torch_camera
+        camera_backend, stats, stats_float = "PyTorch FP32", stats_torch_camera, None
         if tensorrt_available():
             pnet.camera.use_tensorrt(build_camera_engine(pnet.camera, Path(args.engine_dir)))
             camera_backend, stats = "TensorRT FP16", pipeline_latency(pnet, frames, classes)
+            stats_float = pipeline_latency(pnet, frames_float, classes)
         pipeline = {"lidar_backend": fastest, "lidar_backend_rule": DEPLOY_RULE,
-                    "camera_backend": camera_backend, "stages": stats,
+                    "camera_backend": camera_backend, "stages": stats, "image_input": "uint8 HWC, pinned",
+                    "stages_float_image": stats_float,
                     "stages_pytorch_camera": stats_torch_camera,
                     "fusion_checkpoint": args.fusion_checkpoint, "budget_ms": SPEC_BUDGET_MS}
         print("\n" + format_pipeline_table(stats, fastest, camera_backend))
+        if stats_float is not None:
+            print(f"camera stage from float images: p50 {stats_float['camera']['p50_ms']:.2f} ms "
+                  f"(from pinned bytes: {stats['camera']['p50_ms']:.2f} ms)", flush=True)
         deploy_lidar(False)
         # accuracy of what is deployed: fusion AP with both engines (the LiDAR one feeds the
         # fusion head its BEV features too), with the camera engine alone, and in PyTorch
@@ -307,17 +316,24 @@ def main(argv=None):
             trt_cam = pnet.camera.trt
             ap_trt = fusion_ap()
             ap_deployed = ap_trt
+            ap_unpadded = None
             if fastest in trt_runners or fastest in e2e_runners:
                 deploy_lidar(True)
                 ap_deployed = fusion_ap()
+                if pnet._fusion_stage_ready():         # the same, through the unpadded second stage
+                    pnet.use_fusion_stage = False
+                    ap_unpadded = fusion_ap()
+                    pnet.use_fusion_stage = True
                 deploy_lidar(False)
             pnet.camera.trt = None
             ap_torch = fusion_ap()
             pnet.camera.trt = trt_cam
             pipeline["fusion_ap3d_moderate_R40"] = {"pytorch_camera": ap_torch, "tensorrt_camera": ap_trt,
-                                                    "deployed": ap_deployed, "frames": len(fds)}
+                                                    "deployed": ap_deployed, "frames": len(fds),
+                                                    "deployed_unpadded_second_stage": ap_unpadded}
             print(f"fusion 3D AP (Mod, R40) on {len(fds)} frames: PyTorch camera {ap_torch} | "
-                  f"TensorRT FP16 camera {ap_trt} | deployed ({fastest} LiDAR + FP16 camera) {ap_deployed}",
+                  f"TensorRT FP16 camera {ap_trt} | deployed ({fastest} LiDAR + FP16 camera) {ap_deployed}"
+                  + (f" | the same, unpadded second stage {ap_unpadded}" if ap_unpadded is not None else ""),
                   flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -441,22 +457,29 @@ def deployable_backend(results: dict, max_drop: float = MAX_AP_DROP, min_speedup
 
 
 def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=0.3) -> dict:
-    """Per-stage latency of the full pipeline on real frames (spec Module 6 budget).
+    """Per-stage latency of the full pipeline on real frames (spec Module 6 budget), through the
+    model's own stage methods, as :meth:`PerceptNet.predict` runs them.
 
-    ``frames``: ``(points on GPU, image (3,H,W) CPU tensor, calib, image_shape)``. Stages
+    ``frames``: ``(points on GPU, image, calib, image_shape)``, the image either the decoded
+    ``(H, W, 3)`` bytes (pinned, as the ROS node passes them) or a ``(3, H, W)`` float CPU tensor. Stages
     run one after another, each fenced with a CUDA sync: camera (image upload + YOLO
-    FPN), LiDAR (pillars -> dense part -> decode -> NMS), fusion (ROI projection +
-    ROIAlign + head + re-scoring), tracking (per-class AB3DMOT update).
+    FPN), LiDAR (the end-to-end engine, or pillars -> dense part -> decode -> NMS), fusion (ROI
+    projection, ROIAlign, head and re-scoring on the GPU; with the end-to-end engine, the
+    fixed-size stage replayed from its CUDA graph and the detection count read), tracking (one
+    packed copy to the host, then the per-class AB3DMOT update). The warm-up covers every frame
+    once, so one-time work (a CUDA graph per image size) is never timed.
     """
     import itertools
     import time
 
-    from perceptnet.models.fusion import boxes_lidar_to_image_rois, roi_align_features
+    from perceptnet.models.fusion_stage import count, take_rows
     from perceptnet.tracking.tracker import Tracker
 
     ids = itertools.count()
     trackers = [Tracker(iou_threshold=0.1, max_age=3, id_source=ids) for _ in classes]
     times = {k: [] for k in ("camera", "lidar", "fusion", "tracking", "end_to_end")}
+    fixed = net._fusion_stage_ready()
+    warmup = max(warmup, len(frames))
 
     def sync():
         torch.cuda.synchronize()
@@ -466,19 +489,25 @@ def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=
         for i in range(warmup + runs):
             pts, img, calib, shape = frames[i % len(frames)]
             t0 = sync()
-            fmap = net.camera.features_from_tensor(img)[net.fpn_level]
+            fmap = net._camera_map(net.camera_features(img))
             t1 = sync()
-            props = net.propose(pts)
+            if fixed:
+                raw = net.lidar_engine(pts)
+            else:
+                props = net.propose(pts)
             t2 = sync()
-            rois, valid = boxes_lidar_to_image_rois(props["boxes"].cpu().numpy(), calib, shape)
-            feats = roi_align_features(fmap, torch.as_tensor(rois), output_size=net.fusion.roi_size,
-                                       spatial_scale=1.0 / net.fpn_stride)
-            out = net.decode_refined(props, net.refine(props, feats, torch.as_tensor(valid, device=fmap.device)))
+            if fixed:
+                padded = net._get_fusion_stage()(raw, fmap, calib, shape)
+                out = take_rows(padded, count(padded))
+            else:
+                feats, valid = net.image_features(img, calib, props["boxes"], shape,
+                                                  camera={"fmap": fmap, "stream": None})
+                out = net.decode_refined(props, net.refine(props, feats, valid), camera_used=True)
             t3 = sync()
-            keep = (out["scores"] >= score_threshold).cpu().numpy()
-            boxes = out["boxes"].cpu().numpy()[keep]
-            scores = out["scores"].cpu().numpy()[keep]
-            labels = out["labels"].cpu().numpy()[keep]
+            packed = torch.cat([out["boxes"].float(), out["scores"].float()[:, None],
+                                out["labels"][:, None].float()], 1).cpu().numpy()
+            keep = packed[:, 7] >= score_threshold
+            boxes, scores, labels = packed[keep, :7], packed[keep, 7], packed[keep, 8].astype(np.int64)
             for k, tr in enumerate(trackers):
                 m = labels == k
                 tr.update(boxes[m], scores[m], labels[m])
