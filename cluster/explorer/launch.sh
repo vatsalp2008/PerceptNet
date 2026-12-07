@@ -41,10 +41,13 @@ free_gpus() {  # <partition> <gpu type>: idle GPUs of that type on usable nodes
     END { print free + 0 }'
 }
 
-unclaimed_gpus() {  # <partition> <gpu type>: free_gpus minus this user's jobs already queued for
-  # that type there (back-to-back submissions would otherwise all count the same idle GPU)
+unclaimed_gpus() {  # <partition> <gpu type>: free_gpus minus the jobs, anyone's, queued for that
+  # type there and waiting only for priority or resources. `sbatch --test-only` does not weigh that
+  # queue: it promised an idle H200 that three queued jobs were waiting for, and back-to-back
+  # submissions of ours would otherwise all count the same idle GPU.
   local queued
-  queued=$(squeue -u "$USER" -h -t PD -p "$1" -o "%b" | grep -c "gpu:$2:" || true)
+  queued=$(squeue -h -t PD -p "$1" -o "%b|%r" | awk -F'|' -v t="gpu:$2:" \
+           'index($1, t) && ($2 == "Priority" || $2 == "Resources")' | wc -l)
   echo $(( $(free_gpus "$1" "$2") - queued ))
 }
 
