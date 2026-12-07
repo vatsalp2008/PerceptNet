@@ -220,16 +220,18 @@ class PerceptNet:
     # ------------------------------------------------------------------ #
     # Stage 1: LiDAR proposals
     # ------------------------------------------------------------------ #
-    def propose(self, points) -> dict:
+    def propose(self, points, keep=None) -> dict:
         """First-stage detections for one frame.
 
         Returns ``{boxes (N,7), scores (N,), labels (N,), class_probs (N, C),
         features (N, C_bev), bev_features}``; ``class_probs`` are the first stage's
-        per-class probabilities at each detection's anchor.
+        per-class probabilities at each detection's anchor. ``keep``: see :meth:`predict`.
         """
         points = torch.as_tensor(points, dtype=torch.float32)
         if self.lidar_engine is not None:
-            return self._propose_engine(points)
+            return self._propose_engine(points, keep)
+        if keep is not None:
+            points = points[keep.to(points.device)]
         if hasattr(self.lidar, "detect"):               # a detector with its own decoding (CenterPillar)
             return self.lidar.detect(points.to(self.device), score_threshold=self.score_threshold,
                                      nms_iou=self.nms_iou, nms_pre=self.nms_pre, max_detections=self.max_detections,
@@ -250,14 +252,18 @@ class PerceptNet:
         det["bev_features"] = out["bev_features"]       # for extra boxes (training jitter)
         return det
 
-    def _propose_engine(self, points: torch.Tensor) -> dict:
+    def _propose_engine(self, points: torch.Tensor, keep=None) -> dict:
         """:meth:`propose` through the end-to-end engine: the same detections and features (ADR-010),
         with one host synchronization, for the number of detections."""
         from perceptnet.models.fusion_stage import engine_proposals
 
         with stage("lidar_engine"):
-            out = self.lidar_engine(points.to(self.device))
+            out = self._run_engine(points, keep)
         return engine_proposals(out)
+
+    def _run_engine(self, points, keep=None) -> dict:
+        points = torch.as_tensor(points, dtype=torch.float32).to(self.device)
+        return self.lidar_engine(points) if keep is None else self.lidar_engine(points, keep=keep)
 
     # ------------------------------------------------------------------ #
     # Stage 2: camera ROI features + fusion head
@@ -321,7 +327,7 @@ class PerceptNet:
             self.fusion_stage = FusionStage(self, cuda_graph=self.fusion_cuda_graph)
         return self.fusion_stage
 
-    def _predict_fixed(self, points, image, calib: Calibration, image_shape, camera: dict) -> dict:
+    def _predict_fixed(self, points, image, calib: Calibration, image_shape, camera: dict, keep=None) -> dict:
         """:meth:`predict` with a camera through the end-to-end engine and :class:`FusionStage`. The
         engine's padded proposals stay on the GPU through the second stage; the frame's one host
         synchronization reads the detection count at the end."""
@@ -330,7 +336,7 @@ class PerceptNet:
         if image_shape is None:
             image_shape = image_hw(image)
         with stage("propose"), stage("lidar_engine"):
-            raw = self.lidar_engine(torch.as_tensor(points, dtype=torch.float32).to(self.device))
+            raw = self._run_engine(points, keep)
         with stage("fusion"):
             padded = self._get_fusion_stage()(raw, self._camera_map(camera), calib, image_shape)
         n = count(padded)
@@ -458,8 +464,13 @@ class PerceptNet:
         calib: Optional[Calibration] = None,
         modality: str = "fusion",
         image_shape=None,
+        keep=None,
     ) -> dict:
         """Run the pipeline on one frame.
+
+        ``keep``: an optional ``(N,)`` bool mask over ``points`` (the ROS node's camera-view crop,
+        computed on the GPU): only those points are detected on. The end-to-end engine compacts
+        them on the device, so their count never waits for the host; otherwise they are indexed.
 
         Returns ``{boxes (N,7), scores (N,), labels (N,), modality, camera_used,
         proposals}`` where ``proposals`` holds the first-stage result. For
@@ -481,9 +492,9 @@ class PerceptNet:
         if camera_used and modality == "fusion" and self.fusion is not None:
             camera = self.camera_features(image)         # needs no proposals: overlaps the LiDAR stage
             if self._fusion_stage_ready():
-                return self._predict_fixed(points, image, calib, image_shape, camera)
+                return self._predict_fixed(points, image, calib, image_shape, camera, keep)
         with stage("propose"):
-            proposals = self.propose(points)
+            proposals = self.propose(points, keep)
         if modality == "lidar_only" or self.fusion is None:
             return {"boxes": proposals["boxes"], "scores": proposals["scores"],
                     "labels": proposals["labels"], "modality": "lidar_only",

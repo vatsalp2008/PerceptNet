@@ -112,26 +112,45 @@ class TRTLidarE2E:
         self.buffers: Dict[str, torch.Tensor] = {}
         for name in names:
             shape = tuple(self.engine.get_tensor_shape(name))
-            self.buffers[name] = torch.zeros(shape, dtype=_torch_dtype(self.engine.get_tensor_dtype(name)),
-                                             device=self.device)
-            self.context.set_tensor_address(name, int(self.buffers[name].data_ptr()))
+            # the points buffer has one spare row past what the engine reads: the masked load
+            # (__call__'s keep) sends the points it drops there
+            alloc = (shape[0] + 1, *shape[1:]) if name == "points" else shape
+            buf = torch.zeros(alloc, dtype=_torch_dtype(self.engine.get_tensor_dtype(name)), device=self.device)
+            self.buffers[name] = buf[: shape[0]] if name == "points" else buf
+            self.context.set_tensor_address(name, int(buf.data_ptr()))
+            if name == "points":
+                self._points_with_spare = buf
         self.outputs = OUTPUTS
         self.capacity = int(self.buffers["points"].shape[0])
         self.stream = torch.cuda.Stream(device=self.device)
         self.cuda_graph = cuda_graph
         self._graph = None
 
-    def __call__(self, points) -> dict:
+    def __call__(self, points, keep=None) -> dict:
+        """Detect in ``points (N, 4)``. ``keep``: an optional ``(N,)`` bool mask on the points'
+        device (the ROS node's camera-view crop): only those points are loaded, in their order,
+        compacted on the device, so their count never travels to the host; the engine sees
+        exactly what ``points[keep]`` would give it."""
         points = torch.as_tensor(points, dtype=torch.float32)
         n = int(points.shape[0])
+        if keep is not None and n > self.capacity:       # too many to stage whole: compact first (a host sync)
+            points, keep = points[keep.to(points.device)], None
+            n = int(points.shape[0])
         if n > self.capacity:
             raise ValueError(f"{n} points exceed the engine's capacity of {self.capacity}")
         current = torch.cuda.current_stream(self.device)
-        self.stream.wait_stream(current)                  # the points are complete
+        self.stream.wait_stream(current)                  # the points (and the mask) are complete
         with torch.cuda.stream(self.stream):
-            if n:
-                self.buffers["points"][:n].copy_(points[:, :4], non_blocking=True)
-            self.buffers["n_points"].fill_(n)
+            if keep is None:
+                if n:
+                    self.buffers["points"][:n].copy_(points[:, :4], non_blocking=True)
+                self.buffers["n_points"].fill_(n)
+            else:
+                keep = keep.to(self.device)
+                slot = torch.where(keep, torch.cumsum(keep, 0) - 1, self.capacity)    # dropped: the spare row
+                self._points_with_spare.index_copy_(0, slot, points[:, :4].to(self.device))
+                self.buffers["n_points"].copy_(keep.sum(dtype=torch.int32).reshape(1))
+                keep.record_stream(self.stream)
             if self._graph is not None:
                 self._graph.replay()
             else:

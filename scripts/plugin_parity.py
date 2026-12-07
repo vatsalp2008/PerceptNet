@@ -459,6 +459,7 @@ def run_e2e(args, spec) -> bool:
         runner = TRTLidarE2E(build_e2e_engine(model, post, precision, args.engine_dir, rebuild=args.rebuild))
         bad, syncs, counts, matched, total, score_diff, box_diff, feat_diff = [], 0, 0, 0, 0, [], [], []
         sync_sites = {}
+        bad_masked, masked_syncs, gen = [], 0, torch.Generator().manual_seed(0)
         for label, points in scans:
             pts = torch.from_numpy(np.ascontiguousarray(points)).cuda()
             first = {k: v.clone() for k, v in runner(pts).items()}
@@ -473,6 +474,15 @@ def run_e2e(args, spec) -> bool:
                       and bool((second["labels"][n:] == -1).all()) and not second["features"][n:].any())
             if not (all(torch.equal(first[k], second[k]) for k in first) and padded):
                 bad.append(label)
+            # a masked load (the ROS node's camera-view crop on the GPU) equals indexing first
+            keep = (torch.rand(len(pts), generator=gen) < 0.7).cuda()
+            indexed = {k: v.clone() for k, v in runner(pts[keep]).items()}
+            with profiling.count_syncs() as counted:
+                masked = runner(pts, keep=keep)
+            torch.cuda.synchronize()
+            masked_syncs += counted["n"]
+            if not all(torch.equal(indexed[k], masked[k]) for k in indexed):
+                bad_masked.append(label)
             with torch.no_grad():
                 ref = net.propose(pts)
             got = {"boxes": second["boxes"][:n], "labels": second["labels"][:n].long()}
@@ -490,11 +500,15 @@ def run_e2e(args, spec) -> bool:
         print(f"  vs the PyTorch model: detection counts equal on {counts} of {len(scans)} scans, {matched} of {total} "
               f"detections matched (same class, centers within 0.1 m); p99 |score diff| {q(score_diff)}, "
               f"|box diff| {q(box_diff)}, |feature diff| {q(feat_diff)}")
+        print(f"  masked loads: {len(scans) - len(bad_masked)} of {len(scans)} scans equal to indexing first; "
+              f"{masked_syncs} host synchronizations")
         if bad:
             print(f"  not reproducible or badly padded: {', '.join(bad[:10])}")
+        if bad_masked:
+            print(f"  masked load differs: {', '.join(bad_masked[:10])}")
         if sync_sites:
             print(f"  host synchronizations at: {sync_sites}")
-        ok &= not bad and syncs == 0
+        ok &= not bad and syncs == 0 and not bad_masked and masked_syncs == 0
         label, points = scans[0]
         pts = torch.from_numpy(np.ascontiguousarray(points)).cuda()
         for _ in range(20):

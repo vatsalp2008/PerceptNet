@@ -44,7 +44,8 @@ class ScanResult:
     """One processed message: the tracks to publish and how long each stage took."""
 
     tracks: List[dict]
-    n_points: int
+    n_points: int                               # points given to the detector; with the end-to-end engine
+                                                # cropping on the GPU, the scan's (the crop happens inside)
     stages_ms: Dict[str, float]
     skew_ms: Optional[float] = None             # paired image stamp - scan stamp (nan: no image buffered)
     image_frame: Optional[str] = None
@@ -90,6 +91,7 @@ class ScanProcessor:
                                  id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
         self.image_shape = None                  # (height, width) of the camera images seen
         self._pinned_image = None                # on CUDA: the image's bytes, staged for the copy
+        self._pinned_points = None               # on CUDA: the scan's points, staged for the copy
 
     # ------------------------------------------------------------------ #
     def process_scan(self, msg) -> Optional[ScanResult]:
@@ -115,12 +117,17 @@ class ScanProcessor:
                 t = _lap(st, "image_decode", t)
             shape = rgb.shape[:2] if rgb is not None else self.image_shape
             crop = self.calib is not None and shape is not None
+            keep = None
             if crop and self.gpu_fov_crop and self.device.type == "cuda":
                 # restrict to the camera FOV, as in training (KITTI labels only cover it), on the GPU
-                points = torch.from_numpy(pts).to(self.device)
+                points = self._upload_points(pts)
                 t = _lap(st, "upload", t)
-                points = points[fov_mask_torch(self.calib, points, shape)]
-                n_points = len(points)
+                keep = fov_mask_torch(self.calib, points, shape)
+                if getattr(self.model, "lidar_engine", None) is None:
+                    points, keep = points[keep], None    # the PyTorch path indexes: a host synchronization
+                    n_points = len(points)
+                else:                                    # the engine compacts on the GPU: no synchronization
+                    n_points = len(pts)
                 t = _lap(st, "fov_crop", t)
             else:
                 if crop:
@@ -133,9 +140,10 @@ class ScanProcessor:
             if self.use_fusion and rgb is not None:
                 with profiling.stage("image_tensor"):
                     image = self._image_input(rgb)
-                out = self.model.predict(points, image, self.calib, modality="fusion", image_shape=rgb.shape[:2])
+                out = self.model.predict(points, image, self.calib, modality="fusion", image_shape=rgb.shape[:2],
+                                         keep=keep)
             else:                                  # no image within the skew gate: as a camera dropout
-                out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only")
+                out = self.model.predict(points, modality="fusion" if self.use_fusion else "lidar_only", keep=keep)
             if self.device.type == "cuda":
                 with profiling.stage("sync"):
                     torch.cuda.synchronize()       # GPU time counts as the model's, not the first copy's
@@ -146,6 +154,18 @@ class ScanProcessor:
         if rec is not None:
             result.model_ms, result.model_gpu_ms = rec.host_ms(), rec.gpu_ms()
         return result
+
+    def _upload_points(self, pts: np.ndarray) -> torch.Tensor:
+        """The scan's points on the GPU, copied from a pinned buffer reused every scan: the copy does
+        not wait for the host, and reuse is safe since every scan ends with a device
+        synchronization."""
+        buf = self._pinned_points
+        if buf is None or len(buf) < len(pts) or buf.shape[1] != pts.shape[1]:
+            buf = self._pinned_points = torch.empty((max(len(pts), 1 << 17), pts.shape[1]),
+                                                    dtype=torch.float32).pin_memory()
+        staged = buf[: len(pts)]
+        np.copyto(staged.numpy(), pts)
+        return staged.to(self.device, non_blocking=True)
 
     def _image_input(self, rgb: np.ndarray):
         """The camera's input. On CUDA: the decoded bytes in a pinned buffer reused every scan (its
