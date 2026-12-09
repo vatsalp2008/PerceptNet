@@ -1,29 +1,29 @@
 {
   "format": 1,
-  "release": "v1.0.0",
-  "base_url": "https://github.com/vatsalp2008/PerceptNet/releases/download/v1.0.0",
+  "release": "v1.2.0",
+  "base_url": "https://github.com/vatsalp2008/PerceptNet/releases/download/v1.2.0",
   "weights": {
     "pointpillars": {
-      "file": "pointpillars_v1.0.0.pth",
+      "file": "pointpillars_v1.2.0.pth",
       "path": "checkpoints/pointpillars/pointpillars.pth",
-      "size": 19409267,
-      "sha256": "c6a03e08db77c22a3f23439338726677eedf879f86cab0d372adb3b2521df0e9",
+      "size": 19409715,
+      "sha256": "82e0d873c82f64f893fe1b5d7053aa5d1908287a3b4018c847c8d0e286cbf52e",
       "license": "CC BY-NC-SA 3.0 (trained on KITTI; non-commercial)",
       "description": "PointPillars LiDAR detector (KITTI train split, spec settings)"
     },
     "fusion_head": {
-      "file": "fusion_head_v1.0.0.pth",
+      "file": "fusion_head_v1.2.0.pth",
       "path": "checkpoints/fusion/fusion_head.pth",
-      "size": 2747013,
-      "sha256": "805d095e6e0592bf1acfda91868633c036b4072eb0def98c55cc9ba5b35f13d7",
+      "size": 2747909,
+      "sha256": "b43d497487b085b302f6081f6ddfe1f8d6275c5af08b9a643dacff3cfd89d381",
       "license": "CC BY-NC-SA 3.0 (trained on KITTI; non-commercial)",
-      "description": "ROI fusion head (camera + LiDAR second stage)"
+      "description": "ROI fusion head (camera + LiDAR second stage; its policy and tracker input)"
     },
     "camera": {
-      "file": "yolov8m_kitti_v1.0.0.pt",
+      "file": "yolov8m_kitti_v1.2.0.pt",
       "path": "checkpoints/camera/yolov8m_kitti.pt",
       "size": 52078626,
-      "sha256": "fd571955d6f259e6ab6ee8ea9c14327bbc6104af00dfdc8f5c62e6198a37f233",
+      "sha256": "5d752e0cb56db2cf1f1a3f72b0ee3514b9a8fba7bfda134c6e68fe9ef4056ea4",
       "license": "AGPL-3.0 (fine-tuned from Ultralytics YOLOv8m) and CC BY-NC-SA 3.0 (KITTI); non-commercial",
       "description": "YOLOv8m fine-tuned on KITTI (camera branch of the fusion model)"
     }

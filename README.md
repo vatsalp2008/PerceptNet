@@ -14,7 +14,8 @@ across time with a 3D Kalman filter + Hungarian association (AB3DMOT).
 
 ![Tracked objects on KITTI tracking drive 0015: 3D boxes with track IDs in the camera image, and a bird's-eye view](docs/figures/tracks_fusion_0015.webp)
 
-*AB3DMOT tracks from fused detections on KITTI tracking drive 0015 (first 10 s): 3D boxes and
+*v1.2.0's tracks on KITTI tracking drive 0015 (first 10 s): AB3DMOT with the `tuned` profile,
+pedestrians on the fusion head's scores, cars and cyclists on the LiDAR detections. 3D boxes and
 track IDs projected into the camera image, and the bird's-eye view. `make video SEQ=0015`
 renders the whole drive.*
 

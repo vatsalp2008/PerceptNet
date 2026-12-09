@@ -8,9 +8,9 @@ checks their SHA-256 ([ADR-011](ADR-011-release.md)). v1.0.0's card is in the
 
 | File (release asset) | Goes to | What it is |
 |---|---|---|
-| `pointpillars_v1.2.0.pth` ({{SIZE_PP}}) | `checkpoints/pointpillars/pointpillars.pth` | PointPillars LiDAR detector |
-| `fusion_head_v1.2.0.pth` ({{SIZE_FH}}) | `checkpoints/fusion/fusion_head.pth` | ROI fusion head (second stage) |
-| `yolov8m_kitti_v1.2.0.pt` ({{SIZE_CAM}}) | `checkpoints/camera/yolov8m_kitti.pt` | YOLOv8m fine-tuned on KITTI (camera branch) |
+| `pointpillars_v1.2.0.pth` (19.4 MB) | `checkpoints/pointpillars/pointpillars.pth` | PointPillars LiDAR detector |
+| `fusion_head_v1.2.0.pth` (2.7 MB) | `checkpoints/fusion/fusion_head.pth` | ROI fusion head (second stage) |
+| `yolov8m_kitti_v1.2.0.pt` (52.1 MB) | `checkpoints/camera/yolov8m_kitti.pt` | YOLOv8m fine-tuned on KITTI (camera branch) |
 
 The LiDAR detector runs on its own. The fusion model needs all three files: the fusion head was
 trained on these exact PointPillars proposals and YOLO features. It finds its camera weights by
@@ -141,7 +141,9 @@ legal advice.
 ## Checksums (SHA-256)
 
 ```
-{{SHA256SUMS}}
+82e0d873c82f64f893fe1b5d7053aa5d1908287a3b4018c847c8d0e286cbf52e  pointpillars_v1.2.0.pth
+b43d497487b085b302f6081f6ddfe1f8d6275c5af08b9a643dacff3cfd89d381  fusion_head_v1.2.0.pth
+5d752e0cb56db2cf1f1a3f72b0ee3514b9a8fba7bfda134c6e68fe9ef4056ea4  yolov8m_kitti_v1.2.0.pt
 ```
 
 The same values are in `SHA256SUMS` on the release page and in
