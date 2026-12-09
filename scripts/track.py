@@ -19,7 +19,9 @@ own ``evaluate.py``.
 spec's, also given by ``--track-iou`` / ``--max-age`` / ``--min-hits``). ``--det-cache DIR``
 stores each sequence's detections the first time and reuses them afterwards, so tracker
 settings can be compared without the GPU (``scripts/tune_tracker.py``). ``--seqs`` takes
-sequence ids, ``val`` (AB3DMOT's, the default) or ``tune`` (the other ten, ADR-009). Scoring
+sequence ids, ``val`` (AB3DMOT's, the default) or ``tune`` (the other ten, ADR-009). With a fusion
+head each class's tracker takes what the head's ``tracker_input`` says (the published detections,
+or the head's plain re-scoring: ``configs/fusion.yaml``, plan A4b). Scoring
 the val sequences is a final model's one evaluation: it needs ``--final --reason`` and is logged
 in the val ledger, as for KITTI val frames.
 """
@@ -126,6 +128,7 @@ def main(argv=None):
                                 "fusion_checkpoint": None if args.oracle else args.fusion_checkpoint,
                                 "tracking_profile": args.profile, "oracle": args.oracle})
     model_detect = None
+    tracker_input = {}
 
     if args.oracle:
         def detect(seq, frame):
@@ -153,6 +156,7 @@ def main(argv=None):
 
                 rgb = cv2.cvtColor(cv2.imread(str(seq.image_path(frame))), cv2.COLOR_BGR2RGB)
                 out = model.predict(pts, rgb_to_tensor(rgb), seq.calib, modality="fusion", image_shape=rgb.shape[:2])
+                out = model.tracker_detections(out)      # per class, the detections or the head's plain scores
             else:
                 out = model.predict(pts, modality="lidar_only")
             keep = (out["scores"] >= args.score_threshold).cpu().numpy()
@@ -160,6 +164,7 @@ def main(argv=None):
                     "names": names[out["labels"].cpu().numpy()[keep]]}
 
         model_detect = detect
+        tracker_input = {str(names[c]): src for c, src in (getattr(model, "tracker_input", None) or {}).items()}
 
     if args.profile:
         tracker_kwargs = load_tracking_profile(args.tracking_config, args.profile, classes)
@@ -190,7 +195,8 @@ def main(argv=None):
         "sequences": args.seqs, "oracle": args.oracle, "ego_motion": all(ego_used),
         "detector": None if args.oracle else {"lidar_checkpoint": args.lidar_checkpoint,
                                               "fusion_checkpoint": args.fusion_checkpoint,
-                                              "score_threshold": args.score_threshold},
+                                              "score_threshold": args.score_threshold,
+                                              "tracker_input": tracker_input or "detections"},
         "tracker": ({c: cfg.to_dict() for c, cfg in tracker_kwargs.items()} if args.profile else tracker_kwargs),
         "tracking_profile": args.profile, "tracker_backend": args.tracker_backend or DEFAULT_BACKEND,
         "summary": summary}, indent=2))

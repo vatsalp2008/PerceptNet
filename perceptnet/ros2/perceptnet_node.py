@@ -60,6 +60,7 @@ from perceptnet.models.builder import build_perceptnet
 from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
                                          pose_to_matrix, uint8_payload, xyzi_to_pointcloud2_fields)
 from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, stamp_ns
+from perceptnet.tracking.tracker import load_tracking_profile
 from perceptnet.utils import get_device, limit_cpu_threads
 
 REPO = Path(__file__).resolve().parents[2]
@@ -79,6 +80,8 @@ class PerceptNetNode(Node):
         defaults = {
             "confidence_threshold": 0.5, "track_iou_threshold": 0.1, "max_track_age": 3,
             "tracker_backend": "",                          # reference / batched (same tracks); "" = default
+            "tracking_profile": "tuned",                    # per-class settings (configs/tracking.yaml); "" = the
+            "tracking_config": "configs/tracking.yaml",     # spec's, with track_iou_threshold / max_track_age
             "modality": "fusion", "use_tensorrt": False,
             "lidar_config": "configs/kitti_pointpillars.yaml", "fusion_config": "configs/fusion.yaml",
             "lidar_checkpoint": "", "fusion_checkpoint": "", "camera_weights": "", "calib_file": "",
@@ -129,13 +132,16 @@ class PerceptNetNode(Node):
         self.sync_wait_s = float(P("sync_wait_ms")) / 1000.0
         self.publish_debug = bool(P("publish_debug_image"))
         self.debug_every_n = max(1, int(P("debug_image_every_n")))
+        profile = str(P("tracking_profile"))
+        tracker_configs = (load_tracking_profile(_resolve(P("tracking_config")), profile, CLASS_NAMES)
+                           if profile else None)
         # decoding, pairing, detection, tracking and drawing (ROS-free, perceptnet/ros2/pipeline.py)
         self.processor = ScanProcessor(self.model, self.calib, self.modality, conf=self.conf,
                                        track_iou_threshold=float(P("track_iou_threshold")),
                                        max_track_age=int(P("max_track_age")), images=self.images, ego=self.ego,
                                        tracker_backend=str(P("tracker_backend")) or None,
                                        sync_wait_s=self.sync_wait_s, draw_debug=self.publish_debug,
-                                       device=self.device)
+                                       device=self.device, tracker_configs=tracker_configs)
         self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
         self._stage_ms = []                            # per scan: input, model, tracking + objects, debug image
         self._skew_ms = []                             # per scan: nearest image's stamp - scan stamp (nan: none)

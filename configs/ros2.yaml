@@ -3,8 +3,10 @@
 /perceptnet_node:
   ros__parameters:
     confidence_threshold: 0.5      # published detections
-    track_iou_threshold: 0.1       # AB3DMOT association gate (3D IoU)
-    max_track_age: 3
+    track_iou_threshold: 0.1       # AB3DMOT association gate (3D IoU) } without a tracking_profile
+    max_track_age: 3               #                                   }
+    tracking_profile: "tuned"      # per-class tracker settings from tracking_config ("" = the spec's, above)
+    tracking_config: "configs/tracking.yaml"
     use_tensorrt: false            # CUDA + TensorRT: run the engines below (else PyTorch)
     lidar_engine: ""               # e.g. <engine dir>/pointpillars_fp16.trt   (scripts/benchmark.py builds both)
     camera_engine: ""              # e.g. <engine dir>/yolo_neck_fp16.trt

@@ -27,6 +27,11 @@ fusion:
   class_policy: null
   no_camera: null            # without an image: run the head on zero-filled image features (head) or pass the
                              # LiDAR detections through unchanged (lidar). null: the head's own choice, else head
+  # per class, what the tracker takes (plan A4b): the published detections (detections) or the head's plain
+  # re-scoring of the same frame (plain: score_fusion and refined boxes for every class, decoded from the same head
+  # pass), e.g. {Pedestrian: plain}. Only with an image; without one the tracker takes the published detections.
+  # null: the head's own, recorded in its checkpoint (scripts/set_fusion_policy.py), else detections; {}: detections.
+  tracker_input: null
 
 # Second-stage proposal targets (by the class of the best-matching GT box).
 targets:

@@ -465,14 +465,15 @@ def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=
     run one after another, each fenced with a CUDA sync: camera (image upload + YOLO
     FPN), LiDAR (the end-to-end engine, or pillars -> dense part -> decode -> NMS), fusion (ROI
     projection, ROIAlign, head and re-scoring on the GPU; with the end-to-end engine, the
-    fixed-size stage replayed from its CUDA graph and the detection count read), tracking (one
-    packed copy to the host, then the per-class AB3DMOT update). The warm-up covers every frame
+    fixed-size stage replayed from its CUDA graph and the detection count read, then the tracker's
+    input: with a ``tracker_input``, the head's plain re-scoring decoded too), tracking (one packed
+    copy to the host, then the per-class AB3DMOT update). The warm-up covers every frame
     once, so one-time work (a CUDA graph per image size) is never timed.
     """
     import itertools
     import time
 
-    from perceptnet.models.fusion_stage import count, take_rows
+    from perceptnet.models.fusion_stage import count, engine_proposals, take_rows
     from perceptnet.tracking.tracker import Tracker
 
     ids = itertools.count()
@@ -498,14 +499,17 @@ def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=
             t2 = sync()
             if fixed:
                 padded = net._get_fusion_stage()(raw, fmap, calib, shape)
-                out = take_rows(padded, count(padded))
+                n = count(padded)
+                out = {**take_rows(padded, n), "proposals": engine_proposals(raw, n)}
             else:
                 feats, valid = net.image_features(img, calib, props["boxes"], shape,
                                                   camera={"fmap": fmap, "stream": None})
-                out = net.decode_refined(props, net.refine(props, feats, valid), camera_used=True)
+                fused = net.refine(props, feats, valid)
+                out = {**net.decode_refined(props, fused, camera_used=True), **fused, "proposals": props}
+            det = net.tracker_detections({**out, "camera_used": True})   # the head's tracker input (A4b)
             t3 = sync()
-            packed = torch.cat([out["boxes"].float(), out["scores"].float()[:, None],
-                                out["labels"][:, None].float()], 1).cpu().numpy()
+            packed = torch.cat([det["boxes"].float(), det["scores"].float()[:, None],
+                                det["labels"][:, None].float()], 1).cpu().numpy()
             keep = packed[:, 7] >= score_threshold
             boxes, scores, labels = packed[keep, :7], packed[keep, 7], packed[keep, 8].astype(np.int64)
             for k, tr in enumerate(trackers):

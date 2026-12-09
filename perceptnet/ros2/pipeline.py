@@ -73,12 +73,20 @@ class ScanProcessor:
         draw_debug: draw the tracks into the paired camera image.
         tracker_backend: the trackers' implementation (``reference`` or ``batched``, the same
             tracks; None: the default).
+        tracker_configs: per class name a :class:`~perceptnet.tracking.tracker.TrackerConfig`
+            (a ``configs/tracking.yaml`` profile, :func:`load_tracking_profile`); None: the spec's
+            tracker with ``track_iou_threshold`` and ``max_track_age`` for every class.
+
+    Each class's tracker takes what the model's tracker input says
+    (:meth:`PerceptNet.tracker_detections`): the detections, or the fusion head's plain
+    re-scoring of the same frame.
     """
 
     def __init__(self, model, calib=None, modality: str = "fusion", conf: float = 0.5,
                  track_iou_threshold: float = 0.1, max_track_age: int = 3,
                  images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
-                 sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None):
+                 sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None,
+                 tracker_configs: Optional[dict] = None):
         self.model, self.calib, self.conf = model, calib, float(conf)
         self.use_fusion = modality == "fusion" and model.fusion is not None
         self.camera_only = modality == "camera_only"
@@ -87,8 +95,12 @@ class ScanProcessor:
         self.device = torch.device(device) if device is not None else model.device
         self.gpu_fov_crop = True                 # on CUDA: crop to the camera's view on the GPU (plan P2)
         ids = itertools.count()
-        self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
-                                 id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
+        if tracker_configs is not None:
+            self.trackers = [Tracker(config=tracker_configs[c], id_source=ids, backend=tracker_backend or None)
+                             for c in CLASS_NAMES]
+        else:
+            self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
+                                     id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
         self.image_shape = None                  # (height, width) of the camera images seen
         self._pinned_image = None                # on CUDA: the image's bytes, staged for the copy
         self._pinned_points = None               # on CUDA: the scan's points, staged for the copy
@@ -198,10 +210,11 @@ class ScanProcessor:
     # ------------------------------------------------------------------ #
     def _track(self, out: dict, stamp: int, st: dict) -> List[dict]:
         t = time.perf_counter()
+        det = self.model.tracker_detections(out) if hasattr(self.model, "tracker_detections") else out
         # one device-to-host copy of boxes, scores and labels (labels are small integers: exact
         # as floats), filtered on the host
-        packed = torch.cat([out["boxes"].detach().float(), out["scores"].detach().float()[:, None],
-                            out["labels"].detach()[:, None].float()], 1).cpu().numpy()
+        packed = torch.cat([det["boxes"].detach().float(), det["scores"].detach().float()[:, None],
+                            det["labels"].detach()[:, None].float()], 1).cpu().numpy()
         keep = packed[:, 7] >= self.conf
         boxes, scores, labels = packed[keep, :7], packed[keep, 7], packed[keep, 8].astype(np.int64)
         t = _lap(st, "d2h", t)

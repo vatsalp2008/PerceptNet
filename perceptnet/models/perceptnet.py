@@ -100,6 +100,28 @@ def parse_class_policy(policy: Optional[dict], classes) -> Optional[dict]:
     return out
 
 
+# what each class's tracker takes (plan A4b): the published detections, or the head's plain
+# re-scoring (no class policy: ``score_fusion`` and refined boxes for every class, v1.0.0's)
+TRACKER_SOURCES = ("detections", "plain")
+
+
+def parse_tracker_input(spec: Optional[dict], classes) -> Optional[dict]:
+    """``{class index: "plain"}`` from a config's ``tracker_input`` keyed by class name; classes
+    it leaves out (or maps to ``detections``) give the tracker the published detections. None:
+    every class does."""
+    if not spec:
+        return None
+    out = {}
+    for name, source in spec.items():
+        if name not in classes:
+            raise KeyError(f"tracker_input names {name!r}, not one of {list(classes)}")
+        if source not in TRACKER_SOURCES:
+            raise ValueError(f"tracker_input {name}: {source!r}, not one of {TRACKER_SOURCES}")
+        if source != "detections":
+            out[classes.index(name)] = source
+    return out or None
+
+
 _POLICY_MASKS = {}
 
 
@@ -113,6 +135,19 @@ def _policy_masks(specs, device):
             torch.tensor([s == PASSTHROUGH or s["box"] == "lidar" for s in specs], device=device),
             torch.tensor([s == PASSTHROUGH for s in specs], device=device))
     return _POLICY_MASKS[key]
+
+
+_CLASS_MASKS = {}
+
+
+def _class_mask(classes: tuple, n_cls: int, device) -> torch.Tensor:
+    """``(n_cls,)`` bool device tensor, True for ``classes``; made once per set and device."""
+    key = (classes, n_cls, str(device))
+    if key not in _CLASS_MASKS:
+        mask = torch.zeros(n_cls, dtype=torch.bool)
+        mask[list(classes)] = True
+        _CLASS_MASKS[key] = mask.to(device)
+    return _CLASS_MASKS[key]
 
 
 class PerceptNet:
@@ -130,6 +165,10 @@ class PerceptNet:
             image evidence re-ranks and re-labels on top of it. ``"head"``: the head's
             probabilities alone. ``"first_stage"``: LiDAR scores, refined boxes only.
         top_k: deprecated alias of ``max_detections``.
+        class_policy, no_camera: per-class scoring (:func:`parse_class_policy`) and the mode
+            without an image, see :meth:`decode_refined`.
+        tracker_input: per class, what the tracker takes (:func:`parse_tracker_input`), see
+            :meth:`tracker_detections`.
     """
 
     def __init__(
@@ -149,6 +188,7 @@ class PerceptNet:
         top_k: Optional[int] = None,
         class_policy: Optional[dict] = None,
         no_camera: str = "head",
+        tracker_input: Optional[dict] = None,
     ):
         if score_fusion not in SCORE_FUSION:
             raise ValueError(f"score_fusion must be one of {SCORE_FUSION}, got {score_fusion!r}")
@@ -156,6 +196,7 @@ class PerceptNet:
             raise ValueError(f"no_camera must be 'head' or 'lidar', got {no_camera!r}")
         self.score_fusion = score_fusion
         self.class_policy = class_policy        # parse_class_policy's output, or None
+        self.tracker_input = tracker_input      # parse_tracker_input's output, or None
         self.no_camera = no_camera
         self.lidar = lidar_model
         self.fusion = fusion_head
@@ -397,6 +438,34 @@ class PerceptNet:
         scores = torch.where(passed, proposals["scores"].to(scores.dtype), scores)
         labels = torch.where(passed, lidar_labels, labels)
         return {"boxes": out_boxes, "scores": scores, "labels": labels}
+
+    @torch.no_grad()
+    def tracker_detections(self, out: dict) -> dict:
+        """What the tracker takes for the frame :meth:`predict` returned as ``out``: ``{boxes,
+        scores, labels}``.
+
+        Classes with a ``plain`` tracker input take their rows of the head's plain re-scoring,
+        decoded from the head outputs ``out`` already holds (no second head pass); the other
+        classes take the published rows. The plain decode needs the image: without it (or without
+        the second stage) every class takes the published detections, since only fused
+        detections were compared (A4b). Rows that belong to the other source get score -1, so a
+        score threshold drops them; nothing is indexed on the device, so nothing waits for the
+        host.
+        """
+        published = {k: out[k] for k in ("boxes", "scores", "labels")}
+        plain_classes = getattr(self, "tracker_input", None)
+        if not plain_classes or out.get("cls_logits") is None or out.get("proposals") is None \
+                or not out.get("camera_used", False) or len(published["boxes"]) == 0:
+            return published
+        plain = self.decode_refined(out["proposals"], out, class_policy=None, camera_used=True)
+        n_cls = out["cls_logits"].shape[1]
+        takes_plain = _class_mask(tuple(sorted(plain_classes)), n_cls, published["labels"].device)
+        off = torch.tensor(-1.0, device=published["scores"].device)
+        scores_pub = torch.where(takes_plain[published["labels"]], off, published["scores"].float())
+        scores_plain = torch.where(takes_plain[plain["labels"]], plain["scores"].float(), off)
+        return {"boxes": torch.cat([published["boxes"], plain["boxes"].to(published["boxes"].dtype)]),
+                "scores": torch.cat([scores_pub, scores_plain]),
+                "labels": torch.cat([published["labels"], plain["labels"].to(published["labels"].dtype)])}
 
     @torch.no_grad()
     def warm_up_second_stage(self, image, calib: Calibration, image_shape) -> None:

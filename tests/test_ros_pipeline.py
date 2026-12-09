@@ -87,3 +87,24 @@ def test_profiled_scan_reports_model_stages(frame):
         profiling.enable(False)
     assert {"propose/pillarize", "propose/dense", "propose/nms"} <= set(res.model_ms)
     assert res.model_ms["propose"] <= res.stages_ms["model"]
+
+
+def test_trackers_take_the_models_tracker_input_with_their_class_settings(frame):
+    from perceptnet.ros2.pipeline import CLASS_NAMES
+    from perceptnet.tracking.tracker import load_tracking_profile
+
+    pts, _, _ = frame
+    repo = Path(__file__).resolve().parent.parent
+    configs = load_tracking_profile(repo / "configs" / "tracking.yaml", "tuned", CLASS_NAMES)
+    net, seen = model(), []
+
+    def tracker_detections(out):                    # e.g. a head's plain re-scoring for pedestrians
+        seen.append(len(out["scores"]))
+        return {"boxes": torch.tensor([[10.0, 0.0, -1.0, 0.8, 0.6, 1.7, 0.0], [12.0, 3.0, -1.0, 4.0, 1.6, 1.5, 0.0]]),
+                "scores": torch.tensor([0.9, -1.0]), "labels": torch.tensor([1, 0])}
+
+    net.tracker_detections = tracker_detections
+    proc = ScanProcessor(net, modality="lidar_only", conf=0.5, draw_debug=False, tracker_configs=configs)
+    assert [t.config for t in proc.trackers] == [configs[c] for c in CLASS_NAMES]
+    tracks = proc.process_scan(scan_msg(pts, 1_000_000_000)).tracks
+    assert seen and [t["label"] for t in tracks] == [1]          # the score -1 row never reaches a tracker

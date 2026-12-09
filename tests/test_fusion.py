@@ -303,6 +303,39 @@ def test_no_camera_can_pass_every_proposal_through():
     assert not torch.equal(net.decode_refined(props, fused, camera_used=False)["boxes"], props["boxes"])
 
 
+def test_the_tracker_takes_the_plain_rescoring_only_for_its_classes():
+    from perceptnet.models.perceptnet import PerceptNet, parse_class_policy, parse_tracker_input
+
+    classes = ["Car", "Pedestrian", "Cyclist"]
+    props, fused = _proposals_and_head(n=60)
+    net = PerceptNet.__new__(PerceptNet)
+    net.class_policy = parse_class_policy({c: "passthrough" for c in classes}, classes)
+    net.no_camera, net.score_fusion, net.tracker_input = "head", "geometric", None
+    published = net.decode_refined(props, fused, camera_used=True)
+    out = {**published, **fused, "proposals": props, "camera_used": True}
+    assert net.tracker_detections(out)["scores"] is out["scores"]          # no tracker input: the detections
+
+    net.tracker_input = parse_tracker_input({"Pedestrian": "plain", "Car": "detections"}, classes)
+    assert net.tracker_input == {1: "plain"}
+    trk = net.tracker_detections(out)
+    plain = PerceptNet.decode_refined(None, props, fused, "geometric", class_policy=None)
+    live = trk["scores"] >= 0                                              # what a score threshold keeps
+    for c in range(3):
+        src = plain if c == 1 else published
+        mine = live & (trk["labels"] == c)
+        want = src["labels"] == c
+        assert torch.equal(trk["boxes"][mine], src["boxes"][want])
+        assert torch.equal(trk["scores"][mine], src["scores"][want].float())
+    assert len(trk["scores"]) == 2 * len(props["scores"])                  # nothing indexed on the device
+
+    assert torch.equal(net.tracker_detections({**out, "camera_used": False})["scores"], out["scores"])
+    with pytest.raises(ValueError):
+        parse_tracker_input({"Pedestrian": "geometric"}, classes)
+    with pytest.raises(KeyError):
+        parse_tracker_input({"Truck": "plain"}, classes)
+    assert parse_tracker_input({"Car": "detections"}, classes) is None
+
+
 def test_class_policy_validation():
     from perceptnet.models.perceptnet import parse_class_policy
 
@@ -424,3 +457,19 @@ def test_a_policy_chosen_on_dev_travels_with_its_head(tmp_path):
     assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).class_policy is None
     fcfg["fusion"]["class_policy"] = {"Car": "passthrough"}               # ... or name another policy
     assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).class_policy == {0: "passthrough"}
+
+    # a decision outside the dev selection: changed with its reason, and it travels too
+    mod.main(["--checkpoint", str(ckpt), "--set", "Cyclist=passthrough", "--tracker-input", "Pedestrian=plain",
+              "--reason", "val reversal; tracker input from the tuning sequences"])
+    saved = torch.load(ckpt, map_location="cpu", weights_only=False)["extra"]
+    assert saved["class_policy"] == {"Car": "passthrough", "Pedestrian": "passthrough", "Cyclist": "passthrough"}
+    assert saved["class_policy_source"]["report"] == "policy.json"          # the dev choice stays on record
+    assert saved["class_policy_source"]["changes"][0]["set"] == ["Cyclist=passthrough"]
+    fcfg["fusion"]["class_policy"] = None
+    net = build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False)
+    assert net.class_policy == {0: "passthrough", 1: "passthrough", 2: "passthrough"}
+    assert net.tracker_input == {1: "plain"} and "reason" in net.tracker_input_source
+    fcfg["fusion"]["tracker_input"] = {}                                    # the config can turn it off
+    assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).tracker_input is None
+    with pytest.raises(SystemExit):
+        mod.main(["--checkpoint", str(ckpt), "--set", "Car=geometric"])    # a decision needs its reason

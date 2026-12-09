@@ -19,7 +19,7 @@ import torch
 
 from perceptnet.models.fusion import ROIFusionHead
 from perceptnet.models.lidar_branch import PointPillars
-from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
+from perceptnet.models.perceptnet import PerceptNet, parse_class_policy, parse_tracker_input
 
 
 def build_lidar(lidar_cfg: dict, checkpoint=None, device="cpu", **overrides) -> PointPillars:
@@ -193,15 +193,19 @@ def build_perceptnet(
         head.load_state_dict(state)
     head = head.to(device).eval()
     policy, no_camera = head_policy(fusion_cfg["fusion"], meta)
+    tracker_input = head_tracker_input(fusion_cfg["fusion"], meta)
+    classes = list(lidar_cfg.get("dataset", {}).get("classes", ("Car", "Pedestrian", "Cyclist")))
     net = PerceptNet.from_config(
         lidar, post, fusion_head=head, camera_branch=camera, fpn_level=cam_level,
         fpn_stride=fusion_cfg.get("camera", {}).get("fpn_stride", 8),
         score_fusion=fusion_cfg["fusion"].get("score_fusion", "geometric"),
-        class_policy=parse_class_policy(policy, list(lidar_cfg.get("dataset", {}).get("classes",
-                                                                                      ("Car", "Pedestrian", "Cyclist")))),
+        class_policy=parse_class_policy(policy, classes),
         no_camera=no_camera,
+        tracker_input=parse_tracker_input(tracker_input, classes),
     )
     net.class_policy_source = meta.get("class_policy_source") if policy is meta.get("class_policy") else "config"
+    net.tracker_input_source = (meta.get("tracker_input_source") if tracker_input is meta.get("tracker_input")
+                                else "config")
     return net
 
 
@@ -215,3 +219,11 @@ def head_policy(fusion_section: dict, meta: dict):
         policy = meta["class_policy"]
         no_camera = no_camera or meta.get("no_camera")
     return policy, no_camera or "head"
+
+
+def head_tracker_input(fusion_section: dict, meta: dict):
+    """What each class's tracker takes (plan A4b): the config's ``tracker_input`` when it names one
+    (``{}``: the published detections for every class), otherwise the head's recorded one
+    (``scripts/set_fusion_policy.py --tracker-input``), otherwise the published detections."""
+    spec = fusion_section.get("tracker_input")
+    return meta.get("tracker_input") if spec is None else spec
