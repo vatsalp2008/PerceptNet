@@ -1,0 +1,66 @@
+{
+  "meta": {
+    "gpu": "NVIDIA RTX A5000",
+    "torch": "2.14.1+cu126",
+    "frames_latency": 50,
+    "eval_frames": 3769,
+    "eval_split": "val",
+    "int8_calibration": "entropy",
+    "int8_keep_fp16": [],
+    "tensorrt": "11.5.0.63",
+    "title": "v1.2.0 weights, one engine in FP32 and INT8 (INT8 calibrated on train frames)"
+  },
+  "results": {
+    "trt-e2e-fp32": {
+      "end_to_end": {
+        "label": "trt-e2e-fp32",
+        "runs": 500,
+        "p50_ms": 3.613893029978499,
+        "p95_ms": 3.716757069923915,
+        "p99_ms": 3.7371099670417607,
+        "mean_ms": 3.6262042090529576,
+        "min_ms": 3.5696179838851094,
+        "max_ms": 4.159257980063558,
+        "fps": 275.77045923212535
+      },
+      "dense": null,
+      "ap3d_moderate_R40": {
+        "Car": 78.75958433883235,
+        "Pedestrian": 48.40689837710116,
+        "Cyclist": 62.8206344972185
+      },
+      "map3d_moderate_R40": 63.329039071050666,
+      "apbev_moderate_R40": {
+        "Car": 87.98235612777333,
+        "Pedestrian": 53.53405908784127,
+        "Cyclist": 66.65547996666491
+      }
+    },
+    "trt-e2e-int8": {
+      "end_to_end": {
+        "label": "trt-e2e-int8",
+        "runs": 500,
+        "p50_ms": 1.574354973854497,
+        "p95_ms": 1.6123775276355445,
+        "p99_ms": 1.6332626377698034,
+        "mean_ms": 1.5814953297376633,
+        "min_ms": 1.5459700371138752,
+        "max_ms": 3.533089009579271,
+        "fps": 632.3129643170548
+      },
+      "dense": null,
+      "ap3d_moderate_R40": {
+        "Car": 77.0298980244132,
+        "Pedestrian": 47.71373195351451,
+        "Cyclist": 59.38815837003496
+      },
+      "map3d_moderate_R40": 61.37726278265422,
+      "apbev_moderate_R40": {
+        "Car": 87.65672028826008,
+        "Pedestrian": 52.79171068648285,
+        "Cyclist": 63.39362858908055
+      }
+    }
+  },
+  "pipeline": null
+}

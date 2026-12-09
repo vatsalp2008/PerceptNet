@@ -111,7 +111,7 @@ def detection_section(val, nocam, cam2d, loose=None, dev_policy=None) -> list:
         thr = loose.get("iou_thresholds") or {}
         out += [f"Loose matching ({', '.join(f'{k} {v}' for k, v in thr.items())}), 3D AP R40, Moderate:", "",
                 "| Setting | " + " | ".join(CLASSES) + " | mAP |", "|---|---|---|---|---|"]
-        names = {"lidar_only": "LiDAR only", "fusion": "Fusion" if not loose.get("dev_policy") else DEV_POLICY,
+        names = {"lidar_only": "LiDAR only", "fusion": "Fusion" if not loose.get("dev_policy") else DEV_POLICY[0].upper() + DEV_POLICY[1:],
                  "camera_only": "Camera only (monocular fallback)"}
         for k, res in loose["results"].items():
             row(names.get(k, k), res, "3d")

@@ -62,7 +62,7 @@ picked per class by the protocol; ego-motion compensation on unless noted):
   points on Python 3.12+. On Python 3.11 it reports up to 6.4 sAMOTA points less. It re-averages
   already-averaged track scores in every pass; without compensated summation the track that
   defines a threshold can land a hair below it and be dropped
-  (`results/tracking/AB3DMOT_CROSSCHECK.md`).
+  (`results/v1.0.0/tracking/AB3DMOT_CROSSCHECK.md`).
 
 ## Update: per-class settings, and what each class is fed (December 2026)
 - **Settings per class** (`TrackerConfig`, `configs/tracking.yaml`): two-stage association by

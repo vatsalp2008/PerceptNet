@@ -22,15 +22,20 @@ REPO = Path(__file__).resolve().parent.parent
 
 FILES = (
     "eval/val.json",                      # LiDAR only, fusion, camera removed, camera-only fallback
+    "eval/val_dev_policy.json",           # v1.2: the fusion head with its dev-chosen policy (not shipped)
     "eval/val_no_camera_head.json",       # second stage trained without images (ablation)
     "eval/val_loose.json",                # loose IoU matching
+    "eval/val_loose_dev_policy.json",
     "eval/val_score_head.json",           # score-fusion ablation
     "eval/val_score_first_stage.json",
     "eval/camera_2d.json",                # YOLO v8m 2D AP
     "eval/nuscenes_*.json",               # zero-shot test on nuScenes-mini
     "benchmark/benchmark_*.json",         # latency, AP per backend, full pipeline
     "robustness/val.json",
+    "robustness/val_dev_policy.json",
     "tracking/fusion.json",
+    "tracking/fusion_spec.json",
+    "tracking/fusion_dev_policy.json",
     "tracking/lidar.json",
     "tracking/lidar_no_ego.json",
     "tracking/oracle.json",

@@ -5,7 +5,45 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+## [1.2.0] — {{RELEASE_DATE}}
+
+New weights from a recipe chosen on a held-out split, the whole LiDAR stage in one TensorRT engine,
+and a 5.8 ms pipeline. 1.1.0, planned as a code-only release, was folded into this one.
+
+### Models (release assets; `make weights`)
+
+Chosen on `dev` (two seeds per arm, [ADR-009](docs/ADR-009-experiment-protocol.md)), retrained on
+`train`, last epoch; each scored once on KITTI val (Moderate, R40, Car / Pedestrian / Cyclist):
+
+- **PointPillars:** 78.76 / 48.34 / 62.82 (v1.0.0: 75.33 / 44.91 / 59.22). The recipe bundle that
+  matches OpenPCDet's (B1, +5.5 dev mAP) with point dropout that never trains on objects thinned
+  away (B3). Car and Cyclist now meet the spec; Pedestrian (> 55) does not.
+- **ROI fusion head:** trained on thinned scans (A3's H1). Every class passes through, so the
+  fusion model's detections are the LiDAR-only ones: the cyclist re-scoring chosen on dev (+6.05)
+  lost 6.16 on val, and the project owner passed cyclists through as well. Pedestrians are tracked
+  on the head's plain re-scoring.
+- **YOLOv8m fine-tuned on KITTI:** the same fine-tune as v1.0.0, its last epoch instead of the
+  epoch Ultralytics picked on val. 2D AP 95.61 / 69.06 / 50.34 (v1.0.0's: 95.82 / 68.86 / 52.93).
+- **Tracking** (AB3DMOT val, `tuned` profile): MOTA 86.29 / 77.83 / 77.74 (v1.0.0: 87.16 / 74.90 /
+  61.20). The spec's Pedestrian MOTA > 75 is met.
+
+Licenses, data, limitations and checksums: [docs/MODEL_CARD.md](docs/MODEL_CARD.md). v1.0.0's
+measurements are kept in `results/v1.0.0/`.
+
 ### Added
+
+- **Per-class tracker inputs** (`tracker_input` in `configs/fusion.yaml`, recorded in the fusion
+  head): a class's tracker takes the published detections or the head's plain re-scoring of the
+  same frame, decoded from the same head pass (`PerceptNet.tracker_detections`), with no extra
+  host synchronization. Chosen with `scripts/compare_tracker_inputs.py` on the tuning sequences
+  (plan A4b), which also counts each source's errors per sequence
+  (`perceptnet.evaluation.kitti_mot.errors_per_sequence`).
+- **Per-class tracker settings** (`TrackerConfig`, `configs/tracking.yaml`): two-stage association,
+  `min_hits`, coasting and measured Kalman noise, tuned on the ten non-val tracking sequences
+  (`scripts/tune_tracker.py`, [ADR-003](docs/ADR-003-ab3dmot.md)).
+- **Recording decisions in a head:** `scripts/set_fusion_policy.py --set CLASS=PRESET` and
+  `--tracker-input CLASS=SOURCE`, each with a `--reason` kept in the checkpoint next to the dev
+  selection's report.
 
 - **TensorRT plugins** ([ADR-010](docs/ADR-010-trt-plugins.md)): `libperceptnet_trt_plugins.so`
   (`make plugins`) with pillarization (`Pillarize`, `PillarFeatureScatter`) and post-processing
@@ -33,11 +71,12 @@ released weights are listed with the release that ships them.
     node on drive 0015 tracking takes 2.26 ms with it and 1.48 ms with the reference; with 20 /
     5 / 2 objects per class it takes 0.69 ms against 0.92.
 - **Mixed-precision INT8:** `scripts/benchmark.py --int8-keep-fp16` keeps more layers in FP16.
-- **CenterPillar** ([ADR-012](docs/ADR-012-centerpillar.md), not yet trained): a second LiDAR
-  detector aimed at pedestrians and cyclists (`model.type: centerpillar`,
-  `configs/kitti_centerpillar.yaml`). It keeps PointPillars' pillars and backbone and adds
-  CenterPoint-style center heads, with pedestrians and cyclists on a stride-1 path.
-  `scripts/train_lidar.py`, evaluation and `PerceptNet` take either detector.
+- **CenterPillar** ([ADR-012](docs/ADR-012-centerpillar.md)): a second LiDAR detector aimed at
+  pedestrians and cyclists (`model.type: centerpillar`, `configs/kitti_centerpillar.yaml`). It
+  keeps PointPillars' pillars and backbone and adds CenterPoint-style center heads, with
+  pedestrians and cyclists on a stride-1 path. `scripts/train_lidar.py`, evaluation and
+  `PerceptNet` take either detector. It stopped at its gate C3: on dev it was no better on
+  pedestrians (−0.56) and worse on cyclists (−6.07) than PointPillars, so it does not ship.
 - **Per-class fusion policies:** per class, a score source and a box source, or passthrough
   (the LiDAR detections unchanged). Chosen on dev with `scripts/cache_fusion_outputs.py` and
   `scripts/select_fusion_policy.py` on the two-seed means, and recorded in the heads they were
@@ -68,6 +107,14 @@ released weights are listed with the release that ships them.
 
 ### Changed
 
+- **Default configs are v1.2's recipes.** `configs/kitti_pointpillars.yaml` and `configs/fusion.yaml`
+  train the shipped models; v1.0.0's LiDAR recipe is in `configs/archive/`, and the experiment
+  arms apply their overrides to it. `make gt-database` builds the v2 database and the road
+  planes.
+- **The ROS node runs the `tuned` tracker** (`tracking_profile`; '' for the spec's settings) and
+  feeds each class's tracker its tracker input.
+- **The camera's 2D evaluation guards val:** `scripts/train_camera.py evaluate` defaults to dev
+  and needs `--final --reason` for val, which is logged (ADR-009).
 - **ROS 2 node speed.** On an RTX A5000 a bag replay now takes 10 ms per scan (12 ms p99) with
   the end-to-end LiDAR engine, or 13 ms (18) with a viewer, down from 30 (41) in 1.0.0
   ([ADR-007](docs/ADR-007-ros2.md)). With the network-only engine it took 20 ms (23). Host
@@ -91,8 +138,9 @@ released weights are listed with the release that ships them.
   cyclists, so FP16 ships; INT8 engines remain available.
 - **Fusion stage on the GPU:** boxes are projected into the image where they are
   (`boxes_lidar_to_image_rois_torch`), so the fusion stage no longer copies them to the host.
-  The full pipeline (stages in sequence) takes 5.20 ms per frame (5.99 ms p99), against 8.58
-  ms. `scripts/benchmark.py` now times the path `predict()` runs.
+  The full pipeline (stages in sequence) takes 5.20 ms per frame (5.99 ms p99) with v1.0.0's
+  models, against 8.58 ms; with v1.2's, 5.81 ms (6.77), of which 0.5 ms is the pedestrians'
+  second decode for the tracker. `scripts/benchmark.py` now times the path `predict()` runs.
 - **Val tracking is logged:** `scripts/track.py` needs `--final --reason` to score AB3DMOT's
   validation sequences, as `evaluate.py` and `robustness.py` do for val frames (ADR-009).
 - **Cluster placement:** `launch.sh` tries `sharing`'s H200 and H100 first, and counts every job

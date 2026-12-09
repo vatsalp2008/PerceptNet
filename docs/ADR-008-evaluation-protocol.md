@@ -75,7 +75,7 @@ On the first model's predictions the port agreed within 0.07 AP for LiDAR-only a
 - **Consequence.** Reported AP drops by up to ~0.2 against the LiDAR-frame numbers: it now
   is the number KITTI's own code gives. On the final models' predictions the port matches the
   devkit within 0.015 R40 and 0.033 R11 in all 36 cells (two models, three classes, three
-  difficulties, 3D and BEV; `results/eval/KITTI_DEVKIT_CROSSCHECK.md`).
+  difficulties, 3D and BEV; `results/v1.0.0/eval/KITTI_DEVKIT_CROSSCHECK.md`).
 
 ## Addendum: zero-shot test on nuScenes (December 2026)
 The spec's generalization test runs the KITTI-trained models on nuScenes *without retraining*

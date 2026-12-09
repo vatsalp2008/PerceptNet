@@ -132,7 +132,7 @@ down a precision only when that is at least 10% faster end to end, so INT8's acc
 (−0.65 Car, about −1.5 Pedestrian and Cyclist) is paid only for a real speedup. In all three
 runs it ships TensorRT FP16.
 
-**Final pipeline** (`results/benchmark/`, FP16 engines for LiDAR and camera): camera 3.20 ms,
+**Final pipeline** (`results/v1.0.0/benchmark/`, FP16 engines for LiDAR and camera): camera 3.20 ms,
 LiDAR 11.11, fusion head 1.58, tracking 1.27; 17.45 ms end to end (57.6 FPS), inside every
 budget. Across the three runs (the first with the INT8 LiDAR engine the old rule picked) it
 took 14.0–17.5 ms, with the same network times: the host CPU sets the rest. The deployed engines leave fusion AP at 81.24 / 51.02 / 55.92 against 81.26 /

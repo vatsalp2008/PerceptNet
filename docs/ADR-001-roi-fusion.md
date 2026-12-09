@@ -85,7 +85,7 @@ above still needs a held-out split before it can be tested fairly.
 
 ## Update: final models (December 2026)
 The default second stage on the final LiDAR model (ADR-002, trained with point dropout,
-ADR-006), full val split, Moderate 3D AP R40 (`results/eval/`):
+ADR-006), full val split, Moderate 3D AP R40 (`results/v1.0.0/eval/`):
 
 | Second stage | Car | Pedestrian | Cyclist | mAP |
 |---|---|---|---|---|
