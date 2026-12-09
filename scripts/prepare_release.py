@@ -138,6 +138,9 @@ def check_loads(files: dict, lidar_cfg: dict, fusion_cfg: dict, sources: dict) -
     head.load_state_dict(ckpt["model"])
     assert same_state(head.state_dict(), sources["fusion_head"]), "fusion head weights changed"
     assert ckpt["extra"]["lidar_weights_digest"] == state_dict_digest(lidar.state_dict())
+    src_extra = torch.load(sources["fusion_file"], map_location="cpu", weights_only=False).get("extra", {})
+    for key in ("class_policy", "no_camera", "tracker_input"):      # how the head is used travels with it
+        assert ckpt["extra"].get(key) == src_extra.get(key), f"fusion head {key} changed"
     src = torch.load(sources["camera_file"], map_location="cpu", weights_only=False)["model"].state_dict()
     out = torch.load(files["camera"], map_location="cpu", weights_only=False)["model"].state_dict()
     assert same_state(src, out), "camera weights changed"
@@ -176,7 +179,8 @@ def main(argv=None):
     fusion_state = package_fusion(fusion_src, fusion_cfg, moderate_ap(val, "fusion"), v, files["fusion_head"],
                                   files["camera"], lidar_state)
     check_loads(files, lidar_cfg, fusion_cfg,
-                {"pointpillars": lidar_state, "fusion_head": fusion_state, "camera_file": camera_src})
+                {"pointpillars": lidar_state, "fusion_head": fusion_state, "camera_file": camera_src,
+                 "fusion_file": fusion_src})
 
     forbidden = sorted({getpass.getuser(), os.environ.get("USER", ""), *args.forbid} - {""})
     problems = {f.name: found for f in files.values() if (found := leaks(f, forbidden))}
@@ -187,7 +191,7 @@ def main(argv=None):
 
     licenses = {"pointpillars": LICENSE_KITTI, "fusion_head": LICENSE_KITTI, "camera": LICENSE_CAMERA}
     descriptions = {"pointpillars": "PointPillars LiDAR detector (KITTI train split, spec settings)",
-                    "fusion_head": "ROI fusion head (camera + LiDAR second stage)",
+                    "fusion_head": "ROI fusion head (camera + LiDAR second stage; its policy and tracker input)",
                     "camera": "YOLOv8m fine-tuned on KITTI (camera branch of the fusion model)"}
     manifest = {"format": 1, "release": v,
                 "base_url": f"https://github.com/{args.github_repo}/releases/download/{v}",
