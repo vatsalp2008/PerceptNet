@@ -460,7 +460,7 @@ class PerceptNet:
         plain = self.decode_refined(out["proposals"], out, class_policy=None, camera_used=True)
         n_cls = out["cls_logits"].shape[1]
         takes_plain = _class_mask(tuple(sorted(plain_classes)), n_cls, published["labels"].device)
-        off = torch.tensor(-1.0, device=published["scores"].device)
+        off = published["scores"].new_full((), -1.0, dtype=torch.float32)   # a fill, not a copy from the host
         scores_pub = torch.where(takes_plain[published["labels"]], off, published["scores"].float())
         scores_plain = torch.where(takes_plain[plain["labels"]], plain["scores"].float(), off)
         return {"boxes": torch.cat([published["boxes"], plain["boxes"].to(published["boxes"].dtype)]),

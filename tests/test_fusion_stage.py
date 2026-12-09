@@ -132,3 +132,25 @@ def test_graph_replays_equal_the_eager_stage_bitwise_without_syncs():
     raw, fmap = padded_proposals(device=dev), fmap_for(device=dev)
     assert torch.equal(graphed(raw, fmap, calib, SHAPE)["scores"], eager(raw, fmap, calib, SHAPE)["scores"])
     assert graphed.captures == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_the_tracker_input_synchronizes_nothing():
+    dev = torch.device("cuda")
+    classes = ["Car", "Pedestrian", "Cyclist"]
+    net, calib = make_net(dev, parse_class_policy({c: "passthrough" for c in classes}, classes)), make_calib()
+    net.tracker_input = {1: "plain"}
+    stage = FusionStage(net, cuda_graph=True)
+    for seed in range(3):
+        raw, fmap = padded_proposals(seed, device=dev), fmap_for(seed, dev)
+        padded = stage(raw, fmap, calib, SHAPE)
+        n = count(padded)                                        # the frame's one synchronization
+        out = {**take_rows(padded, n), "proposals": engine_proposals(raw, n), "camera_used": True}
+        if seed:                                                  # after the first frame's one-time set-up
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+        try:
+            trk = net.tracker_detections(out)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        assert len(trk["scores"]) == 2 * n
