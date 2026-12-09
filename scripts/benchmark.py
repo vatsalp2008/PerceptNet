@@ -155,6 +155,9 @@ def main(argv=None):
                       help="crop scans to the camera view on the CPU (NumPy), not the GPU")
     node.add_argument("--no-camera-overlap", action="store_true",
                       help="run the camera on the default stream after the LiDAR stage (the old order)")
+    node.add_argument("--tracking-profile", default="tuned",
+                      help="per-class tracker settings, as the node's (configs/tracking.yaml; '' = the spec's)")
+    node.add_argument("--tracking-config", default=str(REPO / "configs" / "tracking.yaml"))
     node.add_argument("--tracker-backend", choices=["reference", "batched"], default=None,
                       help="the trackers' implementation (the same tracks; default: the tracker's default)")
     node.add_argument("--threads-as-is", action="store_true",
@@ -386,10 +389,16 @@ def node_mode(args) -> dict:
         model.camera.use_tensorrt(args.camera_engine)
         engines.append(args.camera_engine)
     seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=False)
+    from perceptnet.ros2.pipeline import CLASS_NAMES
+    from perceptnet.tracking.tracker import load_tracking_profile
+
+    tracker_configs = (load_tracking_profile(args.tracking_config, args.tracking_profile, CLASS_NAMES)
+                       if args.tracking_profile else None)
     result = run_node_benchmark(model, seq, modality, passes=args.passes, warmup=args.node_warmup,
                                 draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines,
-                                gpu_fov_crop=not args.cpu_fov_crop, tracker_backend=args.tracker_backend)
-    result.update({"lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
+                                gpu_fov_crop=not args.cpu_fov_crop, tracker_backend=args.tracker_backend,
+                                tracker_configs=tracker_configs)
+    result.update({"tracking_profile": args.tracking_profile or "spec","lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
                    "fusion_checkpoint": args.fusion_checkpoint and Path(args.fusion_checkpoint).name,
                    "lidar_engine": args.lidar_engine and Path(args.lidar_engine).name,
                    "camera_engine": args.camera_engine and Path(args.camera_engine).name})
