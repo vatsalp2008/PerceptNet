@@ -418,3 +418,34 @@ Written before the runs that test them. Dev = Moderate 3D AP R40 on `dev`, model
 - **Ledger note.** The evaluation was split over faster GPUs after its main pass: the first
   job's loose-IoU step had started (and logged) when it was cancelled, so the val ledger holds
   one extra `evaluate` entry for the same models and reason.
+
+## Project owner's decisions after F1 and A4b (2026-12-07)
+Each was asked with the results above in view, so none is a selection made on dev. They are
+recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ... --tracker-input
+... --reason`), which keeps the dev selection's report and lists the changes.
+- **Cyclists pass through, like cars and pedestrians.**
+  - The shipped fusion model's detections are then the LiDAR-only ones for every class. It
+    can never be worse than LiDAR-only, and its val numbers are known: 78.76 / 48.34 / 62.82.
+  - A3's criteria now hold on val by construction, not because fusion helps: on KITTI the image
+    adds nothing to the detections.
+  - The nuScenes one-sweep gain (27.44 against 18.45, mostly 23 cyclists) goes too.
+  - The camera still serves the tracker (below) and the camera-only fallback.
+- **Pedestrians' tracker takes the head's plain re-scoring** (`tracker_input: {Pedestrian:
+  plain}`, A4b's "geometric" source), decoded from the same head pass. The published detections
+  do not change.
+  - Val is scored once more for it (logged), and the result is reported as it comes.
+  - The other classes' trackers take the published detections. So cyclists are tracked on
+    LiDAR-only detections, which follows from the decision above; it was not asked separately.
+    On the tuning sequences that is the worse input (50.29 against 70.84); on val the better one
+    (77.74 against 63.35, seen before the decision).
+  - Without an image the tracker takes the published detections: only fused detections were
+    compared.
+- **Pedestrian > 55 is not met, and that is accepted.**
+  - v1.2's PointPillars reaches 48.34 on val.
+  - OpenPCDet's PointPillars weights reach 51.42 through this pipeline.
+  - CenterPillar, the stronger detector tried, stopped at C3 (Pedestrian −0.56 against P3 on dev).
+  - Published detectors above 55 are heavier two-stage designs, outside this project's
+    real-time budget and TensorRT path.
+- **The ROS node runs the `tuned` tracker profile** that A4 accepted (it ran the spec's settings
+  for every class until now). Its confidence threshold (0.5) is the node's own: detections are
+  scored for tracking at 0.1 in `scripts/track.py`.

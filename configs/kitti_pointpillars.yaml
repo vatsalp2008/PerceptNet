@@ -1,9 +1,11 @@
-# PointPillars LiDAR-branch configuration (Module 3).
+# PointPillars LiDAR-branch configuration (Module 3): v1.2's recipe, B3's P3 trained on the full train split
+# (experiments/hypotheses.md, B1 and B3). v1.0.0's recipe: configs/archive/kitti_pointpillars_v1.yaml.
 dataset:
   root: data/kitti
   classes: [Car, Pedestrian, Cyclist]
   train_split: train          # perceptnet/data/splits/train.txt (3,712 frames)
-  val_split: val              # perceptnet/data/splits/val.txt   (3,769 frames)
+  val_split: dev              # validation while training: dev, a held-out part of train (ADR-009); KITTI val
+                              # (perceptnet/data/splits/val.txt, 3,769 frames) is scored once per final model
   fov_only: true              # KITTI labels only cover the front camera's view
 
 model:
@@ -29,7 +31,7 @@ model:
   pfn_mask_after_relu: false
   norm_eps: 0.001
   norm_momentum: 0.01
-  pfn_batch_norm: frame       # "batch": PFN BatchNorm over the whole batch, as OpenPCDet (ADR-002)
+  pfn_batch_norm: batch       # PFN BatchNorm over the whole batch, as OpenPCDet (ADR-002); v1.0.0: frame
 
 # Class-aware matching: anchors only compete for boxes of their own class.
 assigner:
@@ -44,7 +46,7 @@ loss:
   box_weight: 2.0
   dir_weight: 0.2
   sin_difference: true
-  normalize: batch            # "frame": each frame's loss over its own positives, as OpenPCDet
+  normalize: frame            # each frame's loss over its own positives, as OpenPCDet; v1.0.0: batch
 
 augmentation:
   flip_prob: 0.5
@@ -55,20 +57,20 @@ augmentation:
   # dropped at test time cost LiDAR-only 9% of its mAP instead of 21%, for ~0.4 mAP on clean scans.
   point_dropout_prob: 0.5
   point_dropout_max: 0.6
-  shuffle_points: false                  # shuffle the cloud after augmenting, as OpenPCDet
-  point_dropout_safe: false              # objects thinned below min_points become ignore regions
+  shuffle_points: true                   # shuffle the cloud after augmenting, as OpenPCDet
+  point_dropout_safe: true               # objects thinned below min_points become ignore regions (B3)
   beam_sim:                              # thin scans to fewer laser rings, like a 32-beam LiDAR (plan A5)
     prob: 0.0                            # share of training frames thinned (0 = off); GT DB needs rings
     modes: [rings_1_of_2, rings_1_of_2_points_1_of_2, rings_1_of_3]
   gt_sampling:                           # spec: "GT sampling"; build with scripts/create_gt_database.py
     enabled: true
-    db_info: kitti_dbinfos_train.pkl     # relative to dataset.root
+    db_info: kitti_dbinfos_train_v2.pkl  # relative to dataset.root; v2: full scans (create_gt_database.py --v2)
     sample_groups: {Car: 15, Pedestrian: 15, Cyclist: 15}
     min_points: {Car: 5, Pedestrian: 5, Cyclist: 5}
     skip_difficulty: [-1]
-    limit_whole_scene: true              # false: always draw sample_groups candidates (OpenPCDet)
-    collision: keep_first                # drop_both: overlapping candidates all go (OpenPCDet)
-    use_road_plane: false                # stand pasted objects on the frame's road plane
+    limit_whole_scene: false             # always draw sample_groups candidates (OpenPCDet)
+    collision: drop_both                 # overlapping candidates all go (OpenPCDet)
+    use_road_plane: true                 # stand pasted objects on the frame's road plane
     road_planes: road_planes_lidar.npz   # scripts/estimate_road_planes.py, relative to dataset.root
 
 postprocess:

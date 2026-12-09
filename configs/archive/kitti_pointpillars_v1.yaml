@@ -1,0 +1,108 @@
+# ARCHIVED: v1.0.0's PointPillars recipe (plan A1). The experiment arms of cluster/explorer/experiments.sh
+# apply their overrides to this file, so B1/B3/F1 stay reproducible; v1.2's recipe (B3's P3, the F1 model)
+# is configs/kitti_pointpillars.yaml.
+# PointPillars LiDAR-branch configuration (Module 3).
+dataset:
+  root: data/kitti
+  classes: [Car, Pedestrian, Cyclist]
+  train_split: train          # perceptnet/data/splits/train.txt (3,712 frames)
+  val_split: val              # perceptnet/data/splits/val.txt   (3,769 frames)
+  fov_only: true              # KITTI labels only cover the front camera's view
+
+model:
+  num_point_features: 4
+  voxel_size: [0.16, 0.16, 4.0]
+  pc_range: [0.0, -40.0, -3.0, 70.4, 40.0, 1.0]   # xmin ymin zmin xmax ymax zmax (spec)
+  max_points_per_pillar: 100
+  max_pillars: 12000
+  pillar_feat_channels: 64
+  num_classes: 3
+  num_rotations: 2
+  anchor_sizes: [[3.9, 1.6, 1.56], [0.8, 0.6, 1.73], [1.76, 0.6, 1.73]]  # Car, Ped, Cyclist
+  anchor_z: [-1.0, -0.6, -0.6]
+  anchor_rotations: [0.0, 1.5707963]
+  dir_offset: 0.78539
+  num_dir_bins: 2
+  # Implementation details of the PointPillars paper / OpenPCDet's reference model
+  # (ADR-002): 4 / 6 / 6 convs per backbone block, the spec's 500-row grid padded to 504
+  # so the up-sampled branches align exactly, 10 point features, BN eps 1e-3 / momentum 0.01.
+  backbone_layer_nums: [3, 5, 5]
+  bev_pad_multiple: 8
+  pfn_center_z: true
+  pfn_mask_after_relu: false
+  norm_eps: 0.001
+  norm_momentum: 0.01
+  pfn_batch_norm: frame       # "batch": PFN BatchNorm over the whole batch, as OpenPCDet (ADR-002)
+
+# Class-aware matching: anchors only compete for boxes of their own class.
+assigner:
+  iou_mode: nearest           # SECOND/OpenPCDet "nearest BEV IoU" (vectorized); "rotated" = exact but ~40x slower
+  pos_iou: 0.6
+  neg_iou: 0.45
+  class_pos_iou: [0.6, 0.5, 0.5]
+  class_neg_iou: [0.45, 0.35, 0.35]
+
+loss:
+  cls_weight: 1.0
+  box_weight: 2.0
+  dir_weight: 0.2
+  sin_difference: true
+  normalize: batch            # "frame": each frame's loss over its own positives, as OpenPCDet
+
+augmentation:
+  flip_prob: 0.5
+  rot_range: [-0.78539816, 0.78539816]   # spec: global rotation +/- pi/4
+  scale_range: [0.95, 1.05]
+  # random point dropout (ADR-006): this share of training scenes is thinned at a drop
+  # rate drawn uniformly from [0, point_dropout_max); 0 disables it. With it, half the points
+  # dropped at test time cost LiDAR-only 9% of its mAP instead of 21%, for ~0.4 mAP on clean scans.
+  point_dropout_prob: 0.5
+  point_dropout_max: 0.6
+  shuffle_points: false                  # shuffle the cloud after augmenting, as OpenPCDet
+  point_dropout_safe: false              # objects thinned below min_points become ignore regions
+  beam_sim:                              # thin scans to fewer laser rings, like a 32-beam LiDAR (plan A5)
+    prob: 0.0                            # share of training frames thinned (0 = off); GT DB needs rings
+    modes: [rings_1_of_2, rings_1_of_2_points_1_of_2, rings_1_of_3]
+  gt_sampling:                           # spec: "GT sampling"; build with scripts/create_gt_database.py
+    enabled: true
+    db_info: kitti_dbinfos_train.pkl     # relative to dataset.root
+    sample_groups: {Car: 15, Pedestrian: 15, Cyclist: 15}
+    min_points: {Car: 5, Pedestrian: 5, Cyclist: 5}
+    skip_difficulty: [-1]
+    limit_whole_scene: true              # false: always draw sample_groups candidates (OpenPCDet)
+    collision: keep_first                # drop_both: overlapping candidates all go (OpenPCDet)
+    use_road_plane: false                # stand pasted objects on the frame's road plane
+    road_planes: road_planes_lidar.npz   # scripts/estimate_road_planes.py, relative to dataset.root
+
+postprocess:
+  score_threshold: 0.1
+  nms_pre: 1000
+  nms_iou: 0.01               # rotated BEV IoU, class-agnostic
+  max_detections: 100
+  rotated_nms: true
+  class_agnostic_nms: true
+
+train:
+  epochs: 80
+  batch_size: 4               # GPU-memory constrained (spec)
+  optimizer: adamw
+  # One-cycle peak LR. The spec's 2e-4 is the PointPillars paper's base LR for
+  # step decay; with one-cycle + AdamW the tested recipe (OpenPCDet pointpillar.yaml)
+  # peaks at 3e-3 with weight decay 0.01, 40% warm-up and gradient clipping at 10.
+  lr: 0.003
+  weight_decay: 0.01
+  pct_start: 0.4
+  div_factor: 10
+  grad_clip: 10.0
+  amp: false
+  augment: true
+  num_workers: 6
+  checkpoint_dir: checkpoints/pointpillars
+  eval_every: 10              # epochs between validation runs (0 = only at the end)
+  val_frames: 0               # 0 = full val split; >0 = evenly spaced subset
+  log_every: 50
+  mlflow_experiment: perceptnet-lidar
+
+eval:
+  iou_thresholds: {Car: 0.7, Pedestrian: 0.5, Cyclist: 0.5}
+  metric: "3d"

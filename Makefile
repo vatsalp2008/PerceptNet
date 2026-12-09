@@ -58,8 +58,9 @@ engines: ## build TensorRT engines for the checkpoints in ENGINE_DIR (CUDA + Ten
 	$(PY) scripts/build_engines.py --lidar-checkpoint $(LIDAR_CKPT) \
 		--fusion-checkpoint "$(if $(wildcard $(FUSION_CKPT)),$(FUSION_CKPT))" --engine-dir $(ENGINE_DIR)
 
-gt-database: ## build the GT-sampling database from the KITTI train split
-	$(PY) scripts/create_gt_database.py
+gt-database: ## build the GT-sampling database (v2) and the road planes from the KITTI train split
+	$(PY) scripts/estimate_road_planes.py --data-root data/kitti
+	$(PY) scripts/create_gt_database.py --v2
 
 train-lidar: ## train PointPillars on KITTI train split (CUDA); resumes from last.pth
 	$(PY) scripts/train_lidar.py --resume auto

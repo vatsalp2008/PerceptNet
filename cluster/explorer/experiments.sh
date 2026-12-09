@@ -86,7 +86,7 @@ BUNDLE=(augmentation.gt_sampling.limit_whole_scene=false augmentation.gt_samplin
         model.pfn_batch_norm=batch loss.normalize=frame)
 PDSAFE=(augmentation.point_dropout_prob=0.5 augmentation.point_dropout_max=0.6 augmentation.point_dropout_safe=true)
 BEAMS=(augmentation.beam_sim.prob=0.25)
-CONFIG=configs/kitti_pointpillars.yaml
+CONFIG=configs/archive/kitti_pointpillars_v1.yaml   # the arms' overrides apply to v1.0.0's recipe
 case $ARM in
   p0) SPLIT=core; SETS=("${CORE[@]}" "${P0[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core.pkl) ;;
   p1) SPLIT=core; SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
