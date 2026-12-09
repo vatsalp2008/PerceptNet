@@ -4,8 +4,9 @@ dataset:
   root: data/kitti
   classes: [Car, Pedestrian, Cyclist]
   train_split: train          # perceptnet/data/splits/train.txt (3,712 frames)
-  val_split: dev              # validation while training: dev, a held-out part of train (ADR-009); KITTI val
-                              # (perceptnet/data/splits/val.txt, 3,769 frames) is scored once per final model
+  val_split: val              # perceptnet/data/splits/val.txt (3,769 frames): the split evaluate.py, robustness.py
+                              # and benchmark.py score by default. The final runs validated on dev while training
+                              # (--set dataset.val_split=dev, cluster/explorer/experiments.sh): they train on dev
   fov_only: true              # KITTI labels only cover the front camera's view
 
 model:
