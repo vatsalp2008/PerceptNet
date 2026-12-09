@@ -92,7 +92,8 @@ def merge_ledger(ledger_dir: Path, ledger: Path) -> int:
     added = 0
     for f in sorted(ledger_dir.glob("*.json")) if ledger_dir.exists() else []:
         e = json.loads(f.read_text())
-        ckpts = [e.get(k) for k in ("lidar_checkpoint", "fusion_checkpoint") if e.get(k)]
+        ckpts = [e.get(k) for k in ("lidar_checkpoint", "fusion_checkpoint") if e.get(k)] or \
+            [e[k] for k in ("camera_weights",) if e.get(k)]            # the camera's own 2D evaluation
         row = {"date": e["utc"], "model": " + ".join(ckpts), "run": " + ".join(Path(c).parent.name for c in ckpts),
                "reason": e["reason"], "command": " ".join([e["what"], *map(str, e.get("argv", []))])}
         if (row["date"], row["command"]) not in seen:

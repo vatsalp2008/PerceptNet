@@ -203,3 +203,17 @@ def test_short_paths_name_no_user(monkeypatch):
     assert short_path("/scratch/someone/runs/B1-pp-p0-core-s0/pointpillars.pth") == "B1-pp-p0-core-s0/pointpillars.pth"
     assert short_path("/data/someones_kitti/x") == "someones_kitti/x"      # whole components only
     assert short_path("relative/path.pth") == "relative/path.pth"
+
+
+def test_the_cameras_val_score_needs_a_final_declared_use():
+    import importlib.util
+    from pathlib import Path
+
+    pytest.importorskip("ultralytics")
+    repo = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("train_camera", repo / "scripts" / "train_camera.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fixture = repo / "tests" / "fixtures" / "mini_kitti"
+    with pytest.raises(SystemExit, match="Val is reserved"):
+        mod.main(["evaluate", "--root", str(fixture), "--split", "val", "--weights", "none.pt"])

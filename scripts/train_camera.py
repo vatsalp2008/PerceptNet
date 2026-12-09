@@ -9,9 +9,10 @@
 Pedestrian / Cyclist from two KITTI splits, by default the same 3,712 / 3,769 train / val
 split as the 3D model, so the camera never sees validation frames. For model selection
 (ADR-009) use ``--train-split train_core --val-split dev``: Ultralytics then watches dev
-during training, never val. ``evaluate`` scores a split (default val) with the official KITTI
+during training, never val. ``evaluate`` scores a split (default dev) with the official KITTI
 2D protocol (Easy / Moderate / Hard, IoU 0.7 / 0.5 / 0.5, DontCare-aware) — the "Camera only
-(2D AP)" row of the results table. Use the last epoch's ``last.pt``: Ultralytics picks
+(2D AP)" row of the results table. Scoring val is a final model's one evaluation: it needs
+``--final --reason`` and is logged in the val ledger (ADR-009), as for the 3D models. Use the last epoch's ``last.pt``: Ultralytics picks
 ``best.pt`` by its validation score, which would select on whatever split it watched.
 """
 
@@ -31,6 +32,7 @@ sys.path.insert(0, str(REPO))
 
 from perceptnet.data.kitti_dataset import KITTIDataset, load_kitti_labels, read_image_shape, read_split  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results, kitti_eval  # noqa: E402
+from perceptnet.evaluation.protocol import check_val_use, short_path  # noqa: E402
 
 CLASSES = ("Car", "Pedestrian", "Cyclist")
 
@@ -88,6 +90,8 @@ def evaluate(args):
     root = Path(args.root)
     ds = KITTIDataset(root, "training", frame_ids=read_split(args.split), load_image=False)
     ids = ds.frame_ids if not args.max_frames else ds.frame_ids[:: max(1, len(ds.frame_ids) // args.max_frames)]
+    check_val_use(ids, args.final, args.reason, "camera_2d", REPO,
+                  {"split": args.split, "camera_weights": short_path(args.weights)})
     model = YOLO(args.weights)
     names = model.names
     gt_annos, dt_annos = [], []
@@ -120,7 +124,9 @@ def main(argv=None):
     p.add_argument("--out", default=None, help="prepare: output dir (default <root>/yolo_kitti)")
     p.add_argument("--train-split", default="train", help="prepare: split for YOLO's train set")
     p.add_argument("--val-split", default="val", help="prepare: split Ultralytics validates on")
-    p.add_argument("--split", default="val", help="evaluate: split to score")
+    p.add_argument("--split", default="dev", help="evaluate: split to score")
+    p.add_argument("--final", action="store_true", help="evaluate on val: a final model's one evaluation (ADR-009)")
+    p.add_argument("--reason", default=None, help="with --final: why val is used (goes into the val ledger)")
     p.add_argument("--json", default=None, help="evaluate: output file (default outputs/eval/camera_2d.json)")
     p.add_argument("--weights", default="yolov8m.pt")
     p.add_argument("--epochs", type=int, default=100)
