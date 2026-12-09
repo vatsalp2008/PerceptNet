@@ -440,6 +440,24 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
     (77.74 against 63.35, seen before the decision).
   - Without an image the tracker takes the published detections: only fused detections were
     compared.
+  - **Val, the second look (2026-12-09), as it came.** AB3DMOT's 11 val sequences, final models,
+    MOTA (recall / precision, ID switches):
+
+    | Tracker input, profile | Car | Pedestrian | Cyclist |
+    |---|---|---|---|
+    | Pedestrians on the head's plain scores, tuned | 86.29 (91.7 / 96.1, 0) | **77.83** (85.1 / 92.7, 5) | 77.74 (95.2 / 84.8, 0) |
+    | Pedestrians on the head's plain scores, spec | 86.01 (91.8 / 95.9, 0) | 75.77 (80.1 / 95.3, 3) | 77.74 (95.2 / 84.8, 0) |
+    | The first look: fusion with the dev policy, tuned | 86.26 (91.7 / 96.1, 0) | 65.73 (85.8 / 81.7, 6) | 63.35 (65.1 / 98.1, 0) |
+    | v1.0.0 fusion, spec | 87.16 (91.1 / 97.5, 1) | 74.90 (80.2 / 94.3, 3) | 61.20 (62.9 / 98.4, 0) |
+
+    - A4's acceptance holds: Pedestrian MOTA > 75 (77.83), Car ≥ spec − 0.5 (86.29 against
+      86.01), at most 5 more ID switches per class (Pedestrian +2).
+    - As on the tuning sequences, the head's scores lift the pedestrians' precision (81.7 → 92.7%)
+      at the same recall, +12.1 MOTA against the first look.
+    - Against v1.0.0 Pedestrian is +2.9 and Cyclist +16.5. Car is 0.87 lower: v1.0.0's head
+      re-scored cars too (precision 97.5%), and v1.2 passes them through.
+    - This is val's second tracking look, decided before it ran; the ledger holds its two entries
+      (tuned and spec profiles, one reason).
 - **Pedestrian > 55 is not met, and that is accepted.**
   - v1.2's PointPillars reaches 48.34 on val.
   - OpenPCDet's PointPillars weights reach 51.42 through this pipeline.
