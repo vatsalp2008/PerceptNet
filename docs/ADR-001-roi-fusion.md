@@ -115,8 +115,9 @@ detections exactly and lets no other proposal be relabelled into it.
 - **Decision (project owner):** cyclists pass through as well. The shipped fusion model's
   detections are the LiDAR-only ones for every class and in every robustness scenario, except
   when the LiDAR is missing (the camera-only fallback). On KITTI the image now adds nothing to
-  detection; the stronger LiDAR model took over what the head used to add (v1.0.0: Car +5.9,
-  Pedestrian +6.3).
+  detection. v1.0.0's head had added Car +5.9 and Pedestrian +6.3 on val to a weaker LiDAR model
+  (its 81.25 Car AP is still above v1.2's 78.76); on dev v1.2's head no longer improved either
+  class over the stronger one, and why is not established.
 - **The head still serves the tracker.** Pedestrians are tracked on its plain re-scoring
   (`tracker_input`, ADR-003), which is more precise at a fixed threshold: Pedestrian MOTA 77.83
   on val against 65.73 with the passed-through detections.
