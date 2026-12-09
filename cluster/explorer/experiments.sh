@@ -75,7 +75,8 @@ if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ]; t
   export RUN LIDAR_RUN=${LIDAR_RUN:-B1-pp-p1-core-s0}
   export CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m_core/weights/last.pt}
   export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
-  [ "$ARM" != h0 ] && EXTRA+=" --set train.point_dropout_prob=0.5 targets.jitter_min_points=5"
+  # configs/fusion.yaml is H1's recipe (v1.2's head); H0 is v1.0.0's
+  [ "$ARM" = h0 ] && EXTRA+=" --set train.point_dropout_prob=0 targets.jitter_min_points=0"
   echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"
   exec bash cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -J "pn_fus_${ARM}s${SEED}" "$@"
 fi

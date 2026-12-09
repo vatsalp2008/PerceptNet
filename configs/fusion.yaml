@@ -38,7 +38,8 @@ targets:
   fg_iou: [0.6, 0.5, 0.5]
   bg_iou: [0.45, 0.35, 0.35]
   gt_jitter: 4                                    # noisy copies of each GT added as proposals
-  jitter_min_points: 0                            # ... only of GTs with at least this many points (0 = all)
+  jitter_min_points: 5                            # ... only of GTs with at least this many points (0 = all;
+                                                  # v1.0.0: 0). v1.2's head (A3's H1): 5
   jitter_std: [0.25, 0.25, 0.1, 0.08, 0.08, 0.08, 0.15]   # xyz m, log-dims, heading rad
 
 train:
@@ -53,7 +54,8 @@ train:
   # Cyclists are the rarest positives (734 in train vs 14,351 cars), see ADR-001.
   pos_weight: null
   camera_dropout: 0.2        # ADR-006: train with random camera loss so the head copes without it
-  point_dropout_prob: 0.0    # share of training scans thinned at a rate drawn from U(0, point_dropout_max) (plan A3)
+  point_dropout_prob: 0.5    # share of training scans thinned at a rate drawn from U(0, point_dropout_max) (plan A3,
+                             # H1; v1.0.0: 0)
   point_dropout_max: 0.6
   num_workers: 4
   checkpoint_dir: checkpoints/fusion
