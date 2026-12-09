@@ -234,3 +234,13 @@ The ROS 2 replay, same drive and engines:
 Every skipped scan is among the first 50, while the stream starts. Before these changes the replay
 took 13 / 16 ms at 1x, 12 / 17 ms at 2x and 19 / 23 ms with a viewer. The pipeline benchmark (stages in sequence, each
 synchronized) went from 8.58 to 5.20 ms per frame (README).
+
+## Update: the tuned tracker and per-class tracker inputs (December 2026)
+The node used the spec's tracker settings for every class (`track_iou_threshold`,
+`max_track_age`). It now takes per-class settings from a profile in `configs/tracking.yaml`,
+by default `tuned` (ADR-003; `tracking_profile: ""` restores the spec's), and each class's
+tracker takes the model's tracker input (`PerceptNet.tracker_detections`): with v1.2's head,
+pedestrians are tracked on its plain re-scoring and the other classes on the published
+detections. The second decode reuses the head's outputs, and the rows of the source a class
+does not use get score −1, so the scan's single copy back and its two host synchronizations stay
+as they were.

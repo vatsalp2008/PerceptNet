@@ -99,3 +99,27 @@ The pattern of the first models holds: without the image the second stage adds 0
 it 3.0; box refinement carries Car (75.3 to 80.0 with the LiDAR scores kept), re-scoring carries
 Pedestrian, and the geometric mean beats either score alone. Cyclists still lose 3.3 AP, and
 10.4 at IoU 0.25, so fusion drops cyclists that LiDAR-only finds, not only loosens their boxes.
+
+## Update: v1.2, a policy per class, and every class passed through (December 2026)
+v1.2's fusion head (H1: trained with point dropout, plan A3) sits on a stronger LiDAR model
+(ADR-002: 78.76 / 48.34 / 62.82 on val). Its second stage now decodes each class by a policy
+chosen on dev: a score source and a box source, or `passthrough`, which keeps the class's LiDAR
+detections exactly and lets no other proposal be relabelled into it.
+
+- **On dev** (two seeds, train_core models) the head lowered Car and Pedestrian AP by about 1 in
+  every preset, so both passed through. It raised Cyclist AP by 6.05 with the geometric score
+  (4.73 without the image).
+- **On val** (the final models, scored once) the cyclist re-scoring reversed: 56.66 against 62.82
+  for LiDAR-only (−6.16), and −7.7 at loose IoU, so the head ranks real cyclists down. Without
+  the image the same head is +1.58. v1.0.0's head had lost cyclists on val too (−3.30).
+- **Decision (project owner):** cyclists pass through as well. The shipped fusion model's
+  detections are the LiDAR-only ones for every class and in every robustness scenario, except
+  when the LiDAR is missing (the camera-only fallback). On KITTI the image now adds nothing to
+  detection; the stronger LiDAR model took over what the head used to add (v1.0.0: Car +5.9,
+  Pedestrian +6.3).
+- **The head still serves the tracker.** Pedestrians are tracked on its plain re-scoring
+  (`tracker_input`, ADR-003), which is more precise at a fixed threshold: Pedestrian MOTA 77.83
+  on val against 65.73 with the passed-through detections.
+- The lesson for the protocol: dev's cyclist gain came from few drives with cyclists, and the
+  policy was chosen on two-seed means without the drive-level bootstrap the training arms used.
+  A per-class choice on a small split needs the interval too.

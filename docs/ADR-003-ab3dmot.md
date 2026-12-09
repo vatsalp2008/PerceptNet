@@ -63,3 +63,26 @@ picked per class by the protocol; ego-motion compensation on unless noted):
   already-averaged track scores in every pass; without compensated summation the track that
   defines a threshold can land a hair below it and be dropped
   (`results/tracking/AB3DMOT_CROSSCHECK.md`).
+
+## Update: per-class settings, and what each class is fed (December 2026)
+- **Settings per class** (`TrackerConfig`, `configs/tracking.yaml`): two-stage association by
+  score, `min_hits`, coasting with decayed scores, and Kalman noise measured on data. The `tuned`
+  profile was chosen on the ten tracking sequences outside AB3DMOT's val (`scripts/tune_tracker.py`,
+  the spec's gate and maximum age kept): Car associates above score 0.3 first; Pedestrian coasts
+  one frame with measured noise; Cyclist keeps the spec's settings. The ROS node runs this
+  profile (`tracking_profile`, '' for the spec's).
+- **Inputs per class** (`tracker_input` in `configs/fusion.yaml`, recorded in the fusion head):
+  a class's tracker takes the published detections or the fusion head's plain re-scoring of the
+  same frame, decoded from the same head pass (`PerceptNet.tracker_detections`). At the
+  tracker's fixed score threshold the head trades recall for precision, which helps pedestrians
+  and not AP: the fusion policy was chosen for AP (ADR-001).
+- **How the input was chosen** (plan A4b, `scripts/compare_tracker_inputs.py`). On the tuning
+  sequences the head's pedestrian scores gave +10.6 MOTA pooled, but the registered check — the
+  mean of per-sequence MOTA, each at its own best threshold — never picked them. AB3DMOT's MOTA
+  pools sequences at one threshold, and the LiDAR pedestrian scores need a different one per
+  sequence; with the threshold chosen without the held-out sequence the gain stays (76.48 against
+  64.37). The project owner adopted the head's scores for pedestrians and had val scored once
+  more.
+- **v1.2 on val** (11 sequences, `tuned`): MOTA 86.29 / 77.83 / 77.74 (Car / Pedestrian /
+  Cyclist), ID switches 0 / 5 / 0, against 87.16 / 74.90 / 61.20 for v1.0.0. The spec's > 75
+  for pedestrians is met. Car is 0.87 lower than v1.0.0, whose head re-scored cars too.
