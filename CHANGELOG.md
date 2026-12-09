@@ -5,7 +5,7 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
-## [1.2.0] — {{RELEASE_DATE}}
+## [1.2.0] — 2026-12-09
 
 New weights from a recipe chosen on a held-out split, the whole LiDAR stage in one TensorRT engine,
 and a 5.8 ms pipeline. 1.1.0, planned as a code-only release, was folded into this one.

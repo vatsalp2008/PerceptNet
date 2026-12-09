@@ -223,8 +223,9 @@ tracked on the fusion head's re-scoring, cars and cyclists on the published (LiD
 | *v1.0.0 fusion: MOTA* | *87.16* | *74.90* | *61.20* |
 | Ground-truth boxes (tracker upper bound): MOTA / ID switches | 99.95 / 0 | 99.93 / 7 | 100.00 / 0 |
 
-- **Pedestrians: the head's re-scoring is worth 13 MOTA points** to the tracker (precision 93% vs
-  82% at the same recall), though it lowers their AP on dev. What the tracker takes is therefore
+- **Pedestrians: the head's re-scoring is worth 12 MOTA points** to the tracker (77.83 against
+  65.73 on the passed-through detections, both `tuned`; precision 93% vs 82% at about the same
+  recall), though it lowers their AP on dev. What the tracker takes is therefore
   chosen per class for MOTA, on the tuning sequences
   ([`scripts/compare_tracker_inputs.py`](scripts/compare_tracker_inputs.py)). The rule written for
   that choice said no; the project owner overrode it after a diagnostic showed why, and val was
@@ -400,8 +401,9 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
   number is Moderate 3D AP (R40). Boxes are intersected in the camera frame, as the devkit
   does. `scripts/evaluate.py --save-dir` writes KITTI-format result files, and
   `cluster/explorer/kitti_devkit.sh` scores them with KITTI's official C++ devkit, which
-  agrees with the port within 0.02 AP R40 (0.04 R11) in every class, difficulty and metric for
-  the final models ([cross-check](results/eval/KITTI_DEVKIT_CROSSCHECK.md)).
+  agrees with the port within 0.01 AP (R40 and R11) in every class, difficulty and metric for
+  v1.2.0's models, and within 0.02 (0.04 R11) for v1.0.0's
+  ([cross-check](results/eval/KITTI_DEVKIT_CROSSCHECK.md)).
 * **Field of view.** KITTI labels cover only the front camera's view, so LiDAR points and
   detections outside the image are dropped in training and evaluation.
 * **Tracking.** `scripts/track.py` runs on AB3DMOT's 11 validation sequences of the KITTI

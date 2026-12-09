@@ -83,7 +83,7 @@ pedestrians for the *tracker* (below).
 | Camera 2D AP (`yolov8m_kitti`) | 95.61 | 69.06 | 50.34 | 71.67 |
 | *v1.0.0 LiDAR only / fusion* | *75.33 / 81.25* | *44.91 / 51.25* | *59.22 / 55.92* | *59.82 / 62.81* |
 
-KITTI's official C++ devkit agrees with these numbers within {{DEVKIT}} AP. Other measurements:
+KITTI's official C++ devkit agrees with these numbers within 0.01 AP. Other measurements:
 
 - **Robustness:** with half of the LiDAR points dropped, LiDAR-only (and so fusion) keeps 58.46
   mAP (−8%). Without the camera fusion is unchanged; without the LiDAR it falls back to the
