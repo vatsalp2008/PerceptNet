@@ -16,6 +16,11 @@ missing are skipped:
     outputs/benchmark/benchmark_*.json    scripts/benchmark.py (one per GPU)
     outputs/robustness/val.json           scripts/robustness.py
     outputs/tracking/*.json               scripts/track.py
+
+A release whose shipped configuration differs from the one measured first keeps those first
+measurements beside the shipped ones, as ``*_dev_policy.json`` (v1.2: the fusion head with the
+per-class policy chosen on dev, before every class was passed through). Their fusion rows are
+labelled as such.
 """
 
 from __future__ import annotations
@@ -36,8 +41,11 @@ from perceptnet.evaluation.robustness_study import format_robustness_table  # no
 
 CLASSES = ("Car", "Pedestrian", "Cyclist")
 DIFFS = ("easy", "moderate", "hard")
+DEV_POLICY = "fusion, dev-chosen policy (not shipped)"
 TRACKING_RUNS = {
     "fusion": "Fused detections",
+    "fusion_spec": "Fused detections, the spec's tracker settings",
+    "fusion_dev_policy": "Fused detections with the dev-chosen policy (not shipped)",
     "lidar": "LiDAR-only detections",
     "lidar_no_ego": "LiDAR-only detections, no ego-motion compensation (ablation)",
     "oracle": "Ground-truth boxes as detections (tracker upper bound)",
@@ -63,7 +71,7 @@ def _mod(res: dict, metric: str, cls: str, diff: str = "moderate", recall: str =
     return float(res[metric][cls][diff][recall])
 
 
-def detection_section(val, nocam, cam2d, loose=None) -> list:
+def detection_section(val, nocam, cam2d, loose=None, dev_policy=None) -> list:
     out = ["## Detection — KITTI val (Moderate, AP R40)", ""]
     meta = []
     if val:
@@ -93,12 +101,18 @@ def detection_section(val, nocam, cam2d, loose=None) -> list:
         row("Second stage trained without camera (ablation, 3D AP)", nocam["results"]["fusion_no_camera"], "3d")
     if "camera_only" in rows:
         row("Camera only, monocular 3D fallback (3D AP)", rows["camera_only"], "3d")
+    dev = (dev_policy or {}).get("results", {})
+    if "fusion" in dev:
+        row(f"{DEV_POLICY[0].upper()}{DEV_POLICY[1:]} (3D AP)", dev["fusion"], "3d")
+    if "fusion_no_camera" in dev:
+        row("... its head, camera removed at test time (3D AP)", dev["fusion_no_camera"], "3d")
     out.append("")
     if loose:
         thr = loose.get("iou_thresholds") or {}
         out += [f"Loose matching ({', '.join(f'{k} {v}' for k, v in thr.items())}), 3D AP R40, Moderate:", "",
                 "| Setting | " + " | ".join(CLASSES) + " | mAP |", "|---|---|---|---|---|"]
-        names = {"lidar_only": "LiDAR only", "fusion": "Fusion", "camera_only": "Camera only (monocular fallback)"}
+        names = {"lidar_only": "LiDAR only", "fusion": "Fusion" if not loose.get("dev_policy") else DEV_POLICY,
+                 "camera_only": "Camera only (monocular fallback)"}
         for k, res in loose["results"].items():
             row(names.get(k, k), res, "3d")
         out.append("")
@@ -154,7 +168,8 @@ def benchmark_section(files) -> list:
         m = d.get("meta", {})
         title = f", {m['title']}" if m.get("title") else ""
         out += [f"**{m.get('gpu')}{title}** — torch {m.get('torch')}, TensorRT {m.get('tensorrt', '—')}; latency over "
-                f"{m.get('frames_latency')} val frames, AP on {m.get('eval_frames') or 'no'} val frames.", "",
+                f"{m.get('frames_latency')} val frames, AP on {m.get('eval_frames') or 'no'} {m.get('eval_split') or 'val'} "
+                f"frames.", "",
                 bench.format_table(d["results"], CLASSES), ""]
         if d.get("pipeline"):
             pl = d["pipeline"]
@@ -172,17 +187,20 @@ def benchmark_section(files) -> list:
     return out
 
 
-def robustness_section(rob) -> list:
+def robustness_section(rob, note: str = "") -> list:
     if not rob:
         return []
     return ["## Modality robustness — KITTI val (3D AP R40, Moderate)", "",
-            f"_{rob['frames']} val frames; every corruption is seeded per frame, so models see identical inputs._", "",
+            f"_{rob['frames']} val frames; every corruption is seeded per frame, so models see identical inputs."
+            f"{(' ' + note) if note else ''}_", "",
             format_robustness_table(rob["results"], classes=CLASSES), ""]
 
 
-def nuscenes_section(edir: Path, val=None) -> list:
-    """Zero-shot test on nuScenes (the KITTI models unchanged), with KITTI val for reference."""
-    runs = [(title, d) for name, title in NUSCENES_RUNS.items() if (d := _load(edir / f"nuscenes_{name}.json"))]
+def nuscenes_section(edir: Path, val=None, suffix: str = "", fusion_name: str = "fusion") -> list:
+    """Zero-shot test on nuScenes (the KITTI models unchanged), with KITTI val for reference.
+    ``suffix``: read ``nuscenes_<run><suffix>.json``; ``fusion_name`` labels their fusion rows."""
+    runs = [(title, d) for name, title in NUSCENES_RUNS.items()
+            if (d := _load(edir / f"nuscenes_{name}{suffix}.json"))]
     if not runs:
         return []
     first = runs[0][1]
@@ -199,8 +217,8 @@ def nuscenes_section(edir: Path, val=None) -> list:
                            + " | ".join(f"{_mod(val['results'][mod], '3d', c):.2f}" for c in CLASSES) + " |")
     for title, d in runs:
         for mod, res in d["results"].items():
-            out.append(f"| nuScenes-mini | {title} | {mod} | " + " | ".join(f"{_mod(res, '3d', c):.2f}" for c in CLASSES)
-                       + " |")
+            out.append(f"| nuScenes-mini | {title} | {fusion_name if mod == 'fusion' else mod} | "
+                       + " | ".join(f"{_mod(res, '3d', c):.2f}" for c in CLASSES) + " |")
     out.append("")
     rows, seen = [], set()
     for title, d in runs:
@@ -211,7 +229,7 @@ def nuscenes_section(edir: Path, val=None) -> list:
         for mod, m in d["nuscenes_metrics"].items():
             ap = [f"{m['classes'][c]['mAP']:.1f}" if c in m["classes"] else "—" for c in CLASSES]
             s = m["summary"]
-            rows.append(f"| {title} | {mod} | {s['mAP']:.1f} | " + " | ".join(ap)
+            rows.append(f"| {title} | {fusion_name if mod == 'fusion' else mod} | {s['mAP']:.1f} | " + " | ".join(ap)
                         + f" | {s['mATE']:.2f} | {s['mASE']:.2f} | {s['mAOE']:.2f} |")
     if rows:
         out += ["### The same detections, nuScenes metrics", "",
@@ -234,7 +252,14 @@ def tracking_section(tdir: Path) -> list:
             out = ["## Tracking — KITTI tracking val (AB3DMOT's 11 sequences)", ""]
             out += [f"_{d.get('protocol', 'KITTI 3D MOT')}; MOTA etc. at the best track-score threshold, "
                     "sAMOTA / AMOTA / AMOTP averaged over 40 recall levels._", ""]
-        out += [f"### {title}", "", format_mot_table(d["summary"]), ""]
+        setting = []
+        if d.get("tracking_profile"):
+            setting.append(f"tracker profile `{d['tracking_profile']}`")
+        trk_in = (d.get("detector") or {}).get("tracker_input")
+        if isinstance(trk_in, dict) and trk_in:
+            setting.append("tracker input " + ", ".join(f"{c}: {v}" for c, v in trk_in.items()))
+        out += [f"### {title}", "", *([f"_{'; '.join(setting)}._", ""] if setting else []),
+                format_mot_table(d["summary"]), ""]
     return out
 
 
@@ -251,13 +276,26 @@ def main(argv=None):
     lines = ["# PerceptNet — measured results", "",
              f"Generated by `scripts/report.py` from the JSON files under `{shown}/`.", ""]
     val = _load(o / "eval" / "val.json")
+    loose = _load(o / "eval" / "val_loose.json") or _load(o / "eval" / "val_loose_dev_policy.json")
+    if loose is not None and not (o / "eval" / "val_loose.json").exists():
+        loose["dev_policy"] = True
     lines += detection_section(val, _load(o / "eval" / "val_no_camera_head.json"),
-                               _load(o / "eval" / "camera_2d.json"), _load(o / "eval" / "val_loose.json"))
+                               _load(o / "eval" / "camera_2d.json"), loose,
+                               _load(o / "eval" / "val_dev_policy.json"))
     by_rule = {r: d for r in ("head", "first_stage") if (d := _load(o / "eval" / f"val_score_{r}.json"))}
     lines += scoring_section(val, by_rule)
     lines += benchmark_section(sorted((o / "benchmark").glob("benchmark_*.json")))
-    lines += robustness_section(_load(o / "robustness" / "val.json"))
-    lines += nuscenes_section(o / "eval", val)
+    if (o / "robustness" / "val.json").exists():
+        lines += robustness_section(_load(o / "robustness" / "val.json"))
+    else:
+        lines += robustness_section(_load(o / "robustness" / "val_dev_policy.json"),
+                                    "The fusion column is the head with the dev-chosen policy (not shipped); the "
+                                    "shipped fusion model passes every class through, so it equals the LiDAR-only "
+                                    "column except with the LiDAR missing.")
+    if any((o / "eval").glob("nuscenes_*_dev_policy.json")):
+        lines += nuscenes_section(o / "eval", val, "_dev_policy", DEV_POLICY)
+    else:
+        lines += nuscenes_section(o / "eval", val)
     lines += tracking_section(o / "tracking")
     out = Path(args.out) if args.out else o / "RESULTS.md"
     out.parent.mkdir(parents=True, exist_ok=True)
