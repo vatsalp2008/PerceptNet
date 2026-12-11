@@ -42,7 +42,7 @@ Inference time in the evaluation loop (incl. data on GPU, decode, NMS): lidar_on
 
 ## Inference benchmark — PointPillars, single frame
 
-**NVIDIA RTX A5000, v1.2.0 weights** — torch 2.14.1+cu126, TensorRT 11.5.0.63; latency over 50 val frames, AP on 3769 val frames.
+**NVIDIA RTX A5000, v1.2.0 weights (its pipeline: before the tracker's rows moved into the CUDA graph)** — torch 2.14.1+cu126, TensorRT 11.5.0.63; latency over 50 val frames, AP on 3769 val frames.
 
 | Metric | torch-gpu | trt-fp16 | trt-e2e-fp16 |
 |---|---|---|---|
@@ -84,6 +84,34 @@ Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 78.
 | BEV mAP Mod. (R40) | 69.39 | 67.95 |
 | Car AP drop vs FP32 | — | — |
 | mAP drop vs FP32 | — | — |
+
+**NVIDIA RTX A5000, v1.2.0 weights, the deployed pipeline (the tracker's rows in the fusion stage's CUDA graph)** — torch 2.14.1+cu126, TensorRT 11.5.0.63; latency over 50 val frames, AP on 3769 val frames.
+
+| Metric | trt-e2e-fp16 |
+|---|---|
+| Latency p50 (ms) | 2.0 |
+| Latency p95 (ms) | 2.1 |
+| Latency p99 (ms) | 2.1 |
+| FPS | 496.9 |
+| Backbone+head p50 (ms) | — |
+| 3D AP Car Mod. (R40) | 78.79 |
+| 3D mAP Mod. (R40) | 63.32 |
+| BEV mAP Mod. (R40) | 69.63 |
+| Car AP drop vs FP32 | — |
+| mAP drop vs FP32 | — |
+
+Full pipeline per frame, stage by stage (each stage synchronized; camera and LiDAR could overlap on separate streams). LiDAR backend: trt-e2e-fp16 (most precise GPU backend whose Moderate 3D AP is within 1.0 of PyTorch FP32 on every class; a less precise one within that limit replaces it only when at least 10% faster end to end).
+
+| Stage | p50 (ms) | p95 (ms) | p99 (ms) | spec budget (ms) |
+|---|---|---|---|---|
+| Camera branch (YOLO v8m FPN, TensorRT FP16) | 1.87 | 1.88 | 2.05 | < 5 |
+| LiDAR branch (trt-e2e-fp16) | 1.84 | 1.86 | 1.87 | < 15 |
+| Fusion head (ROI + MLP + re-scoring) | 0.60 | 0.61 | 0.62 | < 5 with tracking |
+| Tracking (AB3DMOT, per class) | 0.74 | 1.36 | 1.39 | (in the fusion budget) |
+| **End-to-end (sequential)** | 5.05 | 5.66 | 5.73 | < 25 |
+| FPS (end-to-end, mean) | 195.7 | | | > 40 |
+
+Fusion 3D AP (Moderate, R40) on 3769 val frames with the PyTorch camera (Car 78.76, Pedestrian 48.35, Cyclist 62.81) vs the TensorRT FP16 camera (Car 78.76, Pedestrian 48.35, Cyclist 62.81); deployed (trt-e2e-fp16 LiDAR engine and the camera engine) (Car 78.79, Pedestrian 48.34, Cyclist 62.84).
 
 ## Modality robustness — KITTI val (3D AP R40, Moderate)
 

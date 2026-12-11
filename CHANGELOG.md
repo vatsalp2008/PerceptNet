@@ -5,6 +5,15 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+### Changed
+
+- **The tracker's rows run in the fusion stage's CUDA graph.** With a tracker input
+  (`PerceptNet.tracker_parts`, `fusion_stage.take_detections`), the pedestrians' second decoding
+  is captured with the rest of the stage instead of running after it from Python: the stage takes
+  0.60 ms instead of 0.94, the pipeline 5.05 ms (5.73 p99) on an RTX A5000, and the ROS node's
+  scan 6.66 ms offline instead of 6.91. Outputs are unchanged: the tracks are bit-identical and
+  fusion AP is the same.
+
 ## [1.2.0] — 2026-12-09
 
 New weights from a recipe chosen on a held-out split, the whole LiDAR stage in one TensorRT engine,

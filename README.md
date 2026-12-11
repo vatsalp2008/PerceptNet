@@ -31,7 +31,7 @@ renders the whole drive.*
 >
 > **Met:** LiDAR-only Car 78.8 (> 75) and Cyclist 62.8 (> 60); tracking MOTA 86.3 / 77.8 / 77.7
 > (Car / Pedestrian / Cyclist, > 75 for pedestrians) with 0–5 ID switches per class; with half
-> the LiDAR points dropped, 7.7% of mAP lost (< 8%); the full pipeline runs in 5.8 ms (169 FPS)
+> the LiDAR points dropped, 7.7% of mAP lost (< 8%); the full pipeline runs in 5.1 ms (196 FPS)
 > on an RTX A5000, inside every per-stage budget, with the whole LiDAR stage in one TensorRT
 > engine (2.1 ms); the ROS 2 node keeps up with the 10 Hz sensor (10 ms per scan), fusing each scan
 > with its own camera image.
@@ -160,23 +160,25 @@ remains an option, not the default.
 
 Full pipeline with the TensorRT FP16 engines, one frame at a time, the image given as its decoded
 bytes as the ROS node gives it (one warm-up pass over the 50 val frames, then 300 timed runs, a
-CUDA sync around each stage):
+CUDA sync around each stage;
+[`results/benchmark/benchmark_pipeline_NVIDIA_RTX_A5000.json`](results/benchmark/benchmark_pipeline_NVIDIA_RTX_A5000.json)):
 
 | Stage | p50 (ms) | p99 (ms) | Spec budget (ms) |
 |---|---|---|---|
-| Camera: YOLO v8m backbone + FPN, from the image's bytes | 2.00 | 2.04 | < 5 |
-| LiDAR: one engine, points to detections and features | 1.87 | 1.90 | < 15 |
-| Fusion head: ROI projection, ROIAlign, MLP, decoding (one CUDA graph), the tracker's input | 0.94 | 0.99 | < 5 with tracking |
-| Tracking: one copy to the host, AB3DMOT, three classes | 1.01 | 1.93 | |
-| **End to end, stages in sequence** | **5.81** | **6.77** | **< 25** |
-| FPS (mean) | **169.2** | | > 40 |
+| Camera: YOLO v8m backbone + FPN, from the image's bytes | 1.87 | 2.05 | < 5 |
+| LiDAR: one engine, points to detections and features | 1.84 | 1.87 | < 15 |
+| Fusion head: ROI projection, ROIAlign, MLP, decoding and the tracker's input, one CUDA graph | 0.60 | 0.62 | < 5 with tracking |
+| Tracking: one copy to the host, AB3DMOT, three classes | 0.74 | 1.39 | |
+| **End to end, stages in sequence** | **5.05** | **5.73** | **< 25** |
+| FPS (mean) | **195.7** | | > 40 |
 
 - **The second stage runs at a fixed size.** It works on the LiDAR engine's 100 padded
   detections, so it is captured once per image size in a CUDA graph and replayed: one launch
   instead of about sixty from Python. The detection count is read only at the end.
-- **The tracker's input costs 0.5 ms.** The pedestrians' second decoding, from the same head
-  outputs, still runs outside the graph. With v1.0.0's models and no tracker input the pipeline
-  took 5.20 ms; before the fixed-size stage, 8.58 ms; with the network-only LiDAR engine, 17.45.
+- **The tracker's input is in the graph too.** The pedestrians' second decoding, from the same
+  head outputs, adds 0.16 ms to the stage; run after the graph from Python it took 0.5 ms (the
+  stage 0.94 ms, the pipeline 5.81). Earlier timings: 5.20 ms with v1.0.0's models and no tracker
+  input; before the fixed-size stage, 8.58 ms; with the network-only LiDAR engine, 17.45.
 - **The camera takes the image's bytes** and converts them on the GPU through a 256-entry table
   that gives the network exactly the float path's input. From float images the camera takes
   3.15 ms.
@@ -291,9 +293,9 @@ standing in for RViz):
   image. Every skipped scan falls among the first 50, while the stream starts.
 - **Tracking takes 2 ms more than in v1.0.0:** the `tuned` tracker coasts tracks through a missed
   frame and associates high-score detections first, and the pedestrians come from a second
-  decoding. Offline the node takes 6.9–8.5 ms per scan, depending on how busy the shared machine's
-  CPUs are (the GPU stages take the same 4.3 ms), with two host synchronizations
-  (`scripts/benchmark.py --node`).
+  decoding. Offline the node takes 6.7 ms per scan (7.8 ms p99) with two host synchronizations
+  (`scripts/benchmark.py --node`); on a busier shared machine, up to 8.5 ms, the GPU stages taking
+  the same 4.4 ms.
 - **One LiDAR engine took 7 ms off every scan.** With pillarization, decoding and NMS inside the
   TensorRT engine (ADR-010), the model stage went from 14 to 4–5 ms per scan. The node's warm-up
   also runs the second stage on synthetic proposals: an engine keeps its own score threshold, so

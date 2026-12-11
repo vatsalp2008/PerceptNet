@@ -8,7 +8,7 @@
     "int8_calibration": "entropy",
     "int8_keep_fp16": [],
     "tensorrt": "11.5.0.63",
-    "title": "v1.2.0 weights"
+    "title": "v1.2.0 weights (its pipeline: before the tracker's rows moved into the CUDA graph)"
   },
   "results": {
     "torch-gpu": {

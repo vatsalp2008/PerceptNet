@@ -243,4 +243,6 @@ tracker takes the model's tracker input (`PerceptNet.tracker_detections`): with 
 pedestrians are tracked on its plain re-scoring and the other classes on the published
 detections. The second decode reuses the head's outputs, and the rows of the source a class
 does not use get score −1, so the scan's single copy back and its two host synchronizations stay
-as they were.
+as they were. It is captured in the fixed-size stage's CUDA graph with the rest of the second
+stage: run after the graph from Python it cost the node 0.25 ms per scan (6.91 against 6.66 ms
+offline on an RTX A5000, the tracks bit-identical).

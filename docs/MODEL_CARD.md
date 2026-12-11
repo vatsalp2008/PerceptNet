@@ -90,8 +90,8 @@ KITTI's official C++ devkit agrees with these numbers within 0.01 AP. Other meas
   monocular camera, which barely localizes (0.4 mAP).
 - **Tracking** (AB3DMOT, KITTI tracking val, the `tuned` profile): MOTA 86.3 / 77.8 / 77.7 (Car /
   Pedestrian / Cyclist), 0 / 5 / 0 ID switches.
-- **Speed:** on an RTX A5000 with TensorRT FP16 the full pipeline takes 5.8 ms per frame, and
-  the ROS 2 node 10 (13 p99) ms per scan.
+- **Speed:** on an RTX A5000 with TensorRT FP16 the full pipeline takes 5.1 ms per frame (5.8 ms
+  with the code released with these weights), and the ROS 2 node 10 (13 p99) ms per scan.
 - **nuScenes-mini, zero-shot:** 18.5 nuScenes mAP with one sweep, 27.9 with three sweeps at
   KITTI's sensor height (v1.0.0 fusion: 16.6 / 31.0).
 
