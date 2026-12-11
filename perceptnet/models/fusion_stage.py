@@ -3,7 +3,8 @@
 With the end-to-end LiDAR engine (ADR-010) the proposals arrive in fixed buffers: up to ``D``
 detections padded with zeros, and their count, all on the GPU. :class:`FusionStage` runs the
 second stage on all ``D`` rows: ROI projection, ROIAlign over the camera map, the fusion head and
-the decoding, with the class policy. Every shape is fixed, so on CUDA each image size gets one
+the decoding, with the class policy, and with a tracker input the tracker's rows too
+(:meth:`PerceptNet.tracker_parts`). Every shape is fixed, so on CUDA each image size gets one
 CUDA graph, captured after an eager warm-up and replayed for every frame. A replay is a single
 launch instead of about sixty from Python, and nothing waits for the host: the count is read only
 when the caller takes the rows (:meth:`PerceptNet.predict`).
@@ -24,6 +25,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from perceptnet.models.fusion import boxes_lidar_to_image_rois_torch, roi_align_features
+from perceptnet.models.perceptnet import TRACKER_KEYS, join_tracker_rows
 
 PROPOSAL_KEYS = ("boxes", "scores", "labels", "class_probs", "features", "n_detections")
 OUTPUT_KEYS = ("boxes", "scores", "labels", "cls_logits", "box_refine")
@@ -37,9 +39,9 @@ class FusionStage:
             and camera stride are used (read at every call: a new policy takes effect at once).
         cuda_graph: capture and replay on CUDA (off: run eagerly, the same computation).
 
-    The returned tensors (``boxes``, ``scores``, ``labels``, ``cls_logits``, ``box_refine``, each
-    with ``D`` rows, and ``n_detections``) are the graph's own buffers: they hold until the next
-    call.
+    The returned tensors (``boxes``, ``scores``, ``labels``, ``cls_logits``, ``box_refine``, with a
+    tracker input also ``TRACKER_KEYS``, each with ``D`` rows, and ``n_detections``) are the graph's
+    own buffers: they hold until the next call (:func:`take_detections` copies a frame's rows).
     """
 
     def __init__(self, net, cuda_graph: bool = True):
@@ -75,7 +77,8 @@ class FusionStage:
         policy = getattr(net, "class_policy", None)
         frozen = None if not policy else tuple(sorted(
             (c, s if isinstance(s, str) else tuple(sorted(s.items()))) for c, s in policy.items()))
-        return frozen, getattr(net, "score_fusion", "geometric")
+        tracker = tuple(sorted((getattr(net, "tracker_input", None) or {}).items()))
+        return frozen, getattr(net, "score_fusion", "geometric"), tracker
 
     def _capture(self, inputs: dict, shape: Tuple[int, int]) -> tuple:
         dev = inputs["fmap"].device
@@ -104,13 +107,25 @@ class FusionStage:
                      "class_probs": x["class_probs"]}
         fused = net.fusion(x["features"], feats, camera_available=True, image_valid=valid & real)
         out = net.decode_refined(proposals, fused, camera_used=True)
-        return {**out, "cls_logits": fused["cls_logits"], "box_refine": fused["box_refine"],
-                "n_detections": x["n_detections"]}
+        res = {**out, "cls_logits": fused["cls_logits"], "box_refine": fused["box_refine"],
+               "n_detections": x["n_detections"]}
+        if getattr(net, "tracker_input", None):         # in the graph: no separate launches per frame
+            res.update(net.tracker_parts(proposals, out, fused))
+        return res
 
 
 def take_rows(padded: dict, n: int, keys=OUTPUT_KEYS) -> dict:
     """The first ``n`` rows of each padded tensor, as new tensors (the buffers are reused)."""
     return {k: padded[k][:n].clone() for k in keys}
+
+
+def take_detections(padded: dict, n: int) -> dict:
+    """A frame's detections from the stage's padded outputs (``OUTPUT_KEYS``, first ``n`` rows),
+    and with a tracker input the tracker's rows as ``"tracker"`` (:meth:`PerceptNet.tracker_detections`)."""
+    out = take_rows(padded, n)
+    if TRACKER_KEYS[0] in padded:
+        out["tracker"] = join_tracker_rows(out, take_rows(padded, n, TRACKER_KEYS))
+    return out
 
 
 def count(padded: dict) -> int:

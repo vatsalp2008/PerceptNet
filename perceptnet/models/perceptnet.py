@@ -137,6 +137,17 @@ def _policy_masks(specs, device):
     return _POLICY_MASKS[key]
 
 
+TRACKER_KEYS = ("trk_scores_pub", "trk_plain_boxes", "trk_plain_scores", "trk_plain_labels")
+
+
+def join_tracker_rows(published: dict, parts: dict) -> dict:
+    """The tracker's ``{boxes, scores, labels}``: the published rows, then the plain re-scoring's
+    (:meth:`PerceptNet.tracker_parts`)."""
+    return {"boxes": torch.cat([published["boxes"], parts["trk_plain_boxes"]]),
+            "scores": torch.cat([parts["trk_scores_pub"], parts["trk_plain_scores"]]),
+            "labels": torch.cat([published["labels"], parts["trk_plain_labels"]])}
+
+
 _CLASS_MASKS = {}
 
 
@@ -372,7 +383,7 @@ class PerceptNet:
         """:meth:`predict` with a camera through the end-to-end engine and :class:`FusionStage`. The
         engine's padded proposals stay on the GPU through the second stage; the frame's one host
         synchronization reads the detection count at the end."""
-        from perceptnet.models.fusion_stage import count, engine_proposals, take_rows
+        from perceptnet.models.fusion_stage import count, engine_proposals, take_detections
 
         if image_shape is None:
             image_shape = image_hw(image)
@@ -381,7 +392,7 @@ class PerceptNet:
         with stage("fusion"):
             padded = self._get_fusion_stage()(raw, self._camera_map(camera), calib, image_shape)
         n = count(padded)
-        out = take_rows(padded, n)
+        out = take_detections(padded, n)
         out.update({"modality": "fusion", "camera_used": True, "proposals": engine_proposals(raw, n)})
         return out
 
@@ -450,22 +461,30 @@ class PerceptNet:
         the second stage) every class takes the published detections, since only fused
         detections were compared (A4b). Rows that belong to the other source get score -1, so a
         score threshold drops them; nothing is indexed on the device, so nothing waits for the
-        host.
+        host. The fixed-size stage computes them in its CUDA graph and hands them over as
+        ``out["tracker"]`` (:func:`perceptnet.models.fusion_stage.take_detections`).
         """
+        if out.get("tracker") is not None:
+            return out["tracker"]
         published = {k: out[k] for k in ("boxes", "scores", "labels")}
-        plain_classes = getattr(self, "tracker_input", None)
-        if not plain_classes or out.get("cls_logits") is None or out.get("proposals") is None \
-                or not out.get("camera_used", False) or len(published["boxes"]) == 0:
+        if not getattr(self, "tracker_input", None) or out.get("cls_logits") is None \
+                or out.get("proposals") is None or not out.get("camera_used", False) or len(published["boxes"]) == 0:
             return published
-        plain = self.decode_refined(out["proposals"], out, class_policy=None, camera_used=True)
-        n_cls = out["cls_logits"].shape[1]
-        takes_plain = _class_mask(tuple(sorted(plain_classes)), n_cls, published["labels"].device)
+        return join_tracker_rows(published, self.tracker_parts(out["proposals"], published, out))
+
+    def tracker_parts(self, proposals: dict, published: dict, fused: dict) -> dict:
+        """The tracker's rows besides the published boxes and labels, one per proposal (fixed
+        shapes, no host synchronization, so it can be captured in a CUDA graph): the published
+        scores with the plain classes' rows at -1, and the plain re-scoring with the other classes'
+        rows at -1 (``TRACKER_KEYS``)."""
+        plain = self.decode_refined(proposals, fused, class_policy=None, camera_used=True)
+        n_cls = fused["cls_logits"].shape[1]
+        takes_plain = _class_mask(tuple(sorted(self.tracker_input)), n_cls, published["labels"].device)
         off = published["scores"].new_full((), -1.0, dtype=torch.float32)   # a fill, not a copy from the host
-        scores_pub = torch.where(takes_plain[published["labels"]], off, published["scores"].float())
-        scores_plain = torch.where(takes_plain[plain["labels"]], plain["scores"].float(), off)
-        return {"boxes": torch.cat([published["boxes"], plain["boxes"].to(published["boxes"].dtype)]),
-                "scores": torch.cat([scores_pub, scores_plain]),
-                "labels": torch.cat([published["labels"], plain["labels"].to(published["labels"].dtype)])}
+        return {"trk_scores_pub": torch.where(takes_plain[published["labels"]], off, published["scores"].float()),
+                "trk_plain_boxes": plain["boxes"].to(published["boxes"].dtype),
+                "trk_plain_scores": torch.where(takes_plain[plain["labels"]], plain["scores"].float(), off),
+                "trk_plain_labels": plain["labels"].to(published["labels"].dtype)}
 
     @torch.no_grad()
     def warm_up_second_stage(self, image, calib: Calibration, image_shape) -> None:

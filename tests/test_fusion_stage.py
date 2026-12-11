@@ -8,7 +8,7 @@ import torch
 
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.fusion import ROIFusionHead
-from perceptnet.models.fusion_stage import FusionStage, count, engine_proposals, take_rows
+from perceptnet.models.fusion_stage import FusionStage, count, engine_proposals, take_detections, take_rows
 from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
 from perceptnet.models.perceptnet import PerceptNet, parse_class_policy
 
@@ -154,3 +154,47 @@ def test_the_tracker_input_synchronizes_nothing():
         finally:
             torch.cuda.set_sync_debug_mode("default")
         assert len(trk["scores"]) == 2 * n
+
+
+def tracker_net(device="cpu"):
+    classes = ["Car", "Pedestrian", "Cyclist"]
+    net = make_net(device, parse_class_policy({c: "passthrough" for c in classes}, classes))
+    net.tracker_input = {1: "plain"}
+    return net
+
+
+@torch.no_grad()
+def test_the_stage_computes_the_tracker_rows_as_the_frame_would():
+    net, calib = tracker_net(), make_calib()
+    raw, fmap = padded_proposals(3), fmap_for(3)
+    padded = FusionStage(net, cuda_graph=False)(raw, fmap, calib, SHAPE)
+    n = count(padded)
+    out = {**take_detections(padded, n), "proposals": engine_proposals(raw, n), "camera_used": True}
+    staged = net.tracker_detections(out)                          # the stage's rows, handed over
+    again = net.tracker_detections({k: v for k, v in out.items() if k != "tracker"})   # decoded afresh
+    assert all(torch.equal(staged[k], again[k]) for k in ("boxes", "scores", "labels"))
+    assert len(staged["scores"]) == 2 * n
+    net.tracker_input = None                                     # no tracker input: no tracker rows
+    assert "tracker" not in take_detections(FusionStage(net, cuda_graph=False)(raw, fmap, calib, SHAPE), n)
+
+
+@cuda
+@torch.no_grad()
+def test_graph_replays_give_the_tracker_rows_bitwise_without_syncs():
+    dev = torch.device("cuda")
+    net, calib = tracker_net(dev), make_calib()
+    graphed, eager = FusionStage(net, cuda_graph=True), FusionStage(net, cuda_graph=False)
+    for seed in range(3):
+        raw, fmap = padded_proposals(seed, device=dev), fmap_for(seed, dev)
+        ref = eager(raw, fmap, calib, SHAPE)
+        n = count(ref)
+        ref = take_detections(ref, n)["tracker"]
+        if seed:
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+        try:
+            got = take_detections(graphed(raw, fmap, calib, SHAPE), n)["tracker"]
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        assert all(torch.equal(got[k], ref[k]) for k in ("boxes", "scores", "labels")), seed
+    assert graphed.captures == 1

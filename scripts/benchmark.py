@@ -482,7 +482,7 @@ def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=
     import itertools
     import time
 
-    from perceptnet.models.fusion_stage import count, engine_proposals, take_rows
+    from perceptnet.models.fusion_stage import count, engine_proposals, take_detections
     from perceptnet.tracking.tracker import Tracker
 
     ids = itertools.count()
@@ -509,7 +509,7 @@ def pipeline_latency(net, frames, classes, warmup=20, runs=300, score_threshold=
             if fixed:
                 padded = net._get_fusion_stage()(raw, fmap, calib, shape)
                 n = count(padded)
-                out = {**take_rows(padded, n), "proposals": engine_proposals(raw, n)}
+                out = {**take_detections(padded, n), "proposals": engine_proposals(raw, n)}
             else:
                 feats, valid = net.image_features(img, calib, props["boxes"], shape,
                                                   camera={"fmap": fmap, "stream": None})
