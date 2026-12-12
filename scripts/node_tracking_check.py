@@ -37,7 +37,7 @@ from perceptnet.evaluation.kitti_mot import eval_kitti_mot  # noqa: E402
 from perceptnet.evaluation.protocol import check_val_sequences  # noqa: E402
 from perceptnet.models.fusion import boxes_lidar_to_image_rois  # noqa: E402
 from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, _yaw  # noqa: E402
-from perceptnet.tracking.tracker import load_publish_thresholds, load_tracking_profile  # noqa: E402
+from perceptnet.tracking.tracker import load_publish_rule, load_publish_thresholds, load_tracking_profile  # noqa: E402
 
 SCAN_PERIOD_NS = 100_000_000
 
@@ -106,6 +106,7 @@ def main(argv=None):
                              camera_weights=args.camera_weights, device=device)
     configs = load_tracking_profile(args.tracking_config, args.profile, CLASS_NAMES)
     thresholds = load_publish_thresholds(args.tracking_config, args.profile, CLASS_NAMES)
+    rule = load_publish_rule(args.tracking_config, args.profile)
     gts, trks = [], []
     with torch.no_grad():
         for s in seqs:
@@ -113,13 +114,14 @@ def main(argv=None):
             gts.append([seq.annotations(f) for f in seq.frames])
             trks.append(node_tracks(model, seq, configs, args.conf))
             print(f"sequence {s}: {len(seq)} frames", flush=True)
-    report = {"sequences": seqs, "profile": args.profile, "conf": args.conf, "publish": thresholds, "classes": {}}
+    report = {"sequences": seqs, "profile": args.profile, "conf": args.conf, "publish": thresholds,
+              "publish_rule": rule, "classes": {}}
     for cls in CLASS_NAMES:
         mine = [[{k: (np.asarray(v)[fr["types"] == cls.lower()]) for k, v in fr.items()} for fr in seq_frames]
                 for seq_frames in trks]
         post = eval_kitti_mot(gts, mine, cls.lower())
         thr = thresholds.get(cls)
-        published = mota_as_published(gts, publish_frames(mine, thr) if thr is not None else mine, cls.lower())
+        published = mota_as_published(gts, publish_frames(mine, thr, rule) if thr is not None else mine, cls.lower())
         report["classes"][cls] = {"mota_post_hoc": post["MOTA"], "best_threshold": post["best_threshold"],
                                   "publish_threshold": thr, "mota_published": published}
         print(f"{cls}: MOTA {100 * post['MOTA']:.2f} reported with AB3DMOT's threshold afterwards "

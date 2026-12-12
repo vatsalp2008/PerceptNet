@@ -109,6 +109,14 @@ def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[
     return {c: float(v) for c, v in publish.items()}
 
 
+def load_publish_rule(path, profile: str) -> str:
+    """The profile's ``publish_rule`` (:class:`perceptnet.tracking.publish.TrackPublisher`'s ``rule``),
+    ``mean`` when it names none."""
+    import yaml
+
+    return (yaml.safe_load(Path(path).read_text())["profiles"][profile] or {}).get("publish_rule") or "mean"
+
+
 @dataclass
 class TrackState:
     """A snapshot of one tracked object, returned to the caller each frame."""

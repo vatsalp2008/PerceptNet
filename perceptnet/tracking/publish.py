@@ -24,10 +24,11 @@ class TrackPublisher:
         forget_after: frames a track id may go unreported before its running mean is dropped
             (longer than any track survives a miss: ``max_age`` plus coasting).
         rule: ``"mean"`` compares the track's mean score so far (AB3DMOT's statistic, causal);
-            ``"current"`` its score in this frame.
+            ``"current"`` its score in this frame; ``"latch"`` the mean so far, and a track that
+            reached its threshold once stays published, as AB3DMOT keeps a qualifying track whole.
     """
 
-    RULES = ("mean", "current")
+    RULES = ("mean", "current", "latch")
 
     def __init__(self, thresholds: Dict[int, float], forget_after: int = 10, rule: str = "mean"):
         if rule not in self.RULES:
@@ -38,6 +39,7 @@ class TrackPublisher:
         self._sum: Dict[int, float] = {}
         self._count: Dict[int, int] = {}
         self._last: Dict[int, int] = {}
+        self._latched: set = set()
         self.frame = 0
 
     def mean(self, track_id: int) -> Optional[float]:
@@ -54,9 +56,12 @@ class TrackPublisher:
             self._count[tid] = self._count.get(tid, 0) + 1
             self._last[tid] = self.frame
             thr = self.thresholds.get(int(t.label))
-            stat = self._sum[tid] / self._count[tid] if self.rule == "mean" else float(t.score)
-            if thr is None or stat >= thr:                                   # the evaluation's >=
+            stat = float(t.score) if self.rule == "current" else self._sum[tid] / self._count[tid]
+            if thr is None or stat >= thr or tid in self._latched:          # the evaluation's >=
                 published.append(t)
+                if self.rule == "latch":
+                    self._latched.add(tid)
         for tid in [i for i, f in self._last.items() if self.frame - f > self.forget_after]:
             del self._sum[tid], self._count[tid], self._last[tid]
+            self._latched.discard(tid)
         return published

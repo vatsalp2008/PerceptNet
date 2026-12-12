@@ -66,3 +66,10 @@ def test_the_current_score_rule_ignores_the_history():
     assert [t.id for t in pub([track(1, 0, 0.2)])] == []                          # mean 0.55, current 0.2
     with pytest.raises(ValueError):
         TrackPublisher({}, rule="median")
+
+
+def test_a_latched_track_stays_published():
+    pub = TrackPublisher({0: 0.5}, rule="latch")
+    assert [t.id for t in pub([track(1, 0, 0.9)])] == [1]
+    assert [t.id for t in pub([track(1, 0, 0.0)])] == [1]                         # mean 0.45: still published
+    assert [t.id for t in pub([track(2, 0, 0.4)])] == []                          # never qualified

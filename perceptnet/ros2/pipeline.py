@@ -39,13 +39,14 @@ def make_publisher(tracking_config, profile: str, tracker_configs: Optional[dict
     """The node's :class:`~perceptnet.tracking.publish.TrackPublisher` for a ``configs/tracking.yaml``
     profile, or None when the profile has no ``publish`` thresholds."""
     from perceptnet.tracking.publish import TrackPublisher
-    from perceptnet.tracking.tracker import load_publish_thresholds
+    from perceptnet.tracking.tracker import load_publish_rule, load_publish_thresholds
 
     thresholds = load_publish_thresholds(tracking_config, profile, CLASS_NAMES)
     if not thresholds:
         return None
     longest = max((c.max_age + c.coast_frames for c in (tracker_configs or {}).values()), default=3)
-    return TrackPublisher({CLASS_NAMES.index(c): v for c, v in thresholds.items()}, forget_after=longest + 1)
+    return TrackPublisher({CLASS_NAMES.index(c): v for c, v in thresholds.items()}, forget_after=longest + 1,
+                          rule=load_publish_rule(tracking_config, profile))
 
 
 def stamp_ns(stamp) -> int:
