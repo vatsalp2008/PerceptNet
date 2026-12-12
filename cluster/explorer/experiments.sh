@@ -49,8 +49,9 @@ if [ "$ARM" = cam_f ]; then
   SPLIT=$([ "$WHICH" = core ] && echo train_core || echo train)
   TAG=$([ "$WHICH" = core ] && echo _core || echo "")
   for k in 0 1; do
+    # a V100 (32 GB): YOLO v8m at 1248 px, batch 16 runs out of memory on the 12 GB P100s
     TRAIN_SPLIT=${SPLIT}_fold$k VAL_SPLIT=dev NAME=kitti_yolov8m${TAG}_f$k \
-        sbatch -J "pn_cam${TAG}_f$k" "$@" cluster/explorer/train_camera.sbatch
+        sbatch -J "pn_cam${TAG}_f$k" --gres=gpu:v100-sxm2:1 "$@" cluster/explorer/train_camera.sbatch
   done
   exit 0
 fi
