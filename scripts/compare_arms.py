@@ -15,6 +15,9 @@ frames. For every class and for their mean, the script reports:
 The rule: B is adopted when its mAP gain is at least the minimum (default ADR-009's 0.5; B1
 asks for 1.0), the interval of the mAP difference excludes zero, and no class falls by more
 than its threshold (Car 0.5, Pedestrian 1.0, Cyclist 1.5).
+
+``--modality-a`` / ``--modality-b`` compare two modalities, e.g. LiDAR-only against fusion of the
+same runs (``--a`` and ``--b`` then name the same files): how firm a fusion gain is.
 """
 
 from __future__ import annotations
@@ -50,11 +53,13 @@ def main(argv=None):
     p.add_argument("--b", nargs="+", required=True, help="candidate arm")
     p.add_argument("--mapping", required=True, help="KITTI devkit mapping dir (train_mapping.txt, train_rand.txt)")
     p.add_argument("--modality", default="lidar_only")
+    p.add_argument("--modality-a", default=None, help="arm A's modality (default --modality)")
+    p.add_argument("--modality-b", default=None, help="arm B's modality (default --modality)")
     p.add_argument("--min-gain", nargs="*", default=[], metavar="CLASS=AP", help="e.g. mAP=1.0 (B1's rule)")
     p.add_argument("--resamples", type=int, default=1000)
     p.add_argument("--out", default=None)
     args = p.parse_args(argv)
-    a, b = load(args.a, args.modality), load(args.b, args.modality)
+    a, b = load(args.a, args.modality_a or args.modality), load(args.b, args.modality_b or args.modality)
     frames, classes = a[0][0], tuple(a[0][1])
     if any(r[0] != frames for r in a + b):
         raise SystemExit("all runs must be evaluated on the same frames, in the same order")
@@ -82,6 +87,8 @@ def main(argv=None):
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps({"a": [Path(x).name for x in args.a], "b": [Path(x).name for x in args.b],
+                                              "modality_a": args.modality_a or args.modality,
+                                              "modality_b": args.modality_b or args.modality,
                                               "frames": len(frames), "drives": len(set(groups)), "results": res,
                                               "rule": {"min_gain": gain, "thresholds": THRESHOLDS}, "adopt": adopt},
                                              indent=2) + "\n")

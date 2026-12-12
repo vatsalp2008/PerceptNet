@@ -80,3 +80,11 @@ def test_compare_arms_end_to_end(tmp_path):
               "--resamples", "100", "--min-gain", "mAP=1.0", "--out", str(tmp_path / "cmp.json")])
     report = json.loads((tmp_path / "cmp.json").read_text())
     assert report["adopt"] and report["drives"] == 24 and report["results"]["mAP"]["ci_low"] > 0
+    # two modalities of the same runs: the same comparison, read from one file
+    with open(tmp_path / "both.pkl", "wb") as f:
+        pickle.dump({"frame_ids": ids, "classes": ("Car",),
+                     "modalities": {"lidar_only": {"gt": gts, "dt": dts}, "fusion": {"gt": gts, "dt": better}}}, f)
+    mod.main(["--a", str(tmp_path / "both.pkl"), "--b", str(tmp_path / "both.pkl"), "--modality-a", "lidar_only",
+              "--modality-b", "fusion", "--mapping", str(mapping), "--resamples", "100", "--out", str(tmp_path / "m.json")])
+    within = json.loads((tmp_path / "m.json").read_text())
+    assert within["modality_b"] == "fusion" and within["results"]["mAP"]["diff"] == report["results"]["mAP"]["diff"]
