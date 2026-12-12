@@ -506,3 +506,20 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
   - shipping rule, the owner's v1.2 principle: any class whose fusion AP on val trails LiDAR-only
     by more than 0.5 passes through in the shipped head, recorded as val-informed.
 - **If not:** recorded here and in ADR-001; nothing ships from A6.
+- **B0 outcome (2026-12-11): continue.**
+  - The train_core YOLO, Moderate 2D AP (Car / Pedestrian / Cyclist): 99.92 / 99.08 / 99.94 on
+    its own training frames, 90.22 / 67.74 / 76.17 on dev. It has memorized its training images:
+    9.7 to 31.3 points above dev, far past the 2-point stop rule.
+  - How firm dev's fusion gain was (H1p3 heads, plain geometric scoring, two seeds, 24 drives,
+    paired bootstrap):
+
+    | | LiDAR-only | Fusion | Fusion − LiDAR-only | 95% interval | Image on − image zeroed | 95% interval |
+    |---|---|---|---|---|---|---|
+    | Car | 72.65 | 71.64 | −1.02 | [−4.05, +0.82] | −0.87 | [−4.07, +0.58] |
+    | Pedestrian | 53.04 | 51.87 | −1.17 | [−4.99, +6.12] | +0.25 | [−2.61, +5.48] |
+    | Cyclist | 74.71 | 80.76 | +6.05 | [−1.85, +8.48] | +1.32 | [−3.62, +3.26] |
+    | mAP | 66.80 | 68.09 | +1.29 | [−3.06, +4.67] | +0.23 | [−3.33, +2.91] |
+
+  - Dev's +6.05 on cyclists, which chose v1.2's policy, was never distinguishable from zero, and
+    the image added nothing measurable on dev. With 24 drives the intervals span about ±3–4 AP, so
+    A6's rule (interval of the mAP gain above zero) needs a large effect to pass.
