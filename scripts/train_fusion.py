@@ -18,6 +18,11 @@ fusion module exists for:
     fusion (no camera)    same head, image features zero-filled
 The ``--no-camera`` ablation trains the second stage without images, separating
 "a second stage helps" from "the camera helps".
+
+``--camera-folds W0 W1 --fold-splits S0 S1`` cross-fits the camera features (A6): the camera ``Wk``
+was fine-tuned on fold ``Sk`` (``scripts/make_folds.py``), and a training frame gets its ROI
+features from the other fold's camera, one that never saw the image. Validation and the trained
+model use ``--camera-weights``, the camera fine-tuned on every training frame, as at test time.
 """
 
 from __future__ import annotations
@@ -60,6 +65,21 @@ from perceptnet.training import (  # noqa: E402
 )
 from perceptnet.utils import apply_overrides, get_device, sample_rng, seed_everything  # noqa: E402
 
+def fold_cameras(fold_ids, cameras, train_ids) -> dict:
+    """Cross-fitting (A6): per training frame id, the camera of the *other* fold. ``fold_ids[k]``
+    holds the frames camera ``cameras[k]`` was fine-tuned on; every training frame must lie in
+    exactly one fold, so no frame meets the camera that memorized it."""
+    if len(fold_ids) != 2 or len(cameras) != 2:
+        raise ValueError("cross-fitting takes two folds and two cameras")
+    a, b = set(fold_ids[0]), set(fold_ids[1])
+    if a & b:
+        raise ValueError(f"{len(a & b)} frames lie in both folds")
+    missing = set(train_ids) - a - b
+    if missing:
+        raise ValueError(f"{len(missing)} training frames lie in neither fold, e.g. {sorted(missing)[:3]}")
+    return {**{f: cameras[1] for f in a}, **{f: cameras[0] for f in b}}
+
+
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"
 FIXTURE_PC_RANGE = (0.0, -12.8, -3.0, 32.0, 12.8, 1.0)
 
@@ -75,6 +95,10 @@ def parse_args(argv=None):
     p.add_argument("--lidar-checkpoint", default=None)
     p.add_argument("--camera-weights", default=None)
     p.add_argument("--no-camera", action="store_true", help="train the second stage on LiDAR features only")
+    p.add_argument("--camera-folds", nargs=2, default=None, metavar=("W0", "W1"),
+                   help="cross-fitting: cameras fine-tuned on --fold-splits S0 and S1")
+    p.add_argument("--fold-splits", nargs=2, default=None, metavar=("S0", "S1"),
+                   help="the folds the --camera-folds were fine-tuned on (perceptnet/data/splits)")
     p.add_argument("--pos-weight", type=float, nargs="+", default=None, metavar="W",
                    help="override train.pos_weight: BCE weight of each class's positives, in class order")
     p.add_argument("--point-dropout", type=float, nargs=2, default=None, metavar=("PROB", "MAX_RATE"),
@@ -149,6 +173,14 @@ def main(argv=None):
         val_ids = [val_ids[i] for i in np.linspace(0, len(val_ids) - 1, val_n).round().astype(int)]
     val_set = KITTIDataset(root, "training", classes=classes, frame_ids=val_ids, fov_only=fov,
                            load_image=camera is not None)
+    camera_of = None
+    if args.camera_folds:
+        if camera is None or not args.fold_splits:
+            raise SystemExit("--camera-folds needs the camera and --fold-splits")
+        folds = [read_split(s) for s in args.fold_splits]
+        camera_of = fold_cameras(folds, [build_camera(fcfg, device, w) for w in args.camera_folds], train_set.frame_ids)
+        print(f"cross-fitted camera features: {len(folds[0])} + {len(folds[1])} frames, each from the other fold's "
+              f"camera; validation with {Path(args.camera_weights or fcfg['camera']['weights']).name}", flush=True)
     workers = 0 if args.smoke else (args.workers if args.workers is not None else tcfg.get("num_workers", 4))
     # (epoch, index) keys: frame order and every per-frame draw depend only on the seed (ADR-009)
     loader = DataLoader(train_set, batch_size=1, sampler=EpochSampler(len(train_set), args.seed, not args.smoke),
@@ -167,7 +199,12 @@ def main(argv=None):
             feats = torch.cat([props["features"], gather_bev_features(props["bev_features"], extra, lidar.cfg)], 0)
             roi = valid = None
             if camera_on and len(boxes):
-                roi, valid = model.image_features(sample["image"], sample["calib"], boxes, sample["image_shape"])
+                started = None
+                if camera_of is not None:          # the other fold's camera: it never saw this image
+                    fmap = camera_of[sample["frame_id"]].features_from_tensor(sample["image"])[model.fpn_level]
+                    started = {"fmap": fmap, "stream": None}
+                roi, valid = model.image_features(sample["image"], sample["calib"], boxes, sample["image_shape"],
+                                                  camera=started)
         if len(boxes) == 0:
             return None
         fused = head(feats, roi, camera_available=roi is not None, image_valid=valid)
@@ -215,6 +252,9 @@ def main(argv=None):
             "lidar_checkpoint": Path(lidar_ckpt).name if lidar_ckpt else None,
             "lidar_checkpoint_path": str(Path(lidar_ckpt).resolve()) if lidar_ckpt else None,
             "lidar_weights_digest": state_dict_digest(lidar.state_dict()) if lidar_ckpt else None}
+    if args.camera_folds:                   # what the features were cross-fitted with, by name and hash
+        meta["camera_folds"] = [{"weights": Path(w).name, "sha256": file_sha256(Path(w)), "split": s}
+                                for w, s in zip(args.camera_folds, args.fold_splits)]
     metrics_path = ckpt_dir / "metrics.jsonl"
 
     start_epoch, step = 0, 0

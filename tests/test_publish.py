@@ -58,3 +58,11 @@ def test_published_frames_and_their_mota():
     assert [len(f["ids"]) for f in kept] == [1, 1, 0]                              # means 0.9, 0.5, 0.367
     everything = mod.publish_frames([frames], -np.inf)[0]
     assert all(np.array_equal(a["scores"], b["scores"]) for a, b in zip(everything, frames))
+
+
+def test_the_current_score_rule_ignores_the_history():
+    pub = TrackPublisher({0: 0.5}, rule="current")
+    assert [t.id for t in pub([track(1, 0, 0.9)])] == [1]
+    assert [t.id for t in pub([track(1, 0, 0.2)])] == []                          # mean 0.55, current 0.2
+    with pytest.raises(ValueError):
+        TrackPublisher({}, rule="median")

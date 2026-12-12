@@ -93,3 +93,29 @@ def test_committed_dev_split_partitions_train():
     assert set(dev) | set(core) == train and not set(dev) & set(core)
     assert not set(dev) & val
     assert 0.18 <= len(dev) / len(train) <= 0.22
+
+
+def test_folds_are_drive_disjoint_halves_and_deterministic():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("make_folds", Path(__file__).resolve().parent.parent / "scripts" /
+                                                  "make_folds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    ids, frame_drives, objects = synthetic(n_drives=40)
+    f0, f1, stats, chosen = mod.make_folds(ids, frame_drives, objects, seed=0, tolerance=0.05, restarts=30)
+    assert set(f0) | set(f1) == set(ids) and not set(f0) & set(f1)
+    assert not {frame_drives[int(i)] for i in f0} & {frame_drives[int(i)] for i in f1}    # no drive in both
+    assert 0.45 <= len(f0) / len(ids) <= 0.55
+    assert abs(shares(stats, chosen)["Cyclist"] - 0.5) < 0.15
+    assert mod.make_folds(ids, frame_drives, objects, seed=0, tolerance=0.05, restarts=30)[0] == f0
+
+
+@pytest.mark.parametrize("split", ["train_core", "train"])
+def test_committed_folds_partition_their_split(split):
+    if not (SPLITS_DIR / f"{split}_fold0.txt").exists():
+        pytest.skip(f"{split} folds not generated yet")
+    whole = set(read_split(split))
+    f0, f1 = set(read_split(f"{split}_fold0")), set(read_split(f"{split}_fold1"))
+    assert f0 | f1 == whole and not f0 & f1

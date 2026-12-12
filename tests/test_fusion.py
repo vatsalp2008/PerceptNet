@@ -473,3 +473,62 @@ def test_a_policy_chosen_on_dev_travels_with_its_head(tmp_path):
     assert build_perceptnet(lcfg, fcfg, None, ckpt, use_camera=False).tracker_input is None
     with pytest.raises(SystemExit):
         mod.main(["--checkpoint", str(ckpt), "--set", "Car=geometric"])    # a decision needs its reason
+
+
+def test_cross_fitting_never_gives_a_frame_the_camera_that_trained_on_it():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("train_fusion", Path(__file__).resolve().parent.parent / "scripts" /
+                                                  "train_fusion.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    folds, cams = [["000001", "000002"], ["000003"]], ["camera trained on fold 0", "camera trained on fold 1"]
+    route = mod.fold_cameras(folds, cams, ["000001", "000002", "000003"])
+    assert route == {"000001": cams[1], "000002": cams[1], "000003": cams[0]}
+    with pytest.raises(ValueError, match="neither fold"):
+        mod.fold_cameras(folds, cams, ["000001", "000004"])
+    with pytest.raises(ValueError, match="both folds"):
+        mod.fold_cameras([["000001"], ["000001"]], cams, ["000001"])
+
+
+def test_policy_selection_with_the_bootstrap_rule(tmp_path):
+    """With --mapping a preset needs a drive-level interval above zero: no gain, no preset."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from perceptnet.data.kitti_dataset import KITTIDataset
+
+    fixture = Path(__file__).parent / "fixtures" / "mini_kitti"
+    data = KITTIDataset(fixture, load_image=False)
+    frames = []
+    for i in range(len(data)):
+        s = data[i]
+        boxes, labels = s["boxes_3d"], s["labels"]
+        n = len(boxes)
+        first = torch.full((n, 3), 0.05)
+        first[torch.arange(n), labels] = 0.6
+        logits = torch.full((n, 3), -3.0)
+        logits[torch.arange(n), labels] = 3.0                               # the head agrees: no AP to gain
+        frames.append({"frame_id": s["frame_id"], "camera_used": True, "boxes": boxes, "labels": labels,
+                       "scores": first.max(1).values, "class_probs": first, "cls_logits": logits,
+                       "box_refine": torch.zeros(n, 7)})
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    torch.save({"scenario": "full", "classes": ("Car", "Pedestrian", "Cyclist"), "frames": frames}, cache / "full.pt")
+    mapping = tmp_path / "mapping"
+    mapping.mkdir()
+    n_ids = max(int(f["frame_id"]) for f in frames) + 1
+    (mapping / "train_mapping.txt").write_text("".join(f"2011_09_26 2011_09_26_drive_{i:04d}_sync {i:010d}\n"
+                                                       for i in range(n_ids)))
+    (mapping / "train_rand.txt").write_text(",".join(str(i + 1) for i in range(n_ids)))
+    spec = importlib.util.spec_from_file_location(
+        "select_fusion_policy", Path(__file__).resolve().parent.parent / "scripts" / "select_fusion_policy.py")
+    sel = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sel)
+    sel.main(["--cache", str(cache), "--data-root", str(fixture), "--mapping", str(mapping), "--resamples", "50"])
+    report = json.loads((cache / "policy.json").read_text())
+    assert report["bootstrap"]                                                # tested where a preset qualified
+    for c, b in report["bootstrap"].items():
+        assert b["ci_low"] <= 0 and report["chosen"][c] == "passthrough"

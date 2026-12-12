@@ -19,13 +19,20 @@ class TrackPublisher:
     object with ``id``, ``label`` and ``score``) by their running mean score.
 
     Args:
-        thresholds: per label (class index) the mean score a track needs; labels without one are
+        thresholds: per label (class index) the score a track needs; labels without one are
             always published.
         forget_after: frames a track id may go unreported before its running mean is dropped
             (longer than any track survives a miss: ``max_age`` plus coasting).
+        rule: ``"mean"`` compares the track's mean score so far (AB3DMOT's statistic, causal);
+            ``"current"`` its score in this frame.
     """
 
-    def __init__(self, thresholds: Dict[int, float], forget_after: int = 10):
+    RULES = ("mean", "current")
+
+    def __init__(self, thresholds: Dict[int, float], forget_after: int = 10, rule: str = "mean"):
+        if rule not in self.RULES:
+            raise ValueError(f"rule must be one of {self.RULES}, got {rule!r}")
+        self.rule = rule
         self.thresholds = {int(k): float(v) for k, v in thresholds.items()}
         self.forget_after = int(forget_after)
         self._sum: Dict[int, float] = {}
@@ -47,7 +54,8 @@ class TrackPublisher:
             self._count[tid] = self._count.get(tid, 0) + 1
             self._last[tid] = self.frame
             thr = self.thresholds.get(int(t.label))
-            if thr is None or self._sum[tid] / self._count[tid] >= thr:      # the evaluation's >=
+            stat = self._sum[tid] / self._count[tid] if self.rule == "mean" else float(t.score)
+            if thr is None or stat >= thr:                                   # the evaluation's >=
                 published.append(t)
         for tid in [i for i, f in self._last.items() if self.frame - f > self.forget_after]:
             del self._sum[tid], self._count[tid], self._last[tid]

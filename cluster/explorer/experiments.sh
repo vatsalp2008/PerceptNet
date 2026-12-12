@@ -31,12 +31,29 @@
 #       by scripts/evaluate.py --final, and logged
 #   fh  the final fusion head: h1's recipe on f3's model of the same seed and the YOLO v8m
 #       fine-tuned on the full train split, its last epoch (its best.pt was picked on val)
+#   cam_f <core|train>  A6: a YOLO v8m fine-tuned on each fold of train_core (or train), as the
+#       others (100 epochs, last epoch, Ultralytics watching dev); scripts/make_folds.py makes the folds
+#   x1  A6: h1p3 with cross-fitted camera features (each training frame from the other fold's camera),
+#       the train_core YOLO for validation and test; run A6-fh-x1p3-core-s<seed>
+#   fx  A6's final head: x1's recipe on f3's model, train's fold cameras, the full-train YOLO at test;
+#       run F2-fh-x1-train-s<seed>
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise), A3 for the fusion heads (model fh), F1 for
 # the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, f3 or fh}; shift
+ARM=${1:?arm: prep, rings, cam_f, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, f3, fh or fx}; shift
+
+if [ "$ARM" = cam_f ]; then
+  WHICH=${1:?cam_f needs core or train}; shift
+  SPLIT=$([ "$WHICH" = core ] && echo train_core || echo train)
+  TAG=$([ "$WHICH" = core ] && echo _core || echo "")
+  for k in 0 1; do
+    TRAIN_SPLIT=${SPLIT}_fold$k VAL_SPLIT=dev NAME=kitti_yolov8m${TAG}_f$k \
+        sbatch -J "pn_cam${TAG}_f$k" "$@" cluster/explorer/train_camera.sbatch
+  done
+  exit 0
+fi
 
 if [ "$ARM" = prep ]; then
   # GT databases (train_core v1 for p0; train_core v2 and full-train v2 for p1 / b2 / final models)
@@ -63,10 +80,24 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
-if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ]; then
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] || [ "$ARM" = x1 ] || [ "$ARM" = fx ]; then
   R=${RUNS:-/scratch/$USER/perceptnet_runs}
   RUN=A3-fh-$ARM-core-s$SEED
+  FOLDS=""
   [ "$ARM" = h1p3 ] && LIDAR_RUN=B3-pp-p3-core-s$SEED
+  if [ "$ARM" = x1 ]; then
+    LIDAR_RUN=B3-pp-p3-core-s$SEED
+    RUN=A6-fh-x1p3-core-s$SEED
+    FOLDS="--camera-folds $R/camera/kitti_yolov8m_core_f0/weights/last.pt $R/camera/kitti_yolov8m_core_f1/weights/last.pt"
+    FOLDS+=" --fold-splits train_core_fold0 train_core_fold1"
+  fi
+  if [ "$ARM" = fx ]; then
+    LIDAR_RUN=F1-pp-f3-train-s$SEED
+    CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m/weights/last.pt}
+    RUN=F2-fh-x1-train-s$SEED
+    FOLDS="--camera-folds $R/camera/kitti_yolov8m_f0/weights/last.pt $R/camera/kitti_yolov8m_f1/weights/last.pt"
+    FOLDS+=" --fold-splits train_fold0 train_fold1"
+  fi
   if [ "$ARM" = fh ]; then
     LIDAR_RUN=F1-pp-f3-train-s$SEED
     CAMERA_WEIGHTS=${CAMERA_WEIGHTS:-$R/camera/kitti_yolov8m/weights/last.pt}
@@ -77,6 +108,7 @@ if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ]; t
   export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
   # configs/fusion.yaml is H1's recipe (v1.2's head); H0 is v1.0.0's
   [ "$ARM" = h0 ] && EXTRA+=" --set train.point_dropout_prob=0 targets.jitter_min_points=0"
+  [ -n "$FOLDS" ] && EXTRA+=" $FOLDS"
   echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"
   exec bash cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -J "pn_fus_${ARM}s${SEED}" "$@"
 fi

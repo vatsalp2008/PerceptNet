@@ -21,6 +21,11 @@ runs on zero-filled features (``no_camera: head``). It keeps that only if it is 
 LiDAR-only (mAP) in the camera-dropout scenarios; otherwise ``no_camera: lidar``. The chosen
 combination is scored again in every scenario. A YAML snippet for configs/fusion.yaml and a
 JSON report are written.
+
+With ``--mapping`` (the devkit's drive mapping) a class's chosen preset must also beat LiDAR-only on
+full sensors with a paired drive-level bootstrap interval above zero (seed means,
+``perceptnet/evaluation/bootstrap.py``), or the class passes through. v1.2's cyclist re-scoring was
++6.05 on dev's two-seed means and −6.16 on val (ADR-001); A6 and later selections use the interval.
 """
 
 from __future__ import annotations
@@ -61,14 +66,29 @@ class Decoder:
         return PerceptNet.decode_refined(self, props, fused, camera_used=rec["camera_used"])
 
 
-def evaluate(frames, decode, data, classes, gt) -> dict:
-    """Moderate 3D AP R40 per class (and mAP) of the decoded detections."""
+def annotations(frames, decode, data, classes) -> list:
+    """The decoded detections per frame, in the evaluator's format."""
     dt = []
     for rec in frames:
         out = decode(rec)
         fid = rec["frame_id"]
         dt.append(detections_to_anno(out["boxes"], out["scores"], out["labels"], data.get_calib(fid),
                                      data.get_image_shape(fid), classes))
+    return dt
+
+
+def bootstrap_gain(seeds_frames, decode, data, classes, gt, groups, cls, resamples=1000) -> dict:
+    """Paired drive-level bootstrap of (``decode`` − LiDAR-only) Moderate 3D AP for ``cls``, seed means."""
+    from perceptnet.evaluation.bootstrap import frame_statistics, paired_bootstrap
+
+    lid = [frame_statistics(gt, annotations(f, lidar_only, data, classes), cls) for f in seeds_frames]
+    fus = [frame_statistics(gt, annotations(f, decode, data, classes), cls) for f in seeds_frames]
+    return paired_bootstrap(lid, fus, groups, n=resamples)
+
+
+def evaluate(frames, decode, data, classes, gt) -> dict:
+    """Moderate 3D AP R40 per class (and mAP) of the decoded detections."""
+    dt = annotations(frames, decode, data, classes)
     # official 41-point sampling under-reports small sets; evaluate.py switches the same way
     res = kitti_eval(gt, dt, classes=classes, metrics=("3d",), interpolation="exact" if len(gt) < 100 else "official")
     aps = {c: float(res["3d"][c]["moderate"]["R40"]) for c in classes}
@@ -89,6 +109,10 @@ def main(argv=None):
     p.add_argument("--cache", required=True, nargs="+",
                    help="directories of <scenario>.pt from cache_fusion_outputs.py, one per seed")
     p.add_argument("--data-root", required=True)
+    p.add_argument("--mapping", default=None,
+                   help="devkit mapping dir: a preset must also beat LiDAR-only with a drive-level bootstrap "
+                        "interval above zero")
+    p.add_argument("--resamples", type=int, default=1000)
     p.add_argument("--out", default=None,
                    help="report JSON (default: <cache>/policy.json; with several seeds, next to the first)")
     args = p.parse_args(argv)
@@ -129,6 +153,19 @@ def main(argv=None):
         best = max(ok, key=lambda n: report["scenarios"]["full"][n][c]) if ok else "passthrough"
         if best != "passthrough" and report["scenarios"]["full"][best][c] < report["scenarios"]["full"]["lidar_only"][c]:
             best = "passthrough"                       # no better than LiDAR-only even with the camera
+        if best != "passthrough" and args.mapping:     # the gain must hold up over drives, not only on average
+            from perceptnet.data.drive_split import load_frame_drives
+            from perceptnet.data.kitti_dataset import frame_number
+
+            drives = load_frame_drives(args.mapping)
+            policy_c = parse_class_policy({k: PRESETS[best] for k in classes}, list(classes))
+            boot = bootstrap_gain([caches["full"]["frames"] for caches in seeds], Decoder(policy_c, "head"), data,
+                                  classes, gt, [drives[frame_number(f)] for f in ids], c, args.resamples)
+            report.setdefault("bootstrap", {})[c] = {"preset": best, **boot}
+            print(f"{c}: {best} - LiDAR-only {boot['diff']:+.2f} [{boot['ci_low']:+.2f}, {boot['ci_high']:+.2f}]",
+                  flush=True)
+            if boot["ci_low"] <= 0:
+                best = "passthrough"
         chosen[c] = best
     policy_cfg = {c: (dict(PRESETS[n]) if isinstance(PRESETS[n], dict) else PRESETS[n]) for c, n in chosen.items()}
     policy = parse_class_policy(policy_cfg, list(classes))

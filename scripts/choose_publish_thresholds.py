@@ -11,10 +11,12 @@ sequences (never val, ADR-009) with the profile's settings and takes AB3DMOT's b
 threshold there. Each class's source is the detection cache (``scripts/track.py --det-cache``)
 matching what its tracker is fed (``tracker_input``).
 
-It also scores the node's way of applying the thresholds
-(:class:`perceptnet.tracking.publish.TrackPublisher`: a track's mean over the frames so far, not
-over the whole track) at no further threshold, next to AB3DMOT's post-hoc MOTA. The YAML for the
-profile's ``publish`` map in configs/tracking.yaml is printed; the report goes to ``--out``.
+A live node cannot apply that threshold as the evaluation does (over the whole track, afterwards),
+so the script also scores live publishing (:class:`perceptnet.tracking.publish.TrackPublisher`) at
+no further threshold: with AB3DMOT's threshold on the track's mean so far, and over a sweep of
+thresholds for both of the publisher's rules (mean so far, current score). The best live rule and
+threshold per class are the ones to ship; the YAML for the profile's ``publish`` map in
+configs/tracking.yaml is printed, the report goes to ``--out``.
 """
 
 from __future__ import annotations
@@ -38,13 +40,16 @@ from perceptnet.tracking.tracker import load_tracking_profile  # noqa: E402
 from tune_tracker import CLASSES, load_track_module, run_tracks  # noqa: E402
 
 
-def publish_frames(trk_seqs: list, threshold: float) -> list:
+GRID = tuple(round(x, 3) for x in np.arange(0.05, 0.951, 0.05))
+
+
+def publish_frames(trk_seqs: list, threshold: float, rule: str = "mean") -> list:
     """The tracker output a live node would publish: per sequence a fresh
-    :class:`TrackPublisher`, each frame's rows kept only while the track's mean so far reaches
-    ``threshold``."""
+    :class:`TrackPublisher`, each frame's rows kept only while the track's statistic (``rule``)
+    reaches ``threshold``."""
     out = []
     for frames in trk_seqs:
-        pub = TrackPublisher({0: threshold})
+        pub = TrackPublisher({0: threshold}, rule=rule)
         kept_seq = []
         for fr in frames:
             rows = [SimpleNamespace(id=int(i), label=0, score=float(s), k=k)
@@ -90,14 +95,23 @@ def main(argv=None):
         pooled = eval_kitti_mot(gts, trk, cls.lower())
         thr = float(pooled["best_threshold"])
         live = mota_as_published(gts, publish_frames(trk, thr), cls.lower())
-        report["classes"][cls] = {"threshold": thr, "mota_post_hoc": pooled["MOTA"], "mota_published": live}
-        print(f"{cls}: threshold {thr:.4f}; MOTA {100 * pooled['MOTA']:.2f} with AB3DMOT's threshold afterwards, "
-              f"{100 * live:.2f} as a live node publishes", flush=True)
+        everything = mota_as_published(gts, trk, cls.lower())
+        sweep = {rule: {str(t): mota_as_published(gts, publish_frames(trk, t, rule), cls.lower()) for t in GRID}
+                 for rule in TrackPublisher.RULES}
+        rule, best = max(((r, float(t)) for r in sweep for t in sweep[r]), key=lambda rt: sweep[rt[0]][str(rt[1])])
+        report["classes"][cls] = {
+            "post_hoc": {"threshold": thr, "mota": pooled["MOTA"]},
+            "live_with_post_hoc_threshold": live, "live_unfiltered": everything,
+            "live_best": {"rule": rule, "threshold": best, "mota": sweep[rule][str(best)]}, "sweep": sweep}
+        print(f"{cls}: MOTA {100 * pooled['MOTA']:.2f} with AB3DMOT's threshold afterwards ({thr:.3f}); live: "
+              f"{100 * live:.2f} with that threshold on the mean, {100 * everything:.2f} unfiltered, "
+              f"best {100 * sweep[rule][str(best)]:.2f} ({rule} >= {best})", flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"wrote {out}\n\n    publish: {{" + ", ".join(f"{c}: {r['threshold']:.4f}"
-                                                         for c, r in report["classes"].items()) + "}")
+    print(f"wrote {out}\n\n    publish: {{" + ", ".join(
+        f"{c}: {{rule: {r['live_best']['rule']}, threshold: {r['live_best']['threshold']}}}"
+        for c, r in report["classes"].items()) + "}")
 
 
 if __name__ == "__main__":
