@@ -467,3 +467,42 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
 - **The ROS node runs the `tuned` tracker profile** that A4 accepted (it ran the spec's settings
   for every class until now). Its confidence threshold (0.5) is the node's own: detections are
   scored for tracking at 0.1 in `scripts/track.py`.
+
+## A6 — cross-fitted camera features for the fusion head (written 2026-12-11, before any run)
+- **Hypothesis.** The fusion head learns how far to trust camera features from images the camera
+  model memorized during its own fine-tune (YOLOv8m, last of 100 epochs), so in training the
+  features are cleaner than on new drives and the head over-trusts the camera. Training the head on
+  features from a camera model that never saw the image (cross-fitting) should make the image help
+  on new drives. Hint, not evidence: v1.0.0's camera (epoch 60) added Car +6.0 and Pedestrian +5.9
+  on val; v1.2's (epoch 100) added nothing on dev and cost cyclists 7.7 on val.
+- **B0, a check before training.** The train_core YOLO's (`kitti_yolov8m_core/last.pt`) 2D AP
+  (Moderate, R40) on its own training frames (train_core) and on dev.
+  - Stop rule: if train_core exceeds dev by less than 2 points on every class, the memorization
+    gap is too small to matter; A6 stops there.
+  - Also reported: the drive-level bootstrap interval of fusion − LiDAR-only Cyclist AP on dev for
+    the H1p3 heads (plain geometric scoring), i.e. how firm dev's +6 was.
+- **Arms** (P3 LiDAR `B3-pp-p3-core-s{0,1}`, H1's head recipe, seeds 0 and 1, last epoch):
+  - H1 (exists): `A3-fh-h1p3-core-s{0,1}`, the train_core YOLO's features in training.
+  - X1: `A6-fh-x1p3-core-s{0,1}`. train_core is split into two drive-disjoint folds balanced on
+    Moderate pedestrians and cyclists (`scripts/make_folds.py`, seed 0). A YOLOv8m is fine-tuned on
+    each fold as the train_core one was (100 epochs, last epoch, Ultralytics watching dev). A
+    training frame gets its ROI features from the other fold's camera. Validation and test use the
+    train_core YOLO, as for H1.
+- **Rule.** Adopt X1 if, with plain geometric scoring for every class, on two-seed dev means:
+  - fusion mAP ≥ H1's + 0.5, with the paired drive-level bootstrap interval of the difference
+    excluding zero;
+  - no class below H1 by more than ADR-009's thresholds (Car 0.5, Pedestrian 1.0, Cyclist 1.5).
+
+  (`scripts/compare_arms.py --min-gain mAP=0.5`.) Each arm's camera contribution per class
+  (image on against image zeroed) is reported either way.
+- **If X1 is adopted:**
+  - its per-class policy is chosen on dev, where a class takes a non-passthrough preset only if the
+    bootstrap interval of (preset − LiDAR-only) also excludes zero;
+  - pedestrians' tracker input is re-checked on the tuning sequences: the head's plain scores stay
+    if their pooled MOTA is ≥ 0.5 higher and the fixed-source held-out diagnostic agrees;
+  - the final head `F2-fh-x1-train-s0` trains on train with two fold cameras on train's folds and
+    the shipped camera (v1.2.0's) at test time;
+  - val is scored once (AP, loose IoU, robustness, devkit, tracking);
+  - shipping rule, the owner's v1.2 principle: any class whose fusion AP on val trails LiDAR-only
+    by more than 0.5 passes through in the shipped head, recorded as val-informed.
+- **If not:** recorded here and in ADR-001; nothing ships from A6.
