@@ -5,6 +5,12 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+## [1.2.1] — 2026-12-12
+
+Code only: the weights are v1.2.0's, and `make weights` fetches the same files. The pipeline is
+0.8 ms faster (5.05 ms), the ROS node tracks as tracking was evaluated, and experiment A6
+(cross-fitted camera features for the fusion head) is recorded: not adopted.
+
 ### Added
 
 - **Cross-fitted camera features for the fusion head** (experiment A6,

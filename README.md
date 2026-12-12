@@ -21,9 +21,10 @@ renders the whole drive.*
 
 > ### Status
 >
-> v1.2.0, trained and evaluated on KITTI (December 2026). Every number below is measured:
-> detection on the 3,769-frame val split, tracking on the 11 KITTI tracking val sequences that
-> AB3DMOT uses, a zero-shot test on nuScenes-mini, and the ROS 2 node replaying a recorded drive.
+> v1.2.1, with v1.2.0's models, trained and evaluated on KITTI (December 2026). Every number
+> below is measured: detection on the 3,769-frame val split, tracking on the 11 KITTI tracking
+> val sequences that AB3DMOT uses, a zero-shot test on nuScenes-mini, and the ROS 2 node
+> replaying a recorded drive.
 > Recipes were chosen on `dev`, a held-out fifth of the training drives, and each final model was
 > scored once on val ([ADR-009](docs/ADR-009-experiment-protocol.md)). The JSON behind each table
 > is in [`results/`](results/), and [`results/RESULTS.md`](results/RESULTS.md) has every table
