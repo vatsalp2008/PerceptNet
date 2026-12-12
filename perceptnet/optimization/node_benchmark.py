@@ -57,12 +57,13 @@ def drive_messages(seq, frame: int, stamp_ns: int):
 
 
 def run_node_benchmark(model, seq, modality: str = "fusion", passes: int = 3, warmup: int = 20,
-                       draw_debug: bool = True, conf: float = 0.5, sync_scans: int = 20,
+                       draw_debug: bool = True, conf: float = 0.1, sync_scans: int = 20,
                        max_frames: int = 0, engines=(), gpu_fov_crop: bool = True, tracker_backend=None,
-                       tracker_configs=None) -> dict:
+                       tracker_configs=None, publisher_factory=None) -> dict:
     """Per-stage latency of the node's work on ``seq`` (:class:`KittiTrackingSequence` with
     ``fov_only=False``). ``tracker_configs``: per class, as the node's tracking profile (None: the
-    spec's). Returns percentiles per stage, per node log group and in total."""
+    spec's); ``publisher_factory``: makes the node's track publisher, fresh for every pass. Returns
+    percentiles per stage, per node log group and in total."""
     frames = [f for f in seq.frames if seq.has_points(f)]
     if max_frames:
         frames = frames[:max_frames]
@@ -73,7 +74,8 @@ def run_node_benchmark(model, seq, modality: str = "fusion", passes: int = 3, wa
     def processor():
         proc = ScanProcessor(model, seq.calib, modality, conf=conf, images=StampBuffer(max_skew_ns=50_000_000),
                              ego=EgoMotion() if seq.poses is not None else None, sync_wait_s=0.0,
-                             draw_debug=draw_debug, tracker_backend=tracker_backend, tracker_configs=tracker_configs)
+                             draw_debug=draw_debug, tracker_backend=tracker_backend, tracker_configs=tracker_configs,
+                             publisher=publisher_factory() if publisher_factory else None)
         proc.gpu_fov_crop = gpu_fov_crop
         return proc
 

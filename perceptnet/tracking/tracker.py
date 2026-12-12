@@ -92,6 +92,23 @@ def load_tracking_profile(path, profile: str, classes: Sequence[str]) -> Dict[st
     return {c: TrackerConfig.from_dict({**base, **((prof.get("classes") or {}).get(c) or {})}) for c in classes}
 
 
+def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[str, float]:
+    """``{class: threshold}`` from ``profile``'s ``publish`` map in a ``configs/tracking.yaml``-style
+    file: the running mean score a track needs before a live node publishes it
+    (:class:`perceptnet.tracking.publish.TrackPublisher`). Classes it leaves out, or a profile
+    without the map, publish every reported track."""
+    import yaml
+
+    profiles = yaml.safe_load(Path(path).read_text())["profiles"]
+    if profile not in profiles:
+        raise KeyError(f"no tracking profile {profile!r} in {path} (have {sorted(profiles)})")
+    publish = (profiles[profile] or {}).get("publish") or {}
+    unknown = set(publish) - set(classes)
+    if unknown:
+        raise KeyError(f"publish thresholds for unknown classes {sorted(unknown)}")
+    return {c: float(v) for c, v in publish.items()}
+
+
 @dataclass
 class TrackState:
     """A snapshot of one tracked object, returned to the caller each frame."""

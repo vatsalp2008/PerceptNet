@@ -35,6 +35,19 @@ NODE_GROUPS = {"input": ("decode", "pair", "image_decode", "fov_crop", "upload")
                "tracking + objects": ("d2h", "tracking", "objects", "publish"), "debug image": ("debug",)}
 
 
+def make_publisher(tracking_config, profile: str, tracker_configs: Optional[dict] = None):
+    """The node's :class:`~perceptnet.tracking.publish.TrackPublisher` for a ``configs/tracking.yaml``
+    profile, or None when the profile has no ``publish`` thresholds."""
+    from perceptnet.tracking.publish import TrackPublisher
+    from perceptnet.tracking.tracker import load_publish_thresholds
+
+    thresholds = load_publish_thresholds(tracking_config, profile, CLASS_NAMES)
+    if not thresholds:
+        return None
+    longest = max((c.max_age + c.coast_frames for c in (tracker_configs or {}).values()), default=3)
+    return TrackPublisher({CLASS_NAMES.index(c): v for c, v in thresholds.items()}, forget_after=longest + 1)
+
+
 def stamp_ns(stamp) -> int:
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
@@ -66,7 +79,7 @@ class ScanProcessor:
         calib: :class:`~perceptnet.data.calibration.Calibration`, or None (no camera fusion,
             no camera-view crop, no debug image).
         modality: ``fusion``, ``lidar_only`` or ``camera_only``.
-        conf: score a detection needs to reach the tracker.
+        conf: score a detection needs to reach the tracker (0.1, as ``scripts/track.py`` scores tracking).
         images: :class:`StampBuffer` of camera image messages (the node fills it), or None.
         ego: :class:`EgoMotion` fed with odometry, or None (no ego-motion compensation).
         sync_wait_s: how long a scan waits for its image or pose when it arrives first.
@@ -76,18 +89,21 @@ class ScanProcessor:
         tracker_configs: per class name a :class:`~perceptnet.tracking.tracker.TrackerConfig`
             (a ``configs/tracking.yaml`` profile, :func:`load_tracking_profile`); None: the spec's
             tracker with ``track_iou_threshold`` and ``max_track_age`` for every class.
+        publisher: a :class:`~perceptnet.tracking.publish.TrackPublisher`: only tracks whose mean
+            score so far reaches their class's threshold are returned (None: every reported track).
 
     Each class's tracker takes what the model's tracker input says
     (:meth:`PerceptNet.tracker_detections`): the detections, or the fusion head's plain
     re-scoring of the same frame.
     """
 
-    def __init__(self, model, calib=None, modality: str = "fusion", conf: float = 0.5,
+    def __init__(self, model, calib=None, modality: str = "fusion", conf: float = 0.1,
                  track_iou_threshold: float = 0.1, max_track_age: int = 3,
                  images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
                  sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None,
-                 tracker_configs: Optional[dict] = None):
+                 tracker_configs: Optional[dict] = None, publisher=None):
         self.model, self.calib, self.conf = model, calib, float(conf)
+        self.publisher = publisher
         self.use_fusion = modality == "fusion" and model.fusion is not None
         self.camera_only = modality == "camera_only"
         self.images, self.ego, self.sync_wait_s = images, ego, float(sync_wait_s)
@@ -223,6 +239,8 @@ class ScanProcessor:
         for k, tracker in enumerate(self.trackers):         # a car track never takes a pedestrian
             m = labels == k
             tracks += tracker.update(boxes[m], scores[m], labels[m], ego_transform=ego_T)
+        if self.publisher is not None:
+            tracks = self.publisher(tracks)
         t = _lap(st, "tracking", t)
         dicts = tracks_to_dicts(tracks)
         _lap(st, "objects", t)

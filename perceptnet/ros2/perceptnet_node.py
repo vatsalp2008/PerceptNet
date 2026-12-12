@@ -59,7 +59,7 @@ from perceptnet.data.calibration import Calibration
 from perceptnet.models.builder import build_perceptnet
 from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
                                          pose_to_matrix, uint8_payload, xyzi_to_pointcloud2_fields)
-from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, stamp_ns
+from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, make_publisher, stamp_ns
 from perceptnet.tracking.tracker import load_tracking_profile
 from perceptnet.utils import get_device, limit_cpu_threads
 
@@ -78,10 +78,11 @@ class PerceptNetNode(Node):
         super().__init__("perceptnet_node")
         # --- parameters (configs/ros2.yaml) ---
         defaults = {
-            "confidence_threshold": 0.5, "track_iou_threshold": 0.1, "max_track_age": 3,
+            "confidence_threshold": 0.1, "track_iou_threshold": 0.1, "max_track_age": 3,
             "tracker_backend": "",                          # reference / batched (same tracks); "" = default
             "tracking_profile": "tuned",                    # per-class settings (configs/tracking.yaml); "" = the
             "tracking_config": "configs/tracking.yaml",     # spec's, with track_iou_threshold / max_track_age
+            "publish_thresholds": True,                     # publish tracks by the profile's publish map
             "modality": "fusion", "use_tensorrt": False,
             "lidar_config": "configs/kitti_pointpillars.yaml", "fusion_config": "configs/fusion.yaml",
             "lidar_checkpoint": "", "fusion_checkpoint": "", "camera_weights": "", "calib_file": "",
@@ -135,13 +136,15 @@ class PerceptNetNode(Node):
         profile = str(P("tracking_profile"))
         tracker_configs = (load_tracking_profile(_resolve(P("tracking_config")), profile, CLASS_NAMES)
                            if profile else None)
+        publisher = (make_publisher(_resolve(P("tracking_config")), profile, tracker_configs)
+                     if profile and P("publish_thresholds") else None)
         # decoding, pairing, detection, tracking and drawing (ROS-free, perceptnet/ros2/pipeline.py)
         self.processor = ScanProcessor(self.model, self.calib, self.modality, conf=self.conf,
                                        track_iou_threshold=float(P("track_iou_threshold")),
                                        max_track_age=int(P("max_track_age")), images=self.images, ego=self.ego,
                                        tracker_backend=str(P("tracker_backend")) or None,
                                        sync_wait_s=self.sync_wait_s, draw_debug=self.publish_debug,
-                                       device=self.device, tracker_configs=tracker_configs)
+                                       device=self.device, tracker_configs=tracker_configs, publisher=publisher)
         self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
         self._stage_ms = []                            # per scan: input, model, tracking + objects, debug image
         self._skew_ms = []                             # per scan: nearest image's stamp - scan stamp (nan: none)

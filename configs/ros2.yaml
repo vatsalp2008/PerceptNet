@@ -2,11 +2,12 @@
 # Paths are relative to the repository root.
 /perceptnet_node:
   ros__parameters:
-    confidence_threshold: 0.5      # published detections
+    confidence_threshold: 0.1      # detections that reach the tracker (as scripts/track.py scores tracking)
     track_iou_threshold: 0.1       # AB3DMOT association gate (3D IoU) } without a tracking_profile
     max_track_age: 3               #                                   }
     tracking_profile: "tuned"      # per-class tracker settings from tracking_config ("" = the spec's, above)
     tracking_config: "configs/tracking.yaml"
+    publish_thresholds: true       # publish a track once its mean score reaches the profile's per-class threshold
     use_tensorrt: false            # CUDA + TensorRT: run the engines below (else PyTorch)
     lidar_engine: ""               # e.g. <engine dir>/pointpillars_fp16.trt   (scripts/benchmark.py builds both)
     camera_engine: ""              # e.g. <engine dir>/yolo_neck_fp16.trt

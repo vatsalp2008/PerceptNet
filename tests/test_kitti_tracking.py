@@ -276,3 +276,31 @@ def test_tracker_inputs_take_the_better_detections_only_when_held_out_agrees(tmp
     load("compare_tracker_inputs").main(["--root", str(tmp_path), "--sources", *sources, "--seqs", "0",
                                          "--classes", "Car", "--out", str(out)])
     assert json.loads(out.read_text())["classes"]["Car"]["chosen"] == "today"
+
+
+def test_node_tracking_check_scores_the_nodes_tracks(tmp_path):
+    import importlib.util
+
+    import torch
+
+    from perceptnet.evaluation.kitti_mot import eval_kitti_mot
+    from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig
+    from perceptnet.models.perceptnet import PerceptNet
+    from perceptnet.tracking.tracker import load_tracking_profile
+
+    make_sequence(tmp_path, n_frames=4)
+    repo = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("node_tracking_check", repo / "scripts" / "node_tracking_check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    torch.manual_seed(0)
+    cfg = PointPillarsConfig(pc_range=(0.0, -12.8, -3.0, 32.0, 12.8, 1.0), backbone_layer_nums=(1, 1, 1),
+                             max_points_per_pillar=8, max_pillars=2000)
+    net = PerceptNet(PointPillars(cfg).eval(), score_threshold=0.0, max_detections=10)     # untrained, LiDAR only
+    seq = KittiTrackingSequence(tmp_path, "0", fov_only=False)
+    configs = load_tracking_profile(repo / "configs" / "tracking.yaml", "tuned", ("Car", "Pedestrian", "Cyclist"))
+    with torch.no_grad():
+        frames = mod.node_tracks(net, seq, configs, conf=0.0)
+    assert len(frames) == len(seq) and set(frames[0]) == {"ids", "types", "boxes", "bbox", "scores"}
+    gts = [[seq.annotations(f) for f in seq.frames]]
+    assert "MOTA" in eval_kitti_mot(gts, [frames], "car")                        # the evaluator takes them

@@ -389,15 +389,17 @@ def node_mode(args) -> dict:
         model.camera.use_tensorrt(args.camera_engine)
         engines.append(args.camera_engine)
     seq = KittiTrackingSequence(args.tracking_root, args.seq, fov_only=False)
-    from perceptnet.ros2.pipeline import CLASS_NAMES
+    from perceptnet.ros2.pipeline import CLASS_NAMES, make_publisher
     from perceptnet.tracking.tracker import load_tracking_profile
 
     tracker_configs = (load_tracking_profile(args.tracking_config, args.tracking_profile, CLASS_NAMES)
                        if args.tracking_profile else None)
+    publisher_factory = ((lambda: make_publisher(args.tracking_config, args.tracking_profile, tracker_configs))
+                         if args.tracking_profile else None)
     result = run_node_benchmark(model, seq, modality, passes=args.passes, warmup=args.node_warmup,
                                 draw_debug=not args.no_debug_image, max_frames=args.max_frames, engines=engines,
                                 gpu_fov_crop=not args.cpu_fov_crop, tracker_backend=args.tracker_backend,
-                                tracker_configs=tracker_configs)
+                                tracker_configs=tracker_configs, publisher_factory=publisher_factory)
     result.update({"tracking_profile": args.tracking_profile or "spec","lidar_checkpoint": args.lidar_checkpoint and Path(args.lidar_checkpoint).name,
                    "fusion_checkpoint": args.fusion_checkpoint and Path(args.fusion_checkpoint).name,
                    "lidar_engine": args.lidar_engine and Path(args.lidar_engine).name,

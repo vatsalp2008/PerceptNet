@@ -108,3 +108,14 @@ def test_trackers_take_the_models_tracker_input_with_their_class_settings(frame)
     assert [t.config for t in proc.trackers] == [configs[c] for c in CLASS_NAMES]
     tracks = proc.process_scan(scan_msg(pts, 1_000_000_000)).tracks
     assert seen and [t["label"] for t in tracks] == [1]          # the score -1 row never reaches a tracker
+
+
+def test_the_publisher_decides_which_tracks_leave_the_node(frame):
+    from perceptnet.tracking.publish import TrackPublisher
+
+    pts, _, _ = frame
+    everything = ScanProcessor(model(), modality="lidar_only", conf=0.0, draw_debug=False)
+    nothing = ScanProcessor(model(), modality="lidar_only", conf=0.0, draw_debug=False,
+                            publisher=TrackPublisher({0: 2.0, 1: 2.0, 2: 2.0}))      # no score reaches 2
+    assert everything.process_scan(scan_msg(pts, 1_000_000_000)).tracks
+    assert nothing.process_scan(scan_msg(pts, 1_000_000_000)).tracks == []
