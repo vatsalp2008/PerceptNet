@@ -523,3 +523,40 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
   - Dev's +6.05 on cyclists, which chose v1.2's policy, was never distinguishable from zero, and
     the image added nothing measurable on dev. With 24 drives the intervals span about ±3–4 AP, so
     A6's rule (interval of the mAP gain above zero) needs a large effect to pass.
+- **B1 outcome (2026-12-12): X1 is not adopted; nothing ships from A6.**
+  - Fold cameras: `kitti_yolov8m_core_f{0,1}` (YOLOv8m, 100 epochs, last epoch) on
+    `train_core_fold{0,1}` (1484 / 1488 frames, 50 / 22 drives). X1's heads trained with each frame's
+    features from the other fold's camera, as logged by `train_fusion.py`.
+  - The rule, X1 against H1, fusion with plain geometric scoring, two seeds, 24 dev drives, 1000
+    paired resamples (`outputs/eval/a6_rule_x1_vs_h1.json`):
+
+    | | H1 | X1 | X1 − H1 | 95% interval | threshold |
+    |---|---|---|---|---|---|
+    | Car | 71.64 | 70.48 | −1.16 | [−2.88, +0.55] | 0.5 |
+    | Pedestrian | 51.87 | 56.35 | +4.48 | [+1.61, +5.55] | 1.0 |
+    | Cyclist | 80.76 | 73.85 | −6.91 | [−11.54, +1.93] | 1.5 |
+    | mAP | 68.09 | 66.89 | −1.20 | [−3.76, +2.46] | 0.5 |
+
+    The mAP gain is −1.20 (needed ≥ +0.5 with the interval above zero), and Car and Cyclist both
+    fall past their thresholds: X1 fails on all three counts.
+  - X1's image contribution (image on against zeroed; `a6_x1p3_camera_contribution.json`) and
+    fusion against LiDAR-only (`a6_x1p3_fusion_vs_lidar.json`):
+
+    | | Image on − zeroed | 95% interval | Fusion − LiDAR-only | 95% interval |
+    |---|---|---|---|---|
+    | Car | −2.02 | [−4.66, −0.39] | −2.18 | [−5.03, −0.60] |
+    | Pedestrian | +4.60 | [+2.76, +7.27] | +3.31 | [+0.50, +7.78] |
+    | Cyclist | −4.85 | [−8.09, +0.64] | −0.86 | [−3.17, +2.63] |
+    | mAP | −0.76 | [−1.65, +1.30] | +0.09 | [−1.09, +1.35] |
+
+  - Per seed (fusion, Moderate 3D AP R40, Car / Pedestrian / Cyclist): H1 72.67 / 50.28 / 78.86 and
+    70.60 / 53.46 / 82.65; X1 70.93 / 55.31 / 66.39 and 70.03 / 57.38 / 81.30.
+  - **Reading.** Cross-fitting changed what the head takes from the image, but not into a net gain.
+    For pedestrians the image now helps in both seeds (+6.3 and +2.9 image on against zeroed),
+    the first class on dev whose image contribution is clear of zero: consistent with the
+    hypothesis that the head had learned to distrust what the memorized camera showed it. For cars
+    it costs about 2 AP, and cyclists swing by 15 AP between seeds (66.4 against 81.3), so on 24
+    drives with about 110 Moderate cyclists the cyclist result is noise in either direction.
+  - **Not tested here, and not to be read as found:** a head that uses the cross-fitted image for
+    pedestrians only. Dev suggested it, so dev cannot confirm it; it would need its own
+    pre-registration and evidence from data that did not suggest it.

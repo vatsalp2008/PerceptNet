@@ -124,3 +124,22 @@ detections exactly and lets no other proposal be relabelled into it.
 - The lesson for the protocol: dev's cyclist gain came from few drives with cyclists, and the
   policy was chosen on two-seed means without the drive-level bootstrap the training arms used.
   A per-class choice on a small split needs the interval too.
+
+## Update: cross-fitted camera features (plan A6, December 2026)
+One explanation for v1.2's head adding nothing: it learns how far to trust camera features from
+images the camera model memorized in its own fine-tune (the train_core YOLO scores 99.1–99.9 2D AP
+on its training frames against 67.7–90.2 on dev). A6 trained the head on cross-fitted features
+instead: train_core split into two drive-disjoint folds, a YOLOv8m fine-tuned on each, and every
+training frame's ROI features taken from the camera that never saw it
+(`scripts/make_folds.py`, `train_fusion.py --camera-folds`).
+
+- **Not adopted** (`experiments/hypotheses.md`, A6). On dev, with plain geometric scoring, fusion
+  mAP was 1.20 below the head trained the usual way, with a 95% interval of [−3.76, +2.46].
+- **What changed:** pedestrians gained from the image in both seeds (+4.60 image on against
+  zeroed, interval [+2.76, +7.27]), the first class whose image contribution on dev is clear of
+  zero. Cars lost about 2 AP, and cyclists moved 15 AP between seeds.
+- Shipping stays as in v1.2: every class passes through. A pedestrian-only use of cross-fitted
+  features is a hypothesis dev raised, not one it tested.
+- `select_fusion_policy.py` now applies v1.2's lesson: a class takes a non-passthrough preset
+  only if the drive-level bootstrap interval of (preset − LiDAR-only) on dev is above zero
+  (`--mapping`).

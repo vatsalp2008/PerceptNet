@@ -5,6 +5,23 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+### Added
+
+- **Cross-fitted camera features for the fusion head** (experiment A6,
+  [ADR-001](docs/ADR-001-roi-fusion.md)): `scripts/make_folds.py` splits a split into two
+  drive-disjoint folds balanced on Moderate pedestrians and cyclists (`train_core_fold{0,1}`,
+  `train_fold{0,1}` committed with provenance), and `train_fusion.py --camera-folds W0 W1
+  --fold-splits S0 S1` gives each training frame features from the camera fine-tuned on the other
+  fold. The head records the fold cameras by name and SHA-256. Not adopted: on dev the image now
+  helps pedestrians (+4.6 AP, interval above zero) but costs cars about 2, and fusion mAP was 1.2
+  below the usual recipe. The shipped weights are unchanged.
+- **A per-class fusion policy must beat LiDAR-only by more than chance:**
+  `select_fusion_policy.py --mapping` keeps a non-passthrough preset only if the drive-level
+  bootstrap interval of (preset − LiDAR-only) on dev is above zero, the check that would have
+  rejected v1.2's cyclist re-scoring.
+- `compare_arms.py --modality-a / --modality-b` compares two modalities of the same runs (fusion
+  against LiDAR-only, image on against zeroed), with the same paired drive-level bootstrap.
+
 ### Changed
 
 - **The ROS node tracks as tracking was evaluated.** Its tracker takes every detection from 0.1 up
