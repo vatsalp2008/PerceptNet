@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "perceptnet"
-version = "1.2.0"
+version = "1.2.1"
 description = "Multi-modal camera + LiDAR fusion perception pipeline for real-time 3D detection and tracking"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"
