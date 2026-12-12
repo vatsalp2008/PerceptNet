@@ -7,6 +7,14 @@ released weights are listed with the release that ships them.
 
 ### Changed
 
+- **The ROS node tracks as tracking was evaluated.** Its tracker takes every detection from 0.1 up
+  (`confidence_threshold`, was 0.5), and it publishes a track once its mean score so far reaches a
+  per-class threshold chosen on the tuning sequences (`perceptnet/tracking/publish.py`, the
+  profile's `publish` map, `scripts/choose_publish_thresholds.py`). `scripts/node_tracking_check.py`
+  runs the node's code over tracking sequences: on the tuning sequences its tracks equal
+  `scripts/track.py`'s, and the published ones score 5–10 MOTA points below AB3DMOT's post-hoc
+  protocol. A bag replay still keeps up at 1x and 2x (8 ms per scan, 11 ms p99).
+
 - **The tracker's rows run in the fusion stage's CUDA graph.** With a tracker input
   (`PerceptNet.tracker_parts`, `fusion_stage.take_detections`), the pedestrians' second decoding
   is captured with the rest of the stage instead of running after it from Python: the stage takes

@@ -246,3 +246,13 @@ does not use get score −1, so the scan's single copy back and its two host syn
 as they were. It is captured in the fixed-size stage's CUDA graph with the rest of the second
 stage: run after the graph from Python it cost the node 0.25 ms per scan (6.91 against 6.66 ms
 offline on an RTX A5000, the tracks bit-identical).
+
+## Update: the tracker's input and what the node publishes (December 2026)
+The node gave its tracker only detections scoring 0.5 or more and published every reported track,
+while tracking was evaluated on detections from 0.1 with AB3DMOT keeping tracks by their mean
+score. It now feeds the tracker from 0.1 (`confidence_threshold`) and publishes through
+`TrackPublisher` with the profile's per-class thresholds (ADR-003). The replay of drive 0015 on an
+RTX A5000 with the one-engine path: 8 ms per scan (11 ms p99) at 1x and 2x, 13 ms (17) with a
+viewer, every skipped scan among the first 50; offline 7.2 ms (9.0 p99), tracking 1.9 ms, still two
+host synchronizations per scan.
+

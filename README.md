@@ -236,6 +236,9 @@ tracked on the fusion head's re-scoring, cars and cyclists on the published (LiD
   0.9 below v1.0.0, whose head re-scored cars too.
 - Ego-motion compensation keeps ID switches at 0–5 per class; without it there were 69–164 in
   v1.0.0 ([ADR-003](docs/ADR-003-ab3dmot.md)).
+- These follow AB3DMOT's protocol: a track is kept or dropped whole, by a threshold picked
+  afterwards. The ROS node publishes live, which scores 5–10 MOTA points lower on the tuning
+  sequences (see the ROS 2 node below).
 - Caveat: the tracking sequences share drives with object-benchmark training frames, so these
   numbers are optimistic.
 - Cross-checked on the first model's result files: AB3DMOT's own evaluation script agrees with
@@ -282,20 +285,29 @@ standing in for RViz):
 
 | Weights, GPU, backend | Viewer | Rate | Scans processed / skipped | Per scan, median / p99 | Input / model / tracking + objects / debug image |
 |---|---|---|---|---|---|
-| **v1.2.0**, RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 367 / 9 | **10 / 13 ms** | 2 / 4 / 4 / 0 ms |
-| v1.2.0, RTX A5000, TensorRT FP16, one LiDAR engine | – | 2x | 355 / 21 | 10 / 13 ms | 2 / 4 / 4 / 0 ms |
-| v1.2.0, RTX A5000, TensorRT FP16, one LiDAR engine | ✓ | 1x | 367 / 9 | 16 / 20 ms | 2 / 4 / 4 / 5 ms |
+| **v1.2.0**, RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 369 / 7 | **8 / 11 ms** | 1 / 4 / 3 / 0 ms |
+| v1.2.0, RTX A5000, TensorRT FP16, one LiDAR engine | – | 2x | 361 / 15 | 8 / 11 ms | 1 / 4 / 3 / 0 ms |
+| v1.2.0, RTX A5000, TensorRT FP16, one LiDAR engine | ✓ | 1x | 370 / 6 | 13 / 17 ms | 1 / 4 / 4 / 3 ms |
 | v1.0.0, RTX A5000, TensorRT FP16, one LiDAR engine | – | 1x | 368 / 8 | 10 / 12 ms | 2 / 5 / 2 / 0 ms |
 | v1.0.0, RTX A5000, TensorRT FP16, network-only engine | – | 1x | 368 / 8 | 20 / 23 ms | 3 / 14 / 2 / 0 ms |
 | v1.0.0, V100, PyTorch | – | 1x | 367 / 9 | 36 / 39 ms | 3 / 31 / 3 / 0 ms |
 
 - **The node keeps up with the 10 Hz sensor, and with 2x**, fusing every scan with its own camera
   image. Every skipped scan falls among the first 50, while the stream starts.
-- **Tracking takes 2 ms more than in v1.0.0:** the `tuned` tracker coasts tracks through a missed
-  frame and associates high-score detections first, and the pedestrians come from a second
-  decoding. Offline the node takes 6.7 ms per scan (7.8 ms p99) with two host synchronizations
-  (`scripts/benchmark.py --node`); on a busier shared machine, up to 8.5 ms, the GPU stages taking
-  the same 4.4 ms.
+- **The node tracks as the tracking numbers were measured.** Its tracker takes every detection
+  from 0.1 up and runs the `tuned` profile; on the ten tuning sequences its tracks equal
+  `scripts/track.py`'s exactly (MOTA 84.77 / 81.16 / 52.25, Car / Pedestrian / Cyclist, final
+  models; `scripts/node_tracking_check.py`).
+- **What it publishes is decided live.** AB3DMOT's MOTA keeps or drops a whole track by its mean
+  score, with the threshold picked afterwards. A node has to decide frame by frame, so it publishes
+  a track once its mean score so far reaches a per-class threshold chosen on the tuning sequences
+  (Car 0.4, Pedestrian 0.15, Cyclist 0.55; `configs/tracking.yaml`). There its published tracks
+  score 79.65 / 76.32 / 42.66 MOTA: deciding live costs 5–10 points against the protocol's
+  numbers, which no causal rule tried (current score, running mean, latched) closed.
+- **Tracking takes about 2 ms per scan:** the `tuned` tracker coasts tracks through a missed frame,
+  associates high-score detections first, and gets the pedestrians from a second decoding.
+  Offline the node takes 7.2 ms per scan (9.0 ms p99) with two host synchronizations
+  (`scripts/benchmark.py --node`); on a busier shared machine, up to 8.5 ms.
 - **One LiDAR engine took 7 ms off every scan.** With pillarization, decoding and NMS inside the
   TensorRT engine (ADR-010), the model stage went from 14 to 4–5 ms per scan. The node's warm-up
   also runs the second stage on synthetic proposals: an engine keeps its own score threshold, so

@@ -86,3 +86,23 @@ picked per class by the protocol; ego-motion compensation on unless noted):
 - **v1.2 on val** (11 sequences, `tuned`): MOTA 86.29 / 77.83 / 77.74 (Car / Pedestrian /
   Cyclist), ID switches 0 / 5 / 0, against 87.16 / 74.90 / 61.20 for v1.0.0. The spec's > 75
   for pedestrians is met. Car is 0.87 lower than v1.0.0, whose head re-scored cars too.
+
+## Update: what a live node can publish (December 2026)
+AB3DMOT's MOTA keeps or drops a whole track by its mean score, against a threshold picked
+afterwards on the evaluated set. That is a protocol, not something a running system can do: a
+node decides in every frame, before a track's future is known.
+
+- **The node tracks as evaluated.** Its tracker gets every detection from 0.1 up (it got 0.5 and
+  up before) and runs the `tuned` profile. `scripts/node_tracking_check.py` runs the node's code
+  (`ScanProcessor`, fed by the KITTI player's messages) over the ten tuning sequences: its tracks
+  equal `scripts/track.py`'s, MOTA 84.77 / 81.16 / 52.25 (Car / Pedestrian / Cyclist, the final
+  models, which trained on most of those drives).
+- **It publishes by a running mean.** `TrackPublisher` publishes a track in frames where its mean
+  score so far reaches a per-class threshold. The thresholds maximize the live MOTA on the tuning
+  sequences with the train_core pair's detections (`scripts/choose_publish_thresholds.py`): Car 0.4,
+  Pedestrian 0.15, Cyclist 0.55, live 78.96 / 76.10 / 40.51 against the protocol's 84.24 / 78.29 /
+  50.29. AB3DMOT's own thresholds applied live gave 76.63 / 71.33 / 37.38; the current score instead
+  of the mean, or keeping a track published once it qualified, did no better overall.
+- With the final models, the node's published tracks score 79.65 / 76.32 / 42.66 on the tuning
+  sequences. The README's tracking numbers stay the protocol's; the live cost is stated next to them.
+
