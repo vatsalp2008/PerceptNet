@@ -15,6 +15,12 @@ profiles:
     #     67.70 / 65.13, held out 64.41 / 63.87.
     #   Cyclist: the spec's. The search chose min_hits 2, coasting 2 frames and measured noise (76.13 / 70.84),
     #     but held out it lost (73.97 / 75.48), so it stays spec.
+    # What a live node publishes (perceptnet/tracking/publish.py): a track once its mean score so far
+    # reaches its class's threshold. AB3DMOT's MOTA applies its threshold to the whole track afterwards,
+    # which a node cannot; these maximize the live MOTA on the tuning sequences
+    # (scripts/choose_publish_thresholds.py, the train_core pair's detections as each tracker is fed):
+    #   Car 78.96 (AB3DMOT afterwards 84.24), Pedestrian 76.10 (78.29), Cyclist 40.51 (50.29).
+    publish: {Car: 0.4, Pedestrian: 0.15, Cyclist: 0.55}
     classes:
       Car: {score_high: 0.3}
       Pedestrian: {coast_frames: 1, p0: [0.003384738138138335, 0.0032284004984373346, 0.0028570527200692144, 0.015034964649756828, 0.006964982979241814, 0.008232095322325345, 0.15205232573355923, 10.0, 10.0, 10.0], q: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0007334239461655797, 0.0005596774171805058, 0.0011212946141609323], r: [0.003384738138138335, 0.0032284004984373346, 0.0028570527200692144, 0.015034964649756828, 0.006964982979241814, 0.008232095322325345, 0.15205232573355923]}
