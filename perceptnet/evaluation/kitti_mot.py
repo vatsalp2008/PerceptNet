@@ -331,6 +331,48 @@ def errors_per_sequence(
     return out
 
 
+def prepare_sequences(
+    gt_seqs: Sequence[Sequence[dict]],
+    trk_seqs: Sequence[Sequence[dict]],
+    cls: str,
+    max_truncation: int = 0,
+    max_occlusion: int = 2,
+    min_height: float = 25.0,
+) -> tuple:
+    """The matching work behind :func:`errors_per_sequence` (ignore flags, 3D IoUs), done once, for
+    scoring many subsets of the same tracker output with :func:`errors_with_rows`."""
+    seqs, _, n_trajs = _prepare(gt_seqs, trk_seqs, cls.lower(), max_truncation, max_occlusion, min_height)
+    return seqs, n_trajs
+
+
+def _rows(fr: _Frame, keep: np.ndarray) -> _Frame:
+    sel = np.asarray(keep, dtype=bool)[fr.trk_seq_idx]
+    out = object.__new__(_Frame)
+    out.gt_ids, out.gt_ign = fr.gt_ids, fr.gt_ign
+    out.trk_ids, out.trk_ign, out.trk_seq_idx = fr.trk_ids[sel], fr.trk_ign[sel], fr.trk_seq_idx[sel]
+    out.iou = fr.iou[:, sel]
+    return out
+
+
+def errors_with_rows(prepared: tuple, keep: Sequence[Sequence[np.ndarray]], min_overlap: float = 0.25) -> List[dict]:
+    """Per sequence ``num_gt, TP, FP, FN, IDS`` of the tracker output with only some rows kept and no
+    score threshold: what a live publisher outputs (``perceptnet/tracking/publish.py``).
+
+    ``keep`` holds, per sequence and frame, a boolean mask over that frame's tracker rows (all
+    classes, as given to :func:`prepare_sequences`). The result equals :func:`errors_per_sequence`
+    of the filtered output at a threshold of ``-inf``: every per-row quantity (ignore flags, the
+    IoU column) is the row's own, so filtering rows and filtering prepared columns agree.
+    """
+    seqs, n_trajs = prepared
+    out = []
+    for frames, masks, n_traj in zip(seqs, keep, n_trajs):
+        sub = [_rows(fr, m) for fr, m in zip(frames, masks)]
+        avg = {int(t): 0.0 for fr in sub for t in fr.trk_ids}
+        m = _clear_mot([sub], [avg], n_traj, min_overlap, float("-inf"), 1.0)
+        out.append({k: m[k] for k in ("num_gt", "TP", "FP", "FN", "IDS")})
+    return out
+
+
 def format_mot_table(results: Dict[str, dict]) -> str:
     """Markdown table of :func:`eval_kitti_mot` results keyed by class."""
     lines = ["| Class | sAMOTA | AMOTA | AMOTP | MOTA | MOTP | IDS | FRAG | MT | ML | Recall | Prec. |",

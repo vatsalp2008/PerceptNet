@@ -615,3 +615,32 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
   if its held-out MOTA is ≥ 1.0 higher. The shipped parameters are the best on all ten sequences.
 - **Reported once on val, whatever it shows:** the MOTA of what the node publishes, with the
   shipped models and rule (`scripts/node_tracking_check.py --seqs val --final`, logged).
+- **A4c outcome (2026-12-13): today's rule stays for every class.** Tuning sequences, `tuned`
+  profile, the train_core pair's caches (Car and Cyclist LiDAR-only, Pedestrian the head's
+  geometric score). Each live column is fitted to all ten sequences, then with each sequence held
+  out in turn (`scripts/choose_publish_thresholds.py`):
+
+  | Class | AB3DMOT afterwards | Today's rule | held out | Best of the family | held out |
+  |---|---|---|---|---|---|
+  | Car | 84.24 | 78.96 (0.4) | 78.96 | 79.64 (start 0.4, min_hits 2) | 77.97 |
+  | Pedestrian | 78.29 | 76.10 (0.15) | 74.36 | 76.78 (start 0.2, keep 0.1) | 74.81 |
+  | Cyclist | 50.29 | 40.51 (0.55) | 35.03 | 46.97 (start 0.45, min_hits 3) | 35.03 |
+
+  - Fitted to all ten sequences, the family gains 0.7 / 0.7 / 6.5. Held out, the gains are
+    −0.99 / +0.45 / 0.00, so no class reaches +1.0. Today's own held-out MOTA is lower than its
+    fitted one for pedestrians and cyclists (−1.7, −5.5): the tuning-sequence live numbers are
+    somewhat optimistic.
+  - Errors (FN / FP / IDS), AB3DMOT afterwards against today's live rule:
+    - Car: 1537 / 935 / 1 against 2251 / 1048 / 2;
+    - Pedestrian: 223 / 64 / 0 against 201 / 115 / 0;
+    - Cyclist: 190 / 64 / 0 against 250 / 54 / 0.
+
+    Cars and cyclists lose the starts of real tracks; pedestrians keep false tracks longer.
+  - Fixed-lag curve (today's rule, threshold re-swept per lag; MOTA at a lag of 0 / 1 / 2 / 3 / 5 /
+    10 scans):
+    - Car: 78.96 / 79.94 / 80.52 / 81.01 / 81.65 / 82.16;
+    - Pedestrian: 76.10 / 76.85 / 76.85 / 76.93 / 77.23 / 76.78;
+    - Cyclist: 40.51 / 41.10 / 41.68 / 42.27 / 42.66 / 43.64.
+
+    The node keeps no lag; whether any delay is worth it is the owner's call.
+  - Rule keys in the config are `start` and `keep`: YAML reads `on` and `off` as booleans.

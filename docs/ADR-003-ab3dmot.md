@@ -106,3 +106,32 @@ node decides in every frame, before a track's future is known.
 - With the final models, the node's published tracks score 79.65 / 76.32 / 42.66 on the tuning
   sequences. The README's tracking numbers stay the protocol's; the live cost is stated next to them.
 
+
+## Update: richer live rules, and what hindsight is worth (plan A4c, December 2026)
+Two common ways to publish tracks more like AB3DMOT's protocol were tested on the tuning
+sequences, written down before the sweep (`experiments/hypotheses.md`, A4c):
+- **hysteresis:** a higher mean score to start publishing a track than to keep publishing it;
+- **a minimum number of hits** before a track is published at all.
+
+**Neither is adopted.** Each setting was scored on sequences it was not fitted to, holding each
+of the ten out in turn:
+- **Car:** the best setting lost 1.0 point held out.
+- **Pedestrian:** +0.45, short of the +1.0 the rule asked for.
+- **Cyclist:** no gain.
+
+Fitted to all ten sequences, the same settings looked 0.7–6.5 points better. With ten sequences, a
+two- or three-parameter rule mostly fits noise.
+
+- **Where the gap is.** For cars and cyclists the live rule mainly misses the start of real tracks
+  (714 and 60 more misses than the protocol). It waits until a track's mean reaches the threshold,
+  while the protocol keeps the whole track, weak first frames included. For pedestrians it keeps
+  false tracks a little longer (51 more false positives).
+- **What a delay would buy.** Publishing each scan's tracks d scans late, decided with the scores
+  up to now, costs d × 0.1 s of latency. Gains over the live rule:
+  - one scan: Car +1.0, Pedestrian +0.75, Cyclist +0.6 MOTA;
+  - ten scans (a full second): Car +3.2 of its 5.3-point gap, Pedestrian +0.7, Cyclist +3.1.
+
+  Even full hindsight over the next second leaves most of the cyclist gap. The node publishes
+  without delay.
+- `TrackPublisher` and the `publish` map accept both rules (`{start, keep, min_hits}`, not
+  `on`/`off`, which YAML reads as booleans). The shipped thresholds are unchanged.

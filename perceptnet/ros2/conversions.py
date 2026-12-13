@@ -74,6 +74,7 @@ def track_to_dict(track) -> Dict:
         "size": box[3:6].tolist(),
         "orientation": quaternion_from_yaw(float(box[6])),
         "velocity": np.asarray(track.velocity, dtype=float).tolist(),
+        "hits": int(getattr(track, "hits", 0)),
     }
 
 

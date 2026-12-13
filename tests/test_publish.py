@@ -73,3 +73,74 @@ def test_a_latched_track_stays_published():
     assert [t.id for t in pub([track(1, 0, 0.9)])] == [1]
     assert [t.id for t in pub([track(1, 0, 0.0)])] == [1]                         # mean 0.45: still published
     assert [t.id for t in pub([track(2, 0, 0.4)])] == []                          # never qualified
+
+
+def hit(tid, label, score, hits):
+    return SimpleNamespace(id=tid, label=label, score=score, hits=hits)
+
+
+def test_hysteresis_starts_at_on_and_stops_below_off():
+    pub = TrackPublisher({0: {"start": 0.5, "keep": 0.3}})
+    assert [t.id for t in pub([track(1, 0, 0.6)])] == [1]                         # mean 0.6 >= start
+    assert [t.id for t in pub([track(1, 0, 0.2)])] == [1]                         # 0.4: below start, above keep
+    assert [t.id for t in pub([track(1, 0, 0.0)])] == []                          # 0.267 < keep: stops
+    assert [t.id for t in pub([track(1, 0, 0.9)])] == []                          # 0.425: needs start again
+    assert [t.id for t in pub([track(1, 0, 0.9), track(2, 0, 0.45)])] == [1]      # 0.52 >= start; 2 never reached start
+
+
+def test_minimum_hits_before_a_track_is_published():
+    pub = TrackPublisher({0: {"start": 0.5, "min_hits": 2}})
+    assert [t.id for t in pub([hit(1, 0, 0.9, 1)])] == []
+    assert [t.id for t in pub([hit(1, 0, 0.9, 1)])] == []                         # coasting: still one hit
+    assert [t.id for t in pub([hit(1, 0, 0.9, 2)])] == [1]
+    assert [t.id for t in pub([hit(1, 0, 0.0, 2)])] == [1]                        # mean 0.675: stays
+
+
+def test_publish_rules_from_numbers_and_mappings(tmp_path):
+    from perceptnet.tracking.publish import publish_rule
+
+    assert publish_rule(0.4) == {"start": 0.4, "keep": 0.4, "min_hits": 1}
+    assert publish_rule(0.4, "latch")["keep"] == float("-inf")
+    assert publish_rule({"start": 0.5, "keep": 0.2, "min_hits": 3}) == {"start": 0.5, "keep": 0.2, "min_hits": 3}
+    for bad in ({"keep": 0.2}, {"start": 0.2, "keep": 0.5}, {"start": 0.5, "after": 2}, {True: 0.5}):
+        with pytest.raises((KeyError, ValueError)):
+            publish_rule(bad)
+    cfg = tmp_path / "tracking.yaml"
+    cfg.write_text("profiles:\n  tuned:\n    default: {}\n    publish: {Car: 0.4, Cyclist: {start: 0.6, keep: 0.3, min_hits: 2}}\n")
+    loaded = load_publish_thresholds(cfg, "tuned", ("Car", "Pedestrian", "Cyclist"))
+    assert loaded == {"Car": 0.4, "Cyclist": {"start": 0.6, "keep": 0.3, "min_hits": 2}}
+    cfg.write_text("profiles:\n  tuned:\n    default: {}\n    publish: {Car: {on: 0.5, off: 0.3}}          # YAML booleans, not rule keys\n")
+    with pytest.raises(KeyError):
+        load_publish_thresholds(cfg, "tuned", ("Car",))
+
+
+def choose_module():
+    spec = importlib.util.spec_from_file_location("choose_publish_thresholds",
+                                                  REPO / "scripts" / "choose_publish_thresholds.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rule_grid_leads_with_todays_rule_and_held_out_picks_on_the_others():
+    mod = choose_module()
+    grid = mod.rule_grid()
+    plain = [r for r in grid if mod.is_plain(r)]
+    assert grid[:len(plain)] == plain and len(plain) == len(mod.GRID)
+    assert len({(r["start"], r["keep"], r["min_hits"]) for r in grid}) == len(grid)
+    # setting 1 fits sequences 0 and 1, setting 0 sequence 2: held out, each loses where it was not fitted
+    errors = [[5, 5, 1], [1, 1, 9]]
+    r = mod.held_out(errors, np.array([10, 10, 10]), [0, 1])
+    assert r["picks"] == [0, 0, 1] and r["mota"] == pytest.approx(1 - (5 + 5 + 9) / 30)
+    assert mod.held_out(errors, np.array([10, 10, 10]), [0])["mota"] == pytest.approx(1 - 11 / 30)
+
+
+def test_a_long_enough_lag_is_the_whole_track_mean():
+    mod = choose_module()
+    frames = [{"ids": np.array([1, 2]), "scores": np.array(s)} for s in ((0.9, 0.3), (0.1, 0.3), (0.1, 0.9))]
+    live = mod.lag_masks([frames], 0.4, 0)[0]
+    assert [m.tolist() for m in live] == [[True, False], [True, False], [False, True]]    # means so far
+    assert [m.tolist() for m in live] == [m.tolist() for m in mod.publish_masks([frames], 0.4)[0]]
+    late = mod.lag_masks([frames], 0.4, 10)[0]
+    assert [m.tolist() for m in late] == [[False, True]] * 3                     # whole-track means 0.367, 0.5
+    assert [m.tolist() for m in mod.lag_masks([frames], 0.4, 1)[0]] == [[True, False], [False, True], [False, True]]

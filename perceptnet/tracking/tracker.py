@@ -92,11 +92,15 @@ def load_tracking_profile(path, profile: str, classes: Sequence[str]) -> Dict[st
     return {c: TrackerConfig.from_dict({**base, **((prof.get("classes") or {}).get(c) or {})}) for c in classes}
 
 
-def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[str, float]:
-    """``{class: threshold}`` from ``profile``'s ``publish`` map in a ``configs/tracking.yaml``-style
-    file: the running mean score a track needs before a live node publishes it
-    (:class:`perceptnet.tracking.publish.TrackPublisher`). Classes it leaves out, or a profile
-    without the map, publish every reported track."""
+def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[str, object]:
+    """``{class: threshold or rule}`` from ``profile``'s ``publish`` map in a
+    ``configs/tracking.yaml``-style file: the running mean score a track needs before a live node
+    publishes it, or a rule ``{start, keep, min_hits}``
+    (:class:`perceptnet.tracking.publish.TrackPublisher`, checked by
+    :func:`~perceptnet.tracking.publish.publish_rule`). Classes it leaves out, or a profile without
+    the map, publish every reported track."""
+    from perceptnet.tracking.publish import publish_rule
+
     import yaml
 
     profiles = yaml.safe_load(Path(path).read_text())["profiles"]
@@ -106,7 +110,9 @@ def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[
     unknown = set(publish) - set(classes)
     if unknown:
         raise KeyError(f"publish thresholds for unknown classes {sorted(unknown)}")
-    return {c: float(v) for c, v in publish.items()}
+    for c, v in publish.items():
+        publish_rule(v)                                  # fails early on a malformed rule
+    return {c: (dict(v) if isinstance(v, dict) else float(v)) for c, v in publish.items()}
 
 
 def load_publish_rule(path, profile: str) -> str:

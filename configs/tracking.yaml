@@ -20,6 +20,9 @@ profiles:
     # which a node cannot; these maximize the live MOTA on the tuning sequences
     # (scripts/choose_publish_thresholds.py, the train_core pair's detections as each tracker is fed):
     #   Car 78.96 (AB3DMOT afterwards 84.24), Pedestrian 76.10 (78.29), Cyclist 40.51 (50.29).
+    # An entry may also be a rule {start: .., keep: .., min_hits: ..} (start publishing at `start`, keep
+    # publishing while the mean reaches `keep`, only after `min_hits` detections). With each tuning
+    # sequence held out, such rules did not beat these thresholds (experiments/hypotheses.md, A4c).
     publish: {Car: 0.4, Pedestrian: 0.15, Cyclist: 0.55}
     classes:
       Car: {score_high: 0.3}

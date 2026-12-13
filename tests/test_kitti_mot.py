@@ -178,3 +178,29 @@ def test_oxts_poses():
     assert np.allclose(poses[1][:2, :2], [[np.cos(0.1), -np.sin(0.1)], [np.sin(0.1), np.cos(0.1)]])
     east = np.cos(np.radians(lat)) * 1e-4 * np.pi * 6378137.0 / 180.0          # ~7.3 m
     assert poses[2][0, 3] == pytest.approx(east) and abs(poses[2][1, 3]) < 1e-6
+
+
+def test_scoring_kept_rows_equals_scoring_the_filtered_output():
+    """errors_with_rows (prepare once, mask columns) gives errors_per_sequence of the filtered tracks."""
+    from perceptnet.evaluation.kitti_mot import errors_with_rows, prepare_sequences
+
+    rng = np.random.default_rng(0)
+    gts, trks = [], []
+    for s in range(3):
+        gt, trk = [], []
+        for f in range(40):
+            gt.append(gt_frame([(0, "car", CAR, 0, 0), (1, "car", shifted(8.0), 0, 2 if f % 7 else 3),
+                                (2, "van", shifted(-8.0), 0, 0)], dontcare=[np.array([0.0, 0.0, 100.0, 100.0])]))
+            rows = [(10, "car", shifted(rng.normal(0, 0.3)), 0.8), (11, "car", shifted(8.0 + rng.normal(0, 0.5)), 0.4),
+                    (12 + f // 10, "car", shifted(30.0), 0.3), (20, "van", shifted(-8.0), 0.6),
+                    (30, "pedestrian", shifted(3.0), 0.7), (31, "car", shifted(50.0), 0.5, np.array([10.0, 10.0, 50.0, 60.0]))]
+            trk.append(trk_frame(rows))
+        gts.append(gt)
+        trks.append(trk)
+    masks = [[rng.random(len(fr["ids"])) < 0.6 for fr in seq] for seq in trks]
+    filtered = [[{k: (np.asarray(v)[m] if len(np.asarray(v)) == len(m) else v) for k, v in fr.items()}
+                 for fr, m in zip(seq, sm)] for seq, sm in zip(trks, masks)]
+    prepared = prepare_sequences(gts, trks, "car")
+    assert errors_with_rows(prepared, masks) == errors_per_sequence(gts, filtered, "car", -np.inf)
+    everything = [[np.ones(len(fr["ids"]), dtype=bool) for fr in seq] for seq in trks]
+    assert errors_with_rows(prepared, everything) == errors_per_sequence(gts, trks, "car", -np.inf)

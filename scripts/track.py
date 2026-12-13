@@ -63,7 +63,8 @@ def expand_seqs(names) -> list:
 def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, ego_motion: bool = True,
                  backend=None) -> list:
     """Track one sequence; returns per-frame tracker output (all classes) in the
-    format :func:`eval_kitti_mot` takes: ``ids, types, bbox, boxes, scores``. ``tracker_kwargs``:
+    format :func:`eval_kitti_mot` takes: ``ids, types, bbox, boxes, scores``, plus each track's
+    ``hits`` (associated detections so far, for live publishing rules). ``tracker_kwargs``:
     :class:`Tracker` arguments for every class, or ``{class: TrackerConfig}``; ``backend``: the
     trackers' implementation (``reference`` or ``batched``, the same tracks)."""
     trackers = {c: Tracker(config=tracker_kwargs[c], backend=backend) if isinstance(tracker_kwargs.get(c), TrackerConfig)
@@ -74,7 +75,7 @@ def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, eg
         empty = {"boxes": np.zeros((0, 7)), "scores": np.zeros(0), "names": np.zeros(0, dtype=object)}
         det = detect(seq, frame) if seq.has_points(frame) else empty     # {boxes, scores, names}
         T = seq.ego_motion(prev, frame) if (ego_motion and prev is not None) else None
-        ids, types, boxes, scores = [], [], [], []
+        ids, types, boxes, scores, hits = [], [], [], [], []
         for k, c in enumerate(classes):
             m = det["names"] == c
             tracks = trackers[c].update(det["boxes"][m], det["scores"][m], np.zeros(int(m.sum()), dtype=int),
@@ -83,10 +84,12 @@ def run_sequence(seq: KittiTrackingSequence, detect, classes, tracker_kwargs, eg
             types += [c.lower()] * len(tracks)
             boxes += [t.box for t in tracks]
             scores += [t.score for t in tracks]
+            hits += [t.hits for t in tracks]
         boxes = np.array(boxes, dtype=np.float64).reshape(-1, 7)
         bbox, _ = boxes_lidar_to_image_rois(boxes, seq.calib, shape)
         frames.append({"ids": np.array(ids, dtype=np.int64), "types": np.array(types, dtype=object),
-                       "boxes": boxes, "bbox": bbox.reshape(-1, 4), "scores": np.array(scores, dtype=np.float64)})
+                       "boxes": boxes, "bbox": bbox.reshape(-1, 4), "scores": np.array(scores, dtype=np.float64),
+                       "hits": np.array(hits, dtype=np.int64)})
         prev = frame
     return frames
 

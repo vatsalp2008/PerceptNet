@@ -68,7 +68,8 @@ def node_tracks(model, seq, tracker_configs, conf: float) -> list:
         frames.append({"ids": np.array([t["id"] for t in tracks], dtype=np.int64),
                        "types": np.array([CLASS_NAMES[t["label"]].lower() for t in tracks], dtype=object),
                        "boxes": boxes, "bbox": bbox.reshape(-1, 4),
-                       "scores": np.array([t["score"] for t in tracks], dtype=np.float64)})
+                       "scores": np.array([t["score"] for t in tracks], dtype=np.float64),
+                       "hits": np.array([t["hits"] for t in tracks], dtype=np.int64)})
     return frames
 
 
@@ -126,7 +127,7 @@ def main(argv=None):
                                   "publish_threshold": thr, "mota_published": published}
         print(f"{cls}: MOTA {100 * post['MOTA']:.2f} reported with AB3DMOT's threshold afterwards "
               f"({post['best_threshold']:.3f}); {100 * published:.2f} as published (threshold "
-              f"{'none' if thr is None else f'{thr:.3f}'})", flush=True)
+              f"{'none' if thr is None else (thr if isinstance(thr, dict) else f'{thr:.3f}')})", flush=True)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")

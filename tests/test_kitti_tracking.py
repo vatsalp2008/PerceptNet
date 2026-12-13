@@ -301,6 +301,6 @@ def test_node_tracking_check_scores_the_nodes_tracks(tmp_path):
     configs = load_tracking_profile(repo / "configs" / "tracking.yaml", "tuned", ("Car", "Pedestrian", "Cyclist"))
     with torch.no_grad():
         frames = mod.node_tracks(net, seq, configs, conf=0.0)
-    assert len(frames) == len(seq) and set(frames[0]) == {"ids", "types", "boxes", "bbox", "scores"}
+    assert len(frames) == len(seq) and set(frames[0]) == {"ids", "types", "boxes", "bbox", "scores", "hits"}
     gts = [[seq.annotations(f) for f in seq.frames]]
     assert "MOTA" in eval_kitti_mot(gts, [frames], "car")                        # the evaluator takes them

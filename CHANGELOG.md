@@ -5,6 +5,23 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+### Added
+
+- **Live publishing rules with hysteresis and a minimum number of hits** (experiment A4c,
+  [ADR-003](docs/ADR-003-ab3dmot.md)). A `publish` entry in `configs/tracking.yaml` may be
+  `{start, keep, min_hits}`: start publishing a track at one mean score, keep it published down to
+  a lower one, and only after a number of detections. `scripts/choose_publish_thresholds.py`
+  scores these rules with each tuning sequence held out, breaks the gap to AB3DMOT's protocol into
+  misses, false positives and ID switches, and draws a fixed-lag curve (what publishing d scans
+  late would buy). Not adopted: held out, no rule beat today's thresholds by the 1.0 MOTA asked
+  for, so they are unchanged. One scan of delay would buy about 1 MOTA for cars; the node keeps
+  none.
+- `kitti_mot.prepare_sequences` / `errors_with_rows` score many subsets of the same tracker
+  output without recomputing 3D IoUs, equal to `errors_per_sequence` of the filtered output.
+- `compare_arms.py --min-gain Pedestrian=1.0`: a class named there must also reach that gain,
+  with its bootstrap interval above zero (experiment A7's rule).
+- Track frames from `scripts/track.py` and the node's track dicts carry each track's `hits`.
+
 ## [1.2.1] — 2026-12-12
 
 Code only: the weights are v1.2.0's, and `make weights` fetches the same files. The pipeline is
