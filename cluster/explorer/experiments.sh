@@ -37,12 +37,14 @@
 #       the train_core YOLO for validation and test; run A6-fh-x1p3-core-s<seed>
 #   fx  A6's final head: x1's recipe on f3's model, train's fold cameras, the full-train YOLO at test;
 #       run F2-fh-x1-train-s<seed>
+#   x7  A7: x1's recipe with a fresh head seed on the P3 model of seed <seed> % 2 (only seeds 0 and 1
+#       exist); run A7-fh-x1p3-core-s<seed>
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise), A3 for the fusion heads (model fh), F1 for
 # the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, cam_f, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, f3, fh or fx}; shift
+ARM=${1:?arm: prep, rings, cam_f, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, f3, fh or fx}; shift
 
 if [ "$ARM" = cam_f ]; then
   WHICH=${1:?cam_f needs core or train}; shift
@@ -81,14 +83,15 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
-if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] || [ "$ARM" = x1 ] || [ "$ARM" = fx ]; then
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] || [ "$ARM" = x1 ] || [ "$ARM" = x7 ] || [ "$ARM" = fx ]; then
   R=${RUNS:-/scratch/$USER/perceptnet_runs}
   RUN=A3-fh-$ARM-core-s$SEED
   FOLDS=""
   [ "$ARM" = h1p3 ] && LIDAR_RUN=B3-pp-p3-core-s$SEED
-  if [ "$ARM" = x1 ]; then
+  if [ "$ARM" = x1 ] || [ "$ARM" = x7 ]; then
     LIDAR_RUN=B3-pp-p3-core-s$SEED
     RUN=A6-fh-x1p3-core-s$SEED
+    if [ "$ARM" = x7 ]; then LIDAR_RUN=B3-pp-p3-core-s$((SEED % 2)); RUN=A7-fh-x1p3-core-s$SEED; fi
     FOLDS="--camera-folds $R/camera/kitti_yolov8m_core_f0/weights/last.pt $R/camera/kitti_yolov8m_core_f1/weights/last.pt"
     FOLDS+=" --fold-splits train_core_fold0 train_core_fold1"
   fi

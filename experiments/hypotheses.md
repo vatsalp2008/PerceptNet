@@ -560,3 +560,58 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
   - **Not tested here, and not to be read as found:** a head that uses the cross-fitted image for
     pedestrians only. Dev suggested it, so dev cannot confirm it; it would need its own
     pre-registration and evidence from data that did not suggest it.
+
+## A7 — cross-fitted camera features for pedestrians only (written 2026-12-13, before any run)
+- **Hypothesis.** A6's pedestrian gain is real. An X1 head (cross-fitted camera features)
+  decoding with the policy `{Car: passthrough, Cyclist: passthrough, Pedestrian: geometric}`
+  beats LiDAR-only on pedestrians, and leaves cars and cyclists exactly as LiDAR-only.
+- **Where the idea came from.** A6's X1 heads, seeds 0 and 1, on dev: pedestrian fusion −
+  LiDAR-only +3.31 [+0.50, +7.78], image on − zeroed +4.60 [+2.76, +7.27]. Dev suggested it, so
+  those two runs are reported with the policy but are not part of the rule.
+- **Arms.** Two new head seeds on the existing P3 LiDAR models and A6's fold cameras
+  (`kitti_yolov8m_core_f{0,1}`): `A7-fh-x1p3-core-s2` on `B3-pp-p3-core-s0` and
+  `A7-fh-x1p3-core-s3` on `B3-pp-p3-core-s1` (`experiments.sh x7 <seed>`). X1's recipe otherwise;
+  the train_core YOLO at test.
+  - Limitation, stated now: the LiDAR models and the dev drives are the ones that suggested the
+    idea, so only the head's randomness is new. Val is the real confirmation.
+- **Dev rule.** Two-seed means, lidar_only against fusion of the same runs, paired drive-level
+  bootstrap (`compare_arms.py --modality-a lidar_only --modality-b fusion --min-gain mAP=0
+  Pedestrian=1.0`). Adopt if:
+  - Pedestrian fusion − LiDAR-only ≥ +1.0 AP, with its 95% interval above zero;
+  - Car and Cyclist identical to LiDAR-only (difference exactly 0, a check that passthrough works).
+- **If adopted:**
+  - pedestrians' tracker input, on the tuning sequences with the seed-0 train_core pair: today's
+    `plain` stays unless the published (policy) rows are ≥ 0.5 pooled MOTA better and the
+    fixed-source held-out diagnostic agrees;
+  - the final head `F2-fh-x1-train-s0`: F1's LiDAR model, fold cameras on train's folds,
+    v1.2.0's camera at test, with the policy above;
+  - val is scored once (AP, loose IoU, robustness, devkit; tracking if it ships);
+  - **shipping rule:** pedestrians use the camera in the shipped head only if val Pedestrian
+    fusion AP ≥ LiDAR-only + 0.5. Otherwise every class stays passed through and nothing ships
+    from A7, recorded as val-informed.
+- **If not:** recorded here and in ADR-001; nothing ships from A7. The fold cameras on train
+  (started alongside the dev heads to save time) are discarded.
+
+## A4c — a live publishing rule closer to the offline protocol (written 2026-12-13, before the sweep)
+- **The gap.** On the tuning sequences the node's published tracks score 79.65 / 76.32 / 42.66
+  MOTA against 84.77 / 81.16 / 52.25 for AB3DMOT's protocol on the same tracks. That protocol
+  judges each track by its mean score over its whole life, afterwards. The node publishes a track
+  in frames where its mean so far reaches a per-class threshold.
+- **Diagnostic, chooses nothing:** FN / FP / ID switches per class (unfiltered, offline, live),
+  and a fixed-lag curve: frame t − d published using the mean up to frame t, d ∈ {0, 1, 2, 3, 5,
+  10}, thresholds re-swept per d. A lag delays every published track by d × 0.1 s, a product
+  decision for the owner; the node keeps d = 0 unless the owner chooses otherwise.
+- **Rule family** (causal, per class), which contains today's rule:
+  - hysteresis: a track starts being published once its mean so far ≥ `on`, and stops once it
+    falls below `off` (`off` ≤ `on`; `off = on` is today's rule);
+  - minimum hits: a track is published only once it has ≥ `min_hits` associated detections;
+  - grid: `on` 0.05–0.95 in steps of 0.05; `off` ∈ {on, on − 0.1, on − 0.2, on − 0.3, 0};
+    `min_hits` ∈ {1, 2, 3}.
+- **Where and how.** The ten tuning sequences, the `tuned` profile, the train_core pair's caches
+  as each tracker is fed (`scripts/choose_publish_thresholds.py`). Val is not used to choose.
+- **Rule.** Leave one sequence out: for each sequence, the family's best parameters on the other
+  nine score the held-out one, errors summed over the ten. The same for today's rule (threshold
+  re-picked without the held-out sequence). The extended family replaces today's rule for a class
+  if its held-out MOTA is ≥ 1.0 higher. The shipped parameters are the best on all ten sequences.
+- **Reported once on val, whatever it shows:** the MOTA of what the node publishes, with the
+  shipped models and rule (`scripts/node_tracking_check.py --seqs val --final`, logged).

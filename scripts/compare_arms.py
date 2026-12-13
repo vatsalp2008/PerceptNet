@@ -14,7 +14,9 @@ frames. For every class and for their mean, the script reports:
 
 The rule: B is adopted when its mAP gain is at least the minimum (default ADR-009's 0.5; B1
 asks for 1.0), the interval of the mAP difference excludes zero, and no class falls by more
-than its threshold (Car 0.5, Pedestrian 1.0, Cyclist 1.5).
+than its threshold (Car 0.5, Pedestrian 1.0, Cyclist 1.5). A class named in ``--min-gain``
+(e.g. ``Pedestrian=1.0``, A7's rule) must also gain at least that much, with the interval of its
+difference above zero.
 
 ``--modality-a`` / ``--modality-b`` compare two modalities, e.g. LiDAR-only against fusion of the
 same runs (``--a`` and ``--b`` then name the same files): how firm a fusion gain is.
@@ -45,6 +47,24 @@ def load(paths, modality):
             d = pickle.load(f)
         runs.append((d["frame_ids"], d["classes"], d["modalities"][modality]))
     return runs
+
+
+def decide(res: dict, classes, gain: dict) -> tuple:
+    """ADR-009's rule on :func:`paired_bootstrap_classes` results: whether B is adopted, and each
+    condition with its outcome. ``gain`` maps ``mAP`` and any class to its minimum gain; a named
+    class also needs the interval of its difference above zero."""
+    unknown = set(gain) - set(classes) - {"mAP"}
+    if unknown:
+        raise SystemExit(f"--min-gain names {sorted(unknown)}, not one of {list(classes)} or mAP")
+    m = res["mAP"]
+    checks = {f"mAP gain >= {gain['mAP']} ({m['diff']:+.2f})": m["diff"] >= gain["mAP"],
+              f"interval above zero ({m['ci_low']:+.2f})": m["ci_low"] > 0}
+    for c in (c for c in classes if c in gain):
+        r = res[c]
+        checks[f"{c} gain >= {gain[c]} ({r['diff']:+.2f}), its interval above zero ({r['ci_low']:+.2f})"] = (
+            r["diff"] >= gain[c] and r["ci_low"] > 0)
+    checks["no class worse than its threshold"] = all(res[c]["diff"] >= -THRESHOLDS.get(c, 0.5) for c in classes)
+    return all(checks.values()), checks
 
 
 def main(argv=None):
@@ -79,18 +99,16 @@ def main(argv=None):
     for c, r in res.items():
         print(f"| {c} | {r['ap_a']:.2f} | {r['ap_b']:.2f} | {r['diff']:+.2f} | [{r['ci_low']:+.2f}, {r['ci_high']:+.2f}] "
               f"| {THRESHOLDS.get(c, 0.5)} |")
-    m = res["mAP"]
-    no_class_worse = all(res[c]["diff"] >= -THRESHOLDS.get(c, 0.5) for c in classes)
-    adopt = m["diff"] >= gain["mAP"] and m["ci_low"] > 0 and no_class_worse
-    print(f"\nrule: mAP gain >= {gain['mAP']} ({m['diff']:+.2f}), interval above zero ({m['ci_low']:+.2f}), "
-          f"no class worse than its threshold ({no_class_worse}) -> {'ADOPT B' if adopt else 'keep A'}")
+    adopt, checks = decide(res, classes, gain)
+    print("\nrule: " + ", ".join(f"{k} ({v})" for k, v in checks.items()) + f" -> {'ADOPT B' if adopt else 'keep A'}")
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps({"a": [Path(x).name for x in args.a], "b": [Path(x).name for x in args.b],
                                               "modality_a": args.modality_a or args.modality,
                                               "modality_b": args.modality_b or args.modality,
                                               "frames": len(frames), "drives": len(set(groups)), "results": res,
-                                              "rule": {"min_gain": gain, "thresholds": THRESHOLDS}, "adopt": adopt},
+                                              "rule": {"min_gain": gain, "thresholds": THRESHOLDS, "checks": checks},
+                                              "adopt": adopt},
                                              indent=2) + "\n")
 
 

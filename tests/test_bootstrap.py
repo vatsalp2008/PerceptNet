@@ -88,3 +88,27 @@ def test_compare_arms_end_to_end(tmp_path):
               "--modality-b", "fusion", "--mapping", str(mapping), "--resamples", "100", "--out", str(tmp_path / "m.json")])
     within = json.loads((tmp_path / "m.json").read_text())
     assert within["modality_b"] == "fusion" and within["results"]["mAP"]["diff"] == report["results"]["mAP"]["diff"]
+
+
+def test_compare_arms_rule_for_a_named_class():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("compare_arms", Path(__file__).resolve().parent.parent / "scripts" / "compare_arms.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    classes = ("Car", "Pedestrian", "Cyclist")
+
+    def res(ped_diff, ped_low):
+        r = {c: {"diff": 0.0, "ci_low": 0.0} for c in classes}
+        r["Pedestrian"] = {"diff": ped_diff, "ci_low": ped_low}
+        r["mAP"] = {"diff": ped_diff / 3, "ci_low": ped_low / 3}
+        return r
+
+    gain = {"mAP": 0.0, "Pedestrian": 1.0}
+    assert mod.decide(res(3.0, 0.4), classes, gain)[0]           # A7's rule: pedestrians +3, interval above 0
+    assert not mod.decide(res(3.0, -0.2), classes, gain)[0]      # the interval reaches zero
+    assert not mod.decide(res(0.8, 0.1), classes, gain)[0]       # firm, but below the minimum gain
+    assert not mod.decide(res(3.0, 0.4), classes, {"mAP": 1.5})[0]   # B1-style mAP rule: +1.0 mAP is short
+    with pytest.raises(SystemExit):
+        mod.decide(res(3.0, 0.4), classes, {"mAP": 0.0, "Truck": 1.0})
