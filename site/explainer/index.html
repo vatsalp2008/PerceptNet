@@ -25,10 +25,12 @@
     .cap .dim { color: var(--muted); }
     .tag { position: absolute; font-size: 22px; font-weight: 600; padding: 6px 14px; border-radius: 8px;
       background: rgba(8, 11, 18, 0.78); border: 1px solid rgba(255,255,255,0.1); }
+    .shade-left { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(11,15,23,0.94) 0%, rgba(11,15,23,0.82) 38%, rgba(11,15,23,0) 72%); }
+    .boxed { background: rgba(8, 11, 18, 0.8); padding: 12px 18px; border-radius: 10px; right: auto; max-width: 1440px; }
     .shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(11,15,23,0.85) 0%, rgba(11,15,23,0.2) 35%,
       rgba(11,15,23,0.2) 65%, rgba(11,15,23,0.9) 100%); }
     .title1 { position: absolute; left: 80px; top: 300px; font-size: 76px; font-weight: 750; letter-spacing: -0.02em; line-height: 1.05; max-width: 1200px; }
-    .title2 { position: absolute; left: 84px; top: 500px; font-size: 30px; color: var(--muted); }
+    .title2 { position: absolute; left: 84px; top: 500px; font-size: 30px; color: var(--muted); max-width: 620px; line-height: 1.35; }
     .brand { position: absolute; left: 84px; top: 240px; font-size: 24px; font-weight: 700; color: var(--accent); letter-spacing: 0.06em; }
     .stat { position: absolute; width: 440px; }
     .stat b { display: block; font-size: 64px; font-weight: 750; letter-spacing: -0.02em; }
@@ -42,7 +44,7 @@
 <!-- 1. Title, over the map fly-through -->
 <section class="scene" data-start="0" data-end="5.2">
   <img class="media full" data-seq="map_fly" data-from="0" data-fps="30">
-  <div class="shade"></div>
+  <div class="shade-left"></div>
   <div class="brand" data-in="0.3">PERCEPTNET</div>
   <div class="title1" data-in="0.5">How a car's software<br>sees the street</div>
   <div class="title2" data-in="1.2">A camera and a laser scanner, turned into tracked 3D objects nearly 200 times a second</div>
@@ -97,10 +99,10 @@
 <!-- 6. Follow each object over time -->
 <section class="scene" data-start="41" data-end="53.4">
   <img class="media full" data-seq="track_chase" data-from="0" data-fps="10">
-  <div class="shade" style="opacity:0.7"></div>
+  <div class="shade"></div>
   <div class="kicker" data-in="0.2">Step 4 · time</div>
   <div class="head" data-in="0.3">Follow each object, frame by frame</div>
-  <div class="cap" data-in="1.0">A tracker gives every object a number, follows it as it moves, and estimates its speed.
+  <div class="cap boxed" data-in="1.0">A tracker gives every object a number, follows it as it moves, and estimates its speed.
     <span class="dim">Trails show the last four seconds.</span></div>
 </section>
 
@@ -121,10 +123,10 @@
 <!-- 8. The whole street -->
 <section class="scene" data-start="63.2" data-end="72.4">
   <img class="media full" data-seq="map_fly" data-from="150" data-fps="30">
-  <div class="shade" style="opacity:0.6"></div>
+  <div class="shade"></div>
   <div class="kicker" data-in="0.2">The whole drive</div>
   <div class="head" data-in="0.3">Every scan stitched into one 3D street</div>
-  <div class="cap" data-in="1.0">The white line is our car's path; the colored lines are the cars, pedestrians and cyclists it followed.</div>
+  <div class="cap boxed" data-in="1.0">The white line is our car's path; the colored lines are the cars, pedestrians and cyclists it followed.</div>
 </section>
 
 <!-- 9. End card -->

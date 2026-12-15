@@ -12,12 +12,17 @@ across time with a 3D Kalman filter + Hungarian association (AB3DMOT).
 
 `PyTorch · PointPillars · YOLO v8 · ROI Fusion · AB3DMOT · TensorRT · ROS 2 · KITTI`
 
-![Tracked objects on KITTI tracking drive 0015: 3D boxes with track IDs in the camera image, and a bird's-eye view](docs/figures/tracks_fusion_0015.webp)
+![The 3D viewer on KITTI tracking drive 0015: the LiDAR scan, and tracked cars, pedestrians and cyclists with ids, speeds and trails](docs/figures/viewer_chase_0015.webp)
 
-*v1.2.0's tracks on KITTI tracking drive 0015 (first 10 s): AB3DMOT with the `tuned` profile,
-pedestrians on the fusion head's scores, cars and cyclists on the LiDAR detections. 3D boxes and
-track IDs projected into the camera image, and the bird's-eye view. `make video SEQ=0015`
-renders the whole drive.*
+*What the ROS node publishes on KITTI tracking drive 0015 (9.5 to 22 s, at a red light while
+people cross), as the 3D viewer shows it: v1.2.0's tracks with their ids, speeds and four-second
+trails, over the LiDAR scan.*
+
+**See it:** [the project page](https://vatsalp2008.github.io/PerceptNet/), with an 80-second
+explainer, and [the 3D viewer](https://vatsalp2008.github.io/PerceptNet/viewer/), which replays the
+drive in the browser. You can turn a sensor off there, compare the tracks with human labels, or
+see the whole drive stitched into one map. `make web-scene site-serve` runs it locally
+([`site/`](site/)).
 
 > ### Status
 >
@@ -331,17 +336,22 @@ standing in for RViz):
 
 ### Figures
 
-![Fused detections on KITTI val frame 001221: camera view and bird's-eye view](docs/figures/detection_fusion_001221.jpg)
+![One frame, step by step: YOLO's 2D boxes, the 3D detections in the image, the LiDAR pillars, the anchor head's per-class scores, and the 3D boxes from above](docs/figures/stages_0015_120.jpg)
 
-*v1.0.0's fused detections on val frame 001221 (score ≥ 0.3). Camera view: ground truth in white,
-predictions in green (car) and blue (cyclist). Bird's-eye view: ground truth in black,
-predictions dashed, over the LiDAR points.*
+*v1.2.0 on frame 120 of KITTI tracking drive 0015, one step at a time
+(`scripts/explain_frame.py`).*
+- *Top:* YOLO's 2D boxes, and the fused 3D detections (score ≥ 0.3) projected into the image.
+- *Bottom, the 45 m in front of the car from above:* the scan's 0.16 m pillars, PointPillars'
+  per-class scores (Car blue, Pedestrian pink, Cyclist amber), and the 3D detections.
 
-![Tracking sequence 0008 in world coordinates: ground truth, LiDAR-only and fused tracks](docs/figures/tracks_0008.png)
+![Tracked objects on KITTI tracking drive 0015: 3D boxes with track IDs in the camera image, and a bird's-eye view](docs/figures/tracks_fusion_0015.webp)
 
-*KITTI tracking sequence 0008 in world coordinates, v1.0.0's models: ground-truth tracks, then
-AB3DMOT on LiDAR-only and on fused detections (the tracks the MOT metrics count, at least 3 frames long).
-A colour change along a path is an identity change.*
+*v1.2.0's tracks on KITTI tracking drive 0015 (first 10 s), scored with AB3DMOT's protocol:
+- the `tuned` profile;
+- pedestrians on the fusion head's scores, cars and cyclists on the LiDAR detections;
+- 3D boxes and track ids projected into the camera image, and the bird's-eye view.
+
+`make video SEQ=0015` renders the whole drive.*
 
 <details>
 <summary>Training curves</summary>

@@ -139,6 +139,8 @@ def main(argv=None):
     p.add_argument("--js", default="", help="code run before each frame (i: drive frame, k: step)")
     p.add_argument("--steps", type=int, default=0, help="video frames spread over the drive frames (0: one each)")
     p.add_argument("--timeline", action="store_true", help="record a composition through window.__ex.setTime")
+    p.add_argument("--range", type=float, nargs=2, default=None, metavar=("START", "END"),
+                   help="with --timeline: only these seconds (frames keep their numbers, to patch a recording)")
     p.add_argument("--no-video", action="store_true", help="keep the PNGs (--frames-dir) and skip the MP4")
     p.add_argument("--size", type=int, nargs=2, default=[1440, 810], metavar=("W", "H"))
     p.add_argument("--fps", type=float, default=10.0)
@@ -169,7 +171,9 @@ def main(argv=None):
         t0 = time.perf_counter()
         if args.timeline:
             n = int(round(dt.evaluate("window.__ex.duration", await_promise=False) * args.fps))
-            for k in range(n):
+            ks = range(n) if not args.range else range(int(args.range[0] * args.fps), min(n, int(args.range[1] * args.fps)))
+            n = len(ks)
+            for k in ks:
                 dt.evaluate(f"window.__ex.setTime({k / args.fps:.6f})")
                 shot = dt.call("Page.captureScreenshot", format="png")
                 (frames_dir / f"{k:06d}.png").write_bytes(base64.b64decode(shot["data"]))

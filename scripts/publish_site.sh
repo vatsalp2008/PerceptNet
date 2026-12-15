@@ -9,15 +9,21 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 [ -f site/index.html ] || { echo "site/index.html missing"; exit 1; }
-for d in site/data/*/; do
+for d in site/data/[0-9]*/; do
   [ -f "$d/scene.json" ] || { echo "no scene.json in $d (make web-scene)"; exit 1; }
+done
+for f in site/data/media/explainer.mp4 site/data/explainer/stages/photo.jpg; do
+  [ -f "$f" ] || { echo "missing $f (see site/explainer/index.html)"; exit 1; }
 done
 
 build=$(mktemp -d)
 wt=$(mktemp -d)
 trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; rm -rf "$build" "$wt"' EXIT
 
-rsync -aL --exclude '.DS_Store' site/ "$build/"            # -L: data folders may be links
+# the explainer composition and its frame sequences only make the video (data/media/explainer.mp4):
+# publish its still pictures (data/explainer/stages), not the rest
+rsync -aL --exclude '.DS_Store' --exclude '/explainer/' --include '/data/explainer/' \
+  --include '/data/explainer/stages/***' --exclude '/data/explainer/*' site/ "$build/"   # -L: data folders may be links
 touch "$build/.nojekyll"                                   # serve files as they are
 echo "site: $(du -sh "$build" | cut -f1), $(find "$build" -type f | wc -l | tr -d ' ') files"
 if [ -n "${DRY_RUN:-}" ]; then
