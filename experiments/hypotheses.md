@@ -642,5 +642,7 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
     - Pedestrian: 76.10 / 76.85 / 76.85 / 76.93 / 77.23 / 76.78;
     - Cyclist: 40.51 / 41.10 / 41.68 / 42.27 / 42.66 / 43.64.
 
-    The node keeps no lag; whether any delay is worth it is the owner's call.
+    The node keeps no lag. The project owner chose no delay (2026-12-14): a track published a
+    scan later reaches the planner 0.1 s (1.4 m at 50 km/h) later, which outweighs about one
+    point of MOTA. No delay option is implemented.
   - Rule keys in the config are `start` and `keep`: YAML reads `on` and `off` as booleans.

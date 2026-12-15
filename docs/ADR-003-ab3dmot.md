@@ -131,7 +131,9 @@ two- or three-parameter rule mostly fits noise.
   - one scan: Car +1.0, Pedestrian +0.75, Cyclist +0.6 MOTA;
   - ten scans (a full second): Car +3.2 of its 5.3-point gap, Pedestrian +0.7, Cyclist +3.1.
 
-  Even full hindsight over the next second leaves most of the cyclist gap. The node publishes
-  without delay.
+  Even full hindsight over the next second leaves most of the cyclist gap. The project owner
+  chose no delay (December 2026): knowing about an object 0.1 s sooner (1.4 m at 50 km/h)
+  matters more than about one point of MOTA. The node publishes each scan's tracks at once,
+  and no delay option is implemented.
 - `TrackPublisher` and the `publish` map accept both rules (`{start, keep, min_hits}`, not
   `on`/`off`, which YAML reads as booleans). The shipped thresholds are unchanged.
