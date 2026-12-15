@@ -7,6 +7,20 @@ released weights are listed with the release that ships them.
 
 ### Added
 
+- **A project page and an 80-second explainer**, published on GitHub Pages
+  (https://vatsalp2008.github.io/PerceptNet/), with the 3D viewer at `/viewer/`:
+  - the page has the explainer, the steps of one frame, clips of a sensor failing, meters against
+    each goal, and the latency split;
+  - `scripts/publish_site.sh` publishes `site/` and its KITTI-derived data to the `gh-pages`
+    branch only.
+- **What-if views**:
+  - `scripts/whatif_detections.py` runs the v1.2 detector with 50% / 90% of the laser points
+    removed, the camera off or the laser off;
+  - the viewer replays each as a track set, and draws predicted (coasting) boxes dashed.
+- `scripts/explain_frame.py`: one frame's steps as pictures (YOLO boxes, pillars, the anchor
+  head's per-class scores, 3D boxes). `scripts/capture_viewer.py` records the viewer or a timed
+  composition (`site/explainer/`) with headless Chrome, then ffmpeg.
+
 - **A 3D web viewer of a tracking drive** (`site/viewer/`, three.js, no build step). It replays a
   KITTI drive in the browser:
   - the 360° LiDAR scan, and the node's tracks with ids, speeds and trails;
@@ -34,6 +48,11 @@ released weights are listed with the release that ships them.
 - `compare_arms.py --min-gain Pedestrian=1.0`: a class named there must also reach that gain,
   with its bootstrap interval above zero (experiment A7's rule).
 - Track frames from `scripts/track.py` and the node's track dicts carry each track's `hits`.
+
+### Changed
+
+- README: the 3D viewer's chase view leads, with links to the page and the viewer; v1.2's
+  frame-by-frame steps replace v1.0.0's detection and world-track figures.
 
 ## [1.2.1] — 2026-12-12
 
