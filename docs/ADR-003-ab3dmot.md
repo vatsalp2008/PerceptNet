@@ -105,6 +105,9 @@ node decides in every frame, before a track's future is known.
   of the mean, or keeping a track published once it qualified, did no better overall.
 - With the final models, the node's published tracks score 79.65 / 76.32 / 42.66 on the tuning
   sequences. The README's tracking numbers stay the protocol's; the live cost is stated next to them.
+- On val, scored once (2026-12-15): the node's tracks score 86.31 / 77.82 / 77.74 with AB3DMOT's
+  threshold afterwards, equal to `track.py`'s v1.2 numbers within 0.02, and 80.69 / 76.09 / 65.80
+  as published live.
 
 
 ## Update: richer live rules, and what hindsight is worth (plan A4c, December 2026)

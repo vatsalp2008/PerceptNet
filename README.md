@@ -309,7 +309,11 @@ standing in for RViz):
   a track once its mean score so far reaches a per-class threshold chosen on the tuning sequences
   (Car 0.4, Pedestrian 0.15, Cyclist 0.55; `configs/tracking.yaml`). There its published tracks
   score 79.65 / 76.32 / 42.66 MOTA: deciding live costs 5–10 points against the protocol's
-  numbers, which no causal rule tried (current score, running mean, latched) closed.
+  numbers, which no causal rule tried (current score, running mean, latched, hysteresis, minimum
+  hits) closed.
+- **On val, scored once:** the node's tracks score 86.31 / 77.82 / 77.74 MOTA with the protocol's
+  threshold afterwards, the tracking table's "As shipped" row within 0.02, and **80.69 / 76.09 /
+  65.80 as published live**. That is what a subscriber receives.
 - **Tracking takes about 2 ms per scan:** the `tuned` tracker coasts tracks through a missed frame,
   associates high-score detections first, and gets the pedestrians from a second decoding.
   Offline the node takes 7.2 ms per scan (9.0 ms p99) with two host synchronizations

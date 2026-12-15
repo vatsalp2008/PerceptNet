@@ -681,6 +681,20 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
     scan later reaches the planner 0.1 s (1.4 m at 50 km/h) later, which outweighs about one
     point of MOTA. No delay option is implemented.
   - Rule keys in the config are `start` and `keep`: YAML reads `on` and `off` as booleans.
+- **Reported once on val (2026-12-15),** the shipped v1.2 models and `tuned` profile, the node's
+  code over AB3DMOT's 11 val sequences (`scripts/node_tracking_check.py --seqs val --final`,
+  logged in `experiments/val_ledger.csv`; `outputs/tracking/node_check_val.json`):
+
+  | Class | Node's tracks, AB3DMOT's threshold afterwards | As published live (threshold) | Live cost |
+  |---|---|---|---|
+  | Car | 86.31 | 80.69 (0.40) | −5.62 |
+  | Pedestrian | 77.82 | 76.09 (0.15) | −1.73 |
+  | Cyclist | 77.74 | 65.80 (0.55) | −11.94 |
+
+  The first column equals the README's v1.2 tracking numbers (86.29 / 77.83 / 77.74, from
+  `scripts/track.py`) within 0.02: the node's trackers run as tracking was evaluated, on val as on
+  the tuning sequences. The live cost is the same shape as on the tuning sequences (−5.12 / −4.84 /
+  −9.59): cars and cyclists pay most, because the live rule misses the starts of real tracks.
 
 ## Observation: with the camera off, the node publishes false pedestrians (2026-12-15)
 

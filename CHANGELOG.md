@@ -55,6 +55,10 @@ released weights are listed with the release that ships them.
 
 ### Changed
 
+- **What the node publishes, scored once on val** (logged): MOTA 80.69 / 76.09 / 65.80 (Car /
+  Pedestrian / Cyclist) as published live. With the protocol's threshold afterwards, the node's
+  tracks score 86.31 / 77.82 / 77.74, the shipped tracking numbers within 0.02.
+  `node_tracking_check.py --seqs val` names the 11 val sequences.
 - README: the 3D viewer's chase view leads, with links to the page and the viewer; v1.2's
   frame-by-frame steps replace v1.0.0's detection and world-track figures.
 
