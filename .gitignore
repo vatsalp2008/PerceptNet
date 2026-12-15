@@ -62,3 +62,6 @@ ros2/log/
 
 # written by cluster/explorer/sync.sh for the synced copy
 .sync_info.json
+
+# web viewer data: derived from KITTI, built by scripts/export_web_scene.py, published to the gh-pages branch only
+site/data/

@@ -7,6 +7,19 @@ released weights are listed with the release that ships them.
 
 ### Added
 
+- **A 3D web viewer of a tracking drive** (`site/viewer/`, three.js, no build step). It replays a
+  KITTI drive in the browser:
+  - the 360° LiDAR scan, and the node's tracks with ids, speeds and trails;
+  - the camera image with the same boxes projected into it;
+  - toggles for ground truth, raw detections, the tracks the live filter still holds back, and
+    tracking without ego-motion compensation;
+  - chase, orbit, top-down and driver cameras, and a map mode that stitches the whole drive into one
+    point cloud with every object's path.
+
+  `scripts/export_web_scene.py` (`make web-scene`, `make site-serve`) writes its data. It replays
+  the node's trackers and publishing rule over `scripts/track.py`'s cached detections, and on drive
+  0015 its tracks equal `track.py`'s (`--check-results`). The data is derived from KITTI (CC BY-NC-SA
+  3.0) and is not committed.
 - **Live publishing rules with hysteresis and a minimum number of hits** (experiment A4c,
   [ADR-003](docs/ADR-003-ab3dmot.md)). A `publish` entry in `configs/tracking.yaml` may be
   `{start, keep, min_hits}`: start publishing a track at one mean score, keep it published down to

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PerceptNet 3D viewer: what the car's software sees</title>
+  <meta name="description" content="A real KITTI drive in 3D: the LiDAR scan, and every car, pedestrian and cyclist PerceptNet detects and tracks, frame by frame.">
+  <link rel="stylesheet" href="viewer.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="stage" aria-label="3D view of the drive"></div>
+
+  <header class="panel title">
+    <a class="brand" href="../">PerceptNet</a>
+    <h1>What the car's software sees</h1>
+    <p id="subtitle">Loading the drive…</p>
+    <button id="infoBtn" class="link">What am I looking at?</button>
+  </header>
+
+  <figure id="inset" class="panel">
+    <div class="inset-media">
+      <img id="cam" alt="The car's front camera at this moment">
+      <canvas id="camOverlay"></canvas>
+    </div>
+    <figcaption>Front camera, with the same boxes drawn on it</figcaption>
+  </figure>
+
+  <aside id="layers" class="panel">
+    <h2>Show</h2>
+    <label><input type="checkbox" data-layer="tracks" checked> Tracked objects</label>
+    <label><input type="checkbox" data-layer="held"> Tracks held back by the live filter</label>
+    <label><input type="checkbox" data-layer="gt"> Right answers (human labels)</label>
+    <label><input type="checkbox" data-layer="det"> Raw detections, before tracking</label>
+    <label><input type="checkbox" data-layer="trails" checked> Trails (last 4 s)</label>
+    <label><input type="checkbox" data-layer="labels" checked> Names and speeds</label>
+    <label><input type="checkbox" data-layer="cone" checked> Camera's field of view</label>
+    <h2>Tracking</h2>
+    <label><input type="radio" name="set" value="live" checked> With motion correction</label>
+    <label><input type="radio" name="set" value="no_ego"> Without (watch the IDs change)</label>
+    <h2>Dots colored by</h2>
+    <label><input type="radio" name="color" value="0" checked> Height</label>
+    <label><input type="radio" name="color" value="1"> Laser return strength</label>
+  </aside>
+
+  <div id="hud" class="panel">
+    <div><span class="k">Our car</span> <span id="egoSpeed">–</span></div>
+    <div id="counts"></div>
+  </div>
+
+  <div id="legend" class="panel">
+    <span><i style="--c:#4da3ff"></i>Car</span>
+    <span><i style="--c:#ff5c8a"></i>Pedestrian</span>
+    <span><i style="--c:#ffc04d"></i>Cyclist</span>
+    <span><i class="gt"></i>Right answer</span>
+  </div>
+
+  <nav id="controls" class="panel" aria-label="Playback">
+    <button id="play" class="icon" aria-label="Play">▶</button>
+    <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Moment in the drive">
+    <span id="time" class="mono">0.0 s</span>
+    <select id="speed" aria-label="Playback speed">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+    </select>
+    <div class="modes" role="group" aria-label="Camera">
+      <button data-mode="chase" class="on">Chase</button>
+      <button data-mode="orbit">Orbit</button>
+      <button data-mode="top">Top</button>
+      <button data-mode="driver">Driver</button>
+      <button data-mode="map">Map</button>
+    </div>
+  </nav>
+
+  <div id="loading" class="panel"><div class="bar"><div id="loadBar"></div></div><span id="loadText">Loading…</span></div>
+  <div id="buffering" class="pill" hidden>Loading the next seconds…</div>
+
+  <dialog id="info">
+    <h2>What am I looking at?</h2>
+    <p>This is a real drive through a German town, recorded by a car with a camera and a spinning laser
+      scanner (LiDAR). PerceptNet is the software that turns those sensors into a list of the objects
+      around the car. Everything here is replayed from what it computed.</p>
+    <ul>
+      <li><b>The dots</b> are the laser scan: about 100,000 distance measurements, 10 times a second.
+        The brighter dots are inside the camera's view. The software only looks for objects there,
+        because it checks each object against the camera picture.</li>
+      <li><b>The colored boxes</b> are the objects it found: <span class="car">cars</span>,
+        <span class="ped">pedestrians</span> and <span class="cyc">cyclists</span>. Each gets a number that
+        stays with it while it is in view, so the car knows it is the same object moving.</li>
+      <li><b>The trails</b> are where each object has been. The software also estimates each object's speed.</li>
+      <li><b>The live filter</b> holds back a new object until the software is fairly sure it is real.
+        Turn on "tracks held back" to see what it is still unsure about.</li>
+      <li><b>Right answers</b> are boxes drawn by people, for checking the software.</li>
+      <li><b>Without motion correction</b>, the tracker forgets that the car itself is moving. Objects
+        then seem to jump and their numbers change. With it, the numbers stay steady.</li>
+      <li><b>Map</b> stitches every scan of the drive into one 3D model of the street.</li>
+    </ul>
+    <p class="small">Keys: space plays or pauses, ← → step one frame, 1–5 switch the camera.</p>
+    <p class="small" id="attribution"></p>
+    <p class="small"><a href="https://github.com/vatsalp2008/PerceptNet">Code and measured results on GitHub</a></p>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
+
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>

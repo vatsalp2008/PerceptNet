@@ -120,6 +120,13 @@ video: ## tracking drive SEQ (default 0001) as an MP4 + GIF: projected 3D tracks
 		--results outputs/tracking/fusion/data --summary outputs/tracking/fusion.json \
 		--out outputs/videos/tracks_$(or $(SEQ),0001).mp4 --gif outputs/videos/tracks_$(or $(SEQ),0001).gif
 
+web-scene: ## a tracking drive SEQ (default 0015) as 3D-viewer data in site/data/ (needs DET_CACHE: track.py --det-cache output)
+	$(PY) scripts/export_web_scene.py --root data/kitti_tracking --seq $(or $(SEQ),0015) \
+		--det-cache $(or $(DET_CACHE),outputs/tracking/runs/det_fusion_v12b_val) --out site/data/$(or $(SEQ),0015)
+
+site-serve: ## serve site/ at http://127.0.0.1:8765 (the 3D viewer is at /viewer/)
+	cd site && $(abspath $(PY)) -m http.server 8765 --bind 127.0.0.1
+
 report: ## collect every results JSON under outputs/ into outputs/RESULTS.md
 	$(PY) scripts/report.py
 
@@ -171,4 +178,4 @@ clean: ## remove caches / build artifacts
 
 .PHONY: help setup data test test-all test-network weights plugins engines gt-database train-lidar train-lidar-smoke overfit overfit-centerpillar \
 	train-camera train-fusion train-fusion-smoke evaluate evaluate-nuscenes evaluate-smoke benchmark robustness track track-plot video report results \
-	visualize plot export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean
+	visualize plot web-scene site-serve export-onnx build-trt cluster-sync cluster-fetch ros2-build ros2-run ros2-track ros2-record ros2-replay docker-train clean
