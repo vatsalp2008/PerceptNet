@@ -1,0 +1,20 @@
+{
+  "sequence": "0015",
+  "frame": 120,
+  "points": 18647,
+  "points_in_range": 17820,
+  "pillars": 6085,
+  "yolo_boxes": 7,
+  "detections": 12,
+  "per_class": {
+    "Car": 3,
+    "Pedestrian": 7,
+    "Cyclist": 2
+  },
+  "min_score": 0.3,
+  "heat_shape": [
+    3,
+    250,
+    220
+  ]
+}
