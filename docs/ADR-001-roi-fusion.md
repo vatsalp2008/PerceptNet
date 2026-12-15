@@ -143,3 +143,16 @@ training frame's ROI features taken from the camera that never saw it
 - `select_fusion_policy.py` now applies v1.2's lesson: a class takes a non-passthrough preset
   only if the drive-level bootstrap interval of (preset − LiDAR-only) on dev is above zero
   (`--mapping`).
+
+## Update: cross-fitted camera features for pedestrians only (plan A7, December 2026)
+A7 tested what A6 suggested: a cross-fitted head that uses the camera for pedestrians only and
+passes cars and cyclists through, on two fresh head seeds.
+
+- **Not adopted** (`experiments/hypotheses.md`, A7). On dev, pedestrian fusion was 1.56 AP above
+  LiDAR-only. That reaches the +1.0 asked for, but the 95% interval [−1.36, +6.34] is not above
+  zero. Cars and cyclists were exactly LiDAR-only's.
+- The image does help the head on pedestrians (+2.96 image on against zeroed, [+0.94, +6.33]).
+  But the head with the image zeroed is 1.4 AP below LiDAR-only, so the two partly cancel out.
+- Shipping stays as in v1.2: every class passes through. The roadmap's next attempt at a camera
+  that helps is point painting: camera scores attached to the LiDAR points before the detector
+  runs, instead of a second stage after it.

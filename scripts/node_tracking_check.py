@@ -82,7 +82,7 @@ def main(argv=None):
 
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--tracking-root", default=str(REPO / "data" / "kitti_tracking"))
-    p.add_argument("--seqs", nargs="+", default=["tune"], help="sequence ids or 'tune'")
+    p.add_argument("--seqs", nargs="+", default=["tune"], help="sequence ids, or tune or val")
     p.add_argument("--lidar-config", default=str(REPO / "configs" / "kitti_pointpillars.yaml"))
     p.add_argument("--fusion-config", default=str(REPO / "configs" / "fusion.yaml"))
     p.add_argument("--lidar-checkpoint", required=True)
@@ -96,7 +96,8 @@ def main(argv=None):
     p.add_argument("--final", action="store_true")
     p.add_argument("--reason", default=None)
     args = p.parse_args(argv)
-    seqs = [s for name in args.seqs for s in (TUNING_SEQS if name == "tune" else [name])]
+    seqs = [s for name in args.seqs
+            for s in (TUNING_SEQS if name == "tune" else AB3DMOT_VAL_SEQS if name == "val" else [name])]
     check_val_sequences(seqs, AB3DMOT_VAL_SEQS, args.final, args.reason, "node_tracking_check", REPO,
                         record={"lidar_checkpoint": args.lidar_checkpoint, "fusion_checkpoint": args.fusion_checkpoint,
                                 "tracking_profile": args.profile})

@@ -45,8 +45,12 @@ released weights are listed with the release that ships them.
   none.
 - `kitti_mot.prepare_sequences` / `errors_with_rows` score many subsets of the same tracker
   output without recomputing 3D IoUs, equal to `errors_per_sequence` of the filtered output.
-- `compare_arms.py --min-gain Pedestrian=1.0`: a class named there must also reach that gain,
-  with its bootstrap interval above zero (experiment A7's rule).
+- **Experiment A7, the camera for pedestrians only** ([ADR-001](docs/ADR-001-roi-fusion.md)): A6's
+  cross-fitted head, using the image for pedestrians and passing cars and cyclists through. Not
+  adopted: on two fresh seeds on dev, pedestrians gained 1.56 AP over LiDAR-only, but the interval
+  [−1.36, +6.34] is not above zero. The shipped weights are unchanged.
+  `compare_arms.py --min-gain Pedestrian=1.0` checks A7's rule: a class named there must also reach
+  that gain, with its bootstrap interval above zero.
 - Track frames from `scripts/track.py` and the node's track dicts carry each track's `hits`.
 
 ### Changed

@@ -591,6 +591,41 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
     from A7, recorded as val-informed.
 - **If not:** recorded here and in ADR-001; nothing ships from A7. The fold cameras on train
   (started alongside the dev heads to save time) are discarded.
+- **A7 outcome (2026-12-15): not adopted; nothing ships from A7.**
+  - The rule: fresh seeds 2 and 3, LiDAR-only against fusion of the same runs, 24 dev drives,
+    1000 paired resamples (`outputs/eval/a7_rule.json`):
+
+    | | LiDAR-only | Fusion | Fusion − LiDAR-only | 95% interval | threshold |
+    |---|---|---|---|---|---|
+    | Car | 72.65 | 72.65 | +0.00 | [+0.00, +0.00] | 0.5 |
+    | Pedestrian | 53.04 | 54.60 | +1.56 | [−1.36, +6.34] | 1.0 |
+    | Cyclist | 74.71 | 74.71 | +0.00 | [+0.00, +0.00] | 1.5 |
+    | mAP | 66.80 | 67.32 | +0.52 | [−0.45, +2.11] | 0.5 |
+
+    The pedestrian gain reaches +1.0, but its interval is not above zero, so LiDAR-only stays. Car
+    and Cyclist are exactly LiDAR-only's: the passthrough check holds.
+  - Per seed (Moderate 3D AP R40, Pedestrian; LiDAR-only / fusion / fusion with the image zeroed):
+
+    | Seed | LiDAR model | LiDAR-only | Fusion | Image zeroed |
+    |---|---|---|---|---|
+    | 2 (in the rule) | `B3-pp-p3-core-s0` | 50.46 | 52.66 | 48.10 |
+    | 3 (in the rule) | `B3-pp-p3-core-s1` | 55.62 | 56.55 | 55.20 |
+    | 0 (A6's, reported) | `B3-pp-p3-core-s0` | 50.46 | 55.31 | 49.04 |
+    | 1 (A6's, reported) | `B3-pp-p3-core-s1` | 55.62 | 57.38 | 54.46 |
+
+  - Reported, not part of the rule: all four seeds, fusion − LiDAR-only +2.44 [−0.38, +7.03]
+    (`a7_four_seeds.json`); the image on the fresh seeds, on − zeroed, +2.96 [+0.94, +6.33]
+    (`a7_camera_contribution.json`).
+  - **Reading.** The head does use the image for pedestrians. Image on against zeroed is clear of
+    zero on the fresh seeds, as it was on A6's. But part of that only makes up for the head's own
+    cost: with the image zeroed, the head is 1.4 AP below LiDAR-only (51.65 against 53.04). What
+    is left over LiDAR-only is small next to the spread between drives. The fresh seeds gained
+    less than the two that suggested the idea (+1.56 against +3.31), as expected once those seeds
+    are set aside. With 24 drives, the interval needs an effect of about 3 AP to clear zero.
+  - **A change from the plan above:** the train-fold cameras (`kitti_yolov8m_f{0,1}`, 2D mAP
+    89.55 and 82.76 on dev) are kept on cluster storage instead of discarded. The roadmap's next
+    camera experiment, point painting, needs cameras cross-fitted on train's folds. These were
+    trained before A7's result existed, and nothing A7 found chose or tuned them.
 
 ## A4c — a live publishing rule closer to the offline protocol (written 2026-12-13, before the sweep)
 - **The gap.** On the tuning sequences the node's published tracks score 79.65 / 76.32 / 42.66
