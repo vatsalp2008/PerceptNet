@@ -646,3 +646,20 @@ recorded in the final head's checkpoint (`scripts/set_fusion_policy.py --set ...
     scan later reaches the planner 0.1 s (1.4 m at 50 km/h) later, which outweighs about one
     point of MOTA. No delay option is implemented.
   - Rule keys in the config are `start` and `keep`: YAML reads `on` and `off` as booleans.
+
+## Observation: with the camera off, the node publishes false pedestrians (2026-12-15)
+
+Seen while making the 3D viewer's what-if views (`scripts/whatif_detections.py`,
+`scripts/export_web_scene.py`) on tracking drive 0015. Drive 0015 is one of AB3DMOT's val
+sequences, so no number below is a score, and nothing here is chosen from it.
+
+- **What happens.** With no image, the pedestrian tracker's input falls back from the head's
+  plain re-scoring to the published (LiDAR) detections. The live threshold for pedestrians (0.15,
+  `configs/tracking.yaml`) was chosen for the re-scoring's scores. On the LiDAR scores it lets many
+  more tracks through: the node published 8.9 pedestrian tracks a frame, against 1.4 with the
+  camera and 2.0 labeled pedestrians. Cars and cyclists published the same as with the camera.
+- **Pedestrian detections from 0.1 up on this drive:** 477 with the camera, 5,326 without.
+- **What to do (roadmap phase 2, health and degradation).** Give camera-off pedestrian publishing
+  its own threshold, chosen on the ten tuning sequences with camera-off detection caches
+  (`scripts/choose_publish_thresholds.py`). Have the health monitor report the camera-off mode.
+  Only then look at val, once, as for any final model.

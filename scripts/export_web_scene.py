@@ -14,6 +14,9 @@ compensation and the profile's live publishing rule (``perceptnet/ros2/pipeline.
 * ``all``: every track the trackers report, before the publishing rule;
 * ``no_ego``: the same trackers without ego-motion compensation, then the publishing rule.
 
+``--extra-set NAME=DIR`` adds a set from another detection cache, such as a
+``scripts/whatif_detections.py`` scenario, tracked and published like ``live``.
+
 ``--check-results`` compares ``all`` with a ``scripts/track.py --save-dir`` output of the same
 detections. They should be the same tracks, frame by frame.
 
@@ -61,6 +64,14 @@ CLASSES = ("Car", "Pedestrian", "Cyclist")
 FPS = 10.0
 OXTS_VF = 8                                # OXTS column: forward velocity (m/s)
 MAP_HEIGHT_SCALE = 0.02                    # map.bin's height above the road: m per unit
+# what the viewer shows for scripts/whatif_detections.py's scenarios: the share of the scan the
+# detector did not see, and whether the camera or the LiDAR was off
+SCENARIO_META = {
+    "lidar_drop_50": {"drop": 0.5, "text": "Half of each scan's points removed before detection."},
+    "lidar_drop_90": {"drop": 0.9, "text": "90% of each scan's points removed before detection."},
+    "camera_off": {"camera_off": True, "text": "No image: the second stage zero-fills its image features."},
+    "lidar_off": {"drop": 1.0, "text": "No scan: the camera-only fallback (2D boxes lifted to 3D)."},
+}
 EMPTY = {"boxes": np.zeros((0, 7)), "scores": np.zeros(0), "names": np.zeros(0, dtype=object)}
 
 
@@ -92,14 +103,16 @@ def replay_tracks(seq: KittiTrackingSequence, detect: Callable, tracker_configs:
 
 
 def track_rows(tracks: List, fps: float = FPS) -> list:
-    """Compact JSON rows ``[id, class, x, y, z, dx, dy, dz, yaw, vx, vy, score]``: LiDAR frame,
-    speed in m/s."""
+    """Compact JSON rows ``[id, class, x, y, z, dx, dy, dz, yaw, vx, vy, score, coasting]``: LiDAR
+    frame, speed in m/s, and the frames since the track last had a detection (0: seen this frame;
+    more: its box is the Kalman filter's prediction)."""
     rows = []
     for t in tracks:
         b = np.asarray(t.box, dtype=float)
         v = np.asarray(t.velocity, dtype=float) * fps
         rows.append([int(t.id), int(t.label), *np.round(b[:6], 2).tolist(), round(float(b[6]), 3),
-                     round(float(v[0]), 2), round(float(v[1]), 2), round(float(t.score), 3)])
+                     round(float(v[0]), 2), round(float(v[1]), 2), round(float(t.score), 3),
+                     int(getattr(t, "time_since_update", 0))])
     return rows
 
 
@@ -227,7 +240,8 @@ def export_scene(root: Path, seq_id: str, detect: Callable, tracker_configs: Dic
                  out: Path, first: int = 0, count: int = 0, max_points: int = 22000, voxel: float = 0.1,
                  view_range: float = 55.0, map_voxel: float = 0.15, map_range: float = 35.0, map_every: int = 2,
                  image_width: int = 760, chunk: int = 10, point_scale: float = 0.01, title: str = "",
-                 model_label: str = "", check_results: Optional[Path] = None) -> dict:
+                 model_label: str = "", check_results: Optional[Path] = None,
+                 extra_sets: Optional[Dict[str, Callable]] = None, extra_meta: Optional[Dict[str, dict]] = None) -> dict:
     import cv2
 
     seq = KittiTrackingSequence(root, seq_id)                     # what the model sees: camera view
@@ -237,6 +251,7 @@ def export_scene(root: Path, seq_id: str, detect: Callable, tracker_configs: Dic
 
     reported, live = replay_tracks(seq, detect, tracker_configs, make_publisher())
     _, no_ego = replay_tracks(seq, detect, tracker_configs, make_publisher(), ego_motion=False)
+    extra = {name: replay_tracks(seq, fn, tracker_configs, make_publisher())[1] for name, fn in (extra_sets or {}).items()}
     check = compare_with_results(reported, check_results, seq) if check_results else None
 
     frames = [f for f in seq.frames if f >= first]
@@ -258,6 +273,7 @@ def export_scene(root: Path, seq_id: str, detect: Callable, tracker_configs: Dic
             "live": track_rows(live[f]),
             "all": track_rows(reported[f]),
             "no_ego": track_rows(no_ego[f]),
+            **{name: track_rows(pub[f]) for name, pub in extra.items()},
             "gt": [[int(t), cls_index[str(n)], *np.round(b[:6], 2).tolist(), round(float(b[6]), 3)]
                    for t, n, b in zip(gt["ids"], gt["names"], gt["boxes"])],
             "det": [[cls_index[str(n)], *np.round(b[:6], 2).tolist(), round(float(b[6]), 3), round(float(s), 3)]
@@ -322,10 +338,11 @@ def export_scene(root: Path, seq_id: str, detect: Callable, tracker_configs: Dic
         "frame_ids": frames,
         "classes": list(CLASSES),
         "track_sets": {
-            "live": "What the ROS node publishes: each track once its running mean score reaches its class's "
-                    "threshold.",
-            "all": "Every track the trackers report, before the publishing rule.",
-            "no_ego": "The same trackers without ego-motion compensation (speeds relative to the car).",
+            "live": {"text": "What the ROS node publishes: each track once its running mean score reaches its "
+                             "class's threshold."},
+            "all": {"text": "Every track the trackers report, before the publishing rule."},
+            "no_ego": {"text": "The same trackers without ego-motion compensation (speeds relative to the car)."},
+            **{name: dict((extra_meta or {}).get(name, {})) for name in extra},
         },
         "point_scale": point_scale,
         "chunk_frames": chunk,
@@ -366,6 +383,8 @@ def main(argv=None):
     p.add_argument("--model-label", default="PerceptNet v1.2.0, tuned tracker, live publishing")
     p.add_argument("--check-results", default=None,
                    help="directory of scripts/track.py --save-dir output for the same detections")
+    p.add_argument("--extra-set", nargs="*", default=[], metavar="NAME=DIR",
+                   help="more track sets from other detection caches (e.g. scripts/whatif_detections.py output)")
     args = p.parse_args(argv)
 
     from track import cached_detections
@@ -374,11 +393,17 @@ def main(argv=None):
     seq = KittiTrackingSequence(args.root, args.seq)
     detect = cached_detections(Path(args.det_cache) / f"{seq.seq}.npz", seq, None, CLASSES)
     configs = load_tracking_profile(args.tracking_config, args.profile, CLASSES)
+    extra, meta = {}, {}
+    for item in args.extra_set:
+        name, _, directory = item.partition("=")
+        extra[name] = cached_detections(Path(directory) / f"{seq.seq}.npz", seq, None, CLASSES)
+        meta[name] = SCENARIO_META.get(name, {})
     report = export_scene(
         Path(args.root), args.seq, detect, configs, lambda: make_publisher(args.tracking_config, args.profile, configs),
         Path(args.out), first=args.first, count=args.count, max_points=args.max_points, voxel=args.voxel,
         map_voxel=args.map_voxel, image_width=args.image_width, title=args.title, model_label=args.model_label,
-        check_results=Path(args.check_results) / f"{seq.seq}.txt" if args.check_results else None)
+        check_results=Path(args.check_results) / f"{seq.seq}.txt" if args.check_results else None,
+        extra_sets=extra, extra_meta=meta)
     print(json.dumps(report, indent=2))
 
 

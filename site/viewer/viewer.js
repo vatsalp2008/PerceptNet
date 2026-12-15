@@ -54,16 +54,22 @@ function pointMaterial(scale, kind, heightScale = 0.02) {
     uniforms: {
       uScale: { value: scale }, uSize: { value: 0.07 }, uMode: { value: 0 }, uGround: { value: -LIDAR_HEIGHT },
       uDim: { value: 0.55 }, uViewH: { value: 900 }, uMaxPx: { value: 6 }, uHScale: { value: heightScale },
+      uDrop: { value: 0 },
     },
     vertexShader: /* glsl */ `
       attribute float attr;
-      uniform float uScale, uSize, uMode, uGround, uDim, uViewH, uMaxPx, uHScale;
+      uniform float uScale, uSize, uMode, uGround, uDim, uViewH, uMaxPx, uHScale, uDrop;
       varying vec3 vColor;
       vec3 ramp(float t) {
         vec3 a = vec3(0.16, 0.24, 0.38), b = vec3(0.30, 0.58, 0.84), c = vec3(0.90, 0.95, 1.0);
         return t < 0.5 ? mix(a, b, t * 2.0) : mix(b, c, (t - 0.5) * 2.0);
       }
       void main() {
+        if (uDrop > 0.0 && fract(sin(float(gl_VertexID) * 12.9898) * 43758.5453) < uDrop) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);           // a dropped dot: outside the view
+          gl_PointSize = 0.0;
+          return;
+        }
         vec3 p = position * uScale;
         float inView = 1.0, inten = 0.5, h;
         #ifdef SCAN
@@ -111,10 +117,12 @@ function boxGeometry() {
   return g;
 }
 const BOX_LINES = boxGeometry();
+new THREE.LineSegments(BOX_LINES).computeLineDistances();     // for the dashed (predicted) boxes
 const BOX_FILL = new THREE.BoxGeometry(1, 1, 1);
 const lineMats = CLASS_COLORS.map((c) => new THREE.LineBasicMaterial({ color: c }));
 const heldMats = CLASS_COLORS.map((c) => new THREE.LineBasicMaterial({ color: c, transparent: true, opacity: 0.35 }));
 const fillMats = CLASS_COLORS.map((c) => new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: 0.13, depthWrite: false }));
+const coastMats = CLASS_COLORS.map((c) => new THREE.LineDashedMaterial({ color: c, dashSize: 0.12, gapSize: 0.08 }));
 const gtMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.75 });
 const detMat = new THREE.LineBasicMaterial({ color: 0x9aa4b2, transparent: true, opacity: 0.5 });
 
@@ -342,6 +350,8 @@ function drawFrame() {
   const g = state.geoms[i];
   $("buffering").hidden = !!g;
   if (g) scanPoints.geometry = g;
+  const meta = sc.track_sets[state.set] || {};
+  if (scanMaterial) scanMaterial.uniforms.uDrop.value = meta.drop || 0;
 
   boxPool.begin(); labelPool.begin(); trailPool.begin();
   const set = state.set;
@@ -349,14 +359,15 @@ function drawFrame() {
   const counts = [0, 0, 0];
   if (state.layers.tracks) {
     for (const row of rows) {
-      placeBox(row, 2, lineMats[row[1]], fillMats[row[1]]);
+      const predicted = row[12] > 0;
+      placeBox(row, 2, predicted ? coastMats[row[1]] : lineMats[row[1]], predicted ? null : fillMats[row[1]]);
       counts[row[1]]++;
       if (state.layers.labels && Math.hypot(row[2], row[3]) < LABEL_RANGE) {
         const l = labelPool.get();
         l.position.set(row[2], row[3], row[4] + row[7] / 2 + 0.35);
-        l.element.className = "obj-label";
+        l.element.className = predicted ? "obj-label held" : "obj-label";
         l.element.style.setProperty("--c", CLASS_COLORS[row[1]]);
-        l.element.textContent = `${CLASS_NAMES[row[1]]} ${row[0]} · ${speedText(row)}`;
+        l.element.textContent = `${CLASS_NAMES[row[1]]} ${row[0]} · ${predicted ? "predicted, not seen" : speedText(row)}`;
       }
       if (state.layers.trails) drawTrail(set, row[0], i);
     }
@@ -419,6 +430,15 @@ function drawInset(fr, i) {
   const { width: W, height: H } = state.scene.image;
   if (camCanvas.width !== W) { camCanvas.width = W; camCanvas.height = H; }
   ctx.clearRect(0, 0, W, H);
+  if ((state.scene.track_sets[state.set] || {}).camera_off) {
+    ctx.fillStyle = "rgba(6, 9, 15, 0.86)";
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#e6ebf2";
+    ctx.font = `600 ${Math.round(H / 7)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.fillText("Camera off", W / 2, H / 2 + H / 20);
+    ctx.textAlign = "start";
+  }
   ctx.lineWidth = 1.6;
   const draw = (row, off, color, alpha) => {
     const uv = corners(row, off).map(([x, y, z]) => toImage(x, y, z));
@@ -563,6 +583,34 @@ function bindUI() {
   window.addEventListener("resize", resize);
 }
 
+
+// --------------------------------------------------------------------------- scripting (recording clips)
+window.__pn = {
+  ready: null,
+  frames: () => state.scene.n_frames,
+  loaded: () => state.geoms.filter(Boolean).length,
+  setFrame: (i) => { setPlaying(false); setFrame(i); },
+  setMode: (m) => setMode(m),
+  setSet: (s) => { state.set = s; state.dirty = true; },
+  setLayers: (o) => { Object.assign(state.layers, o); state.dirty = true; },
+  setCamera: (pos, target) => {               // world coordinates; orbit and map modes
+    camera.position.set(...pos); controls.target.set(...target); controls.update(); modeStart = false;
+  },
+  egoWorld: (i, x = 0, y = 0, z = 0) => egoPoint(x, y, z, i).toArray(),
+  // map mode: look at the whole drive from an angle (radians), a distance and a height (x its size)
+  mapView: (angle, dist = 0.9, height = 0.7) => {
+    const box = new THREE.Box3();
+    poses.forEach((P) => box.expandByPoint(new THREE.Vector3().setFromMatrixPosition(P)));
+    const c = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3());
+    const r = Math.max(size.x, size.y, 60);
+    controls.target.copy(c);
+    camera.position.set(c.x + Math.cos(angle) * r * dist, c.y + Math.sin(angle) * r * dist, c.z + r * height);
+    controls.update(); modeStart = false;
+  },
+  // resolves once the requested frame is drawn and rendered
+  settle: () => new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(() => res(true)))),
+};
+
 async function main() {
   bindUI();
   resize();
@@ -572,7 +620,9 @@ async function main() {
   state.scene = sc;
   setupCalib(sc.calib);
   buildCone();
-  for (const s of ["live", "no_ego"]) buildHistory(s);
+  const sets = Object.keys(sc.frames[0]).filter((k) => !["all", "gt", "det"].includes(k));
+  for (const s of sets) buildHistory(s);
+  document.querySelectorAll("input[name=set]").forEach((r) => { if (!sets.includes(r.value)) r.closest("label").remove(); });
   scanMaterial = pointMaterial(sc.point_scale, "scan");
   scanPoints.material = scanMaterial;
   $("scrub").max = sc.n_frames - 1;
@@ -580,7 +630,14 @@ async function main() {
   $("attribution").textContent = sc.attribution;
 
   const want = params.get("set");
-  if (want === "no_ego") { state.set = "no_ego"; document.querySelector("input[name=set][value=no_ego]").checked = true; }
+  if (want && sets.includes(want)) { state.set = want; document.querySelector(`input[name=set][value=${want}]`).checked = true; }
+  if (params.get("clean") === "1") document.body.classList.add("clean");
+  if (params.get("caption")) {
+    const cap = document.createElement("div");
+    cap.className = "caption";
+    cap.textContent = params.get("caption");
+    document.body.appendChild(cap);
+  }
   setFrame(+(params.get("frame") || 0));
   setMode(MODES.includes(params.get("mode")) ? params.get("mode") : "chase");
 
@@ -593,7 +650,8 @@ async function main() {
     $("loadBar").style.width = `${(done / first) * 100}%`;
   })));
   $("loading").remove();
-  for (let w = 0; w < 3; w++) chunkWorker();
+  const workers = Array.from({ length: 3 }, () => chunkWorker());
+  window.__pn.ready = Promise.all(workers).then(() => true);
   if (params.get("autoplay") !== "0") setPlaying(true);
 }
 main().catch((e) => {

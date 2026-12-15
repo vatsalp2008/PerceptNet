@@ -42,9 +42,13 @@
     <label><input type="checkbox" data-layer="trails" checked> Trails (last 4 s)</label>
     <label><input type="checkbox" data-layer="labels" checked> Names and speeds</label>
     <label><input type="checkbox" data-layer="cone" checked> Camera's field of view</label>
-    <h2>Tracking</h2>
-    <label><input type="radio" name="set" value="live" checked> With motion correction</label>
-    <label><input type="radio" name="set" value="no_ego"> Without (watch the IDs change)</label>
+    <h2>What if…</h2>
+    <label><input type="radio" name="set" value="live" checked> Everything works</label>
+    <label><input type="radio" name="set" value="lidar_drop_50"> Half the laser dots are lost</label>
+    <label><input type="radio" name="set" value="lidar_drop_90"> 90% of the laser dots are lost</label>
+    <label><input type="radio" name="set" value="camera_off"> The camera fails</label>
+    <label><input type="radio" name="set" value="lidar_off"> The laser scanner fails</label>
+    <label><input type="radio" name="set" value="no_ego"> Tracking ignores our own motion</label>
     <h2>Dots colored by</h2>
     <label><input type="radio" name="color" value="0" checked> Height</label>
     <label><input type="radio" name="color" value="1"> Laser return strength</label>
@@ -99,8 +103,12 @@
       <li><b>The live filter</b> holds back a new object until the software is fairly sure it is real.
         Turn on "tracks held back" to see what it is still unsure about.</li>
       <li><b>Right answers</b> are boxes drawn by people, for checking the software.</li>
-      <li><b>Without motion correction</b>, the tracker forgets that the car itself is moving. Objects
-        then seem to jump and their numbers change. With it, the numbers stay steady.</li>
+      <li><b>Dashed boxes</b> are predictions: the object was not seen this moment (hidden behind
+        something, or missed), so the tracker carries it forward from its speed for up to a few frames.</li>
+      <li><b>What if…</b> replays the same drive with a sensor failing. With fewer laser dots the
+        software misses more; with the camera off it relies on the laser alone; with the laser off it
+        falls back to the camera, which finds objects but guesses their distance poorly. If tracking
+        ignores the car's own motion, objects seem to jump and their numbers change.</li>
       <li><b>Map</b> stitches every scan of the drive into one 3D model of the street.</li>
     </ul>
     <p class="small">Keys: space plays or pauses, ← → step one frame, 1–5 switch the camera.</p>

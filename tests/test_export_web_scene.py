@@ -106,8 +106,12 @@ def test_export_scene_writes_a_readable_scene(tmp_path):
     configs = load_tracking_profile(REPO / "configs" / "tracking.yaml", "tuned", CLASSES)
     out = tmp_path / "scene"
     rep = exp.export_scene(tmp_path, "0", gt_detector, configs, lambda: None, out, chunk=3, max_points=200,
-                           map_every=1)
+                           map_every=1, extra_sets={"camera_off": gt_detector},
+                           extra_meta={"camera_off": exp.SCENARIO_META["camera_off"]})
     scene = json.loads((out / "scene.json").read_text())
+    assert scene["track_sets"]["camera_off"]["camera_off"] is True
+    assert all(f["camera_off"] == f["live"] for f in scene["frames"])
+    assert all(len(r) == 13 and r[12] == 0 for f in scene["frames"][1:] for r in f["live"])
     assert scene["n_frames"] == rep["frames"] == 4
     assert len(scene["frames"]) == len(scene["poses"]) == 4 and len(scene["chunks"]) == 2
     assert all(len(f["live"]) == len(f["all"]) == 2 for f in scene["frames"][1:])

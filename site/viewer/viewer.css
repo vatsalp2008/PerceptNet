@@ -96,3 +96,11 @@ dialog button { margin-top: 6px; padding: 6px 14px; border-radius: 8px; border: 
   .modes button { padding: 6px 7px; }
   #time { width: 64px; }
 }
+
+/* recording: the 3D view and labels only */
+body.clean .panel, body.clean .pill { display: none !important; }
+.caption {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); padding: 10px 20px; border-radius: 10px;
+  background: rgba(8, 11, 18, 0.78); border: 1px solid var(--line); font-size: 24px; font-weight: 600;
+  letter-spacing: 0.01em; white-space: nowrap;
+}

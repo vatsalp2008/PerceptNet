@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1600">
+  <title>How the computer sees: PerceptNet explainer (composition)</title>
+  <!--
+    A seekable composition: window.__ex.setTime(t) draws the frame at t seconds and resolves once its
+    images are decoded. scripts/capture_viewer.py --timeline records it; open it with ?t=12 to look
+    at one moment, or ?play=1 to watch it in real time. Its pictures come from scripts/explain_frame.py
+    and recordings of the 3D viewer, in site/data/explainer/ (derived from KITTI, CC BY-NC-SA 3.0).
+  -->
+  <style>
+    :root { --bg: #0b0f17; --text: #e6ebf2; --muted: #94a0b4; --accent: #7fd1ff; --car: #4da3ff; --ped: #ff5c8a; --cyc: #ffc04d; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 1600px; height: 900px; overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    .scene { position: absolute; inset: 0; opacity: 0; }
+    .media { position: absolute; object-fit: cover; border-radius: 14px; }
+    .full { inset: 0; width: 1600px; height: 900px; border-radius: 0; }
+    .kicker { position: absolute; left: 80px; top: 56px; font-size: 20px; font-weight: 650; letter-spacing: 0.14em;
+      text-transform: uppercase; color: var(--accent); }
+    .head { position: absolute; left: 80px; top: 88px; font-size: 46px; font-weight: 700; letter-spacing: -0.01em; }
+    .cap { position: absolute; left: 80px; right: 80px; bottom: 56px; font-size: 30px; line-height: 1.35; color: var(--text); }
+    .cap .dim { color: var(--muted); }
+    .tag { position: absolute; font-size: 22px; font-weight: 600; padding: 6px 14px; border-radius: 8px;
+      background: rgba(8, 11, 18, 0.78); border: 1px solid rgba(255,255,255,0.1); }
+    .shade { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(11,15,23,0.85) 0%, rgba(11,15,23,0.2) 35%,
+      rgba(11,15,23,0.2) 65%, rgba(11,15,23,0.9) 100%); }
+    .title1 { position: absolute; left: 80px; top: 300px; font-size: 76px; font-weight: 750; letter-spacing: -0.02em; line-height: 1.05; max-width: 1200px; }
+    .title2 { position: absolute; left: 84px; top: 500px; font-size: 30px; color: var(--muted); }
+    .brand { position: absolute; left: 84px; top: 240px; font-size: 24px; font-weight: 700; color: var(--accent); letter-spacing: 0.06em; }
+    .stat { position: absolute; width: 440px; }
+    .stat b { display: block; font-size: 64px; font-weight: 750; letter-spacing: -0.02em; }
+    .stat span { font-size: 24px; color: var(--muted); line-height: 1.3; display: block; }
+    .small { font-size: 20px; color: var(--muted); }
+    .car { color: var(--car); } .ped { color: var(--ped); } .cyc { color: var(--cyc); }
+  </style>
+</head>
+<body>
+
+<!-- 1. Title, over the map fly-through -->
+<section class="scene" data-start="0" data-end="5.2">
+  <img class="media full" data-seq="map_fly" data-from="0" data-fps="30">
+  <div class="shade"></div>
+  <div class="brand" data-in="0.3">PERCEPTNET</div>
+  <div class="title1" data-in="0.5">How a car's software<br>sees the street</div>
+  <div class="title2" data-in="1.2">A camera and a laser scanner, turned into tracked 3D objects nearly 200 times a second</div>
+</section>
+
+<!-- 2. Two sensors -->
+<section class="scene" data-start="5" data-end="12.6">
+  <div class="kicker" data-in="0.2">Two sensors</div>
+  <div class="head" data-in="0.3">What the car records</div>
+  <img class="media" src="../data/explainer/stages/photo.jpg" style="left:80px; top:200px; width:700px; height:420px;" data-in="0.5" data-zoom="1.04">
+  <img class="media" data-seq="dots" data-from="0" data-fps="10" style="left:820px; top:200px; width:700px; height:420px;" data-in="0.9">
+  <div class="tag" style="left:96px; top:216px;" data-in="0.7">Camera</div>
+  <div class="tag" style="left:836px; top:216px;" data-in="1.1">Laser scanner (LiDAR)</div>
+  <div class="cap" data-in="1.3">The camera sees <b>what</b> things are. The laser measures <b>where</b> they are:
+    about 100,000 distances, ten times a second.</div>
+</section>
+
+<!-- 3. The camera finds objects -->
+<section class="scene" data-start="12.4" data-end="19.6">
+  <div class="kicker" data-in="0.2">Step 1 · camera</div>
+  <div class="head" data-in="0.3">Find objects in the photo</div>
+  <img class="media" src="../data/explainer/stages/photo.jpg" style="left:80px; top:190px; width:1440px; height:435px;">
+  <img class="media" src="../data/explainer/stages/photo_yolo.png" style="left:80px; top:190px; width:1440px; height:435px;" data-in="1.2">
+  <div class="cap" data-in="1.4">A neural network (YOLO) draws a box around every <span class="car">car</span>,
+    <span class="ped">person</span> and <span class="cyc">cyclist</span> it recognizes. Flat boxes: no distance yet.</div>
+</section>
+
+<!-- 4. The laser finds them in 3D -->
+<section class="scene" data-start="19.4" data-end="34.2">
+  <div class="kicker" data-in="0.2">Step 2 · laser</div>
+  <div class="head" data-in="0.3">Find objects in 3D, from above</div>
+  <img class="media" src="../data/explainer/stages/bev_points.png" style="left:80px; top:190px; width:560px; height:560px;" data-in="0.5">
+  <img class="media" src="../data/explainer/stages/bev_pillars.png" style="left:80px; top:190px; width:560px; height:560px;" data-in="3.6">
+  <img class="media" src="../data/explainer/stages/bev_heat.png" style="left:80px; top:190px; width:560px; height:560px;" data-in="7.2">
+  <img class="media" src="../data/explainer/stages/bev_boxes.png" style="left:80px; top:190px; width:560px; height:560px;" data-in="10.8">
+  <div class="cap" style="left:700px; bottom:auto; top:250px; font-size:34px;" data-in="0.6" data-out="3.6">The laser's dots, seen from above. Our car is at the bottom.</div>
+  <div class="cap" style="left:700px; bottom:auto; top:250px; font-size:34px;" data-in="3.8" data-out="7.2">They are grouped into 16 cm columns, so a fast 2D network can read them like an image.</div>
+  <div class="cap" style="left:700px; bottom:auto; top:250px; font-size:34px;" data-in="7.4" data-out="10.8">The network lights up where it thinks a <span class="car">car</span>, a <span class="ped">pedestrian</span> or a <span class="cyc">cyclist</span> is.</div>
+  <div class="cap" style="left:700px; bottom:auto; top:250px; font-size:34px;" data-in="11">Each glow becomes a 3D box: position, size and direction, in metres.</div>
+  <div class="small" style="position:absolute; left:700px; top:620px;" data-in="0.6">PointPillars, about 2 ms per scan on one GPU</div>
+</section>
+
+<!-- 5. Check against the photo -->
+<section class="scene" data-start="34" data-end="41.2">
+  <div class="kicker" data-in="0.2">Step 3 · both</div>
+  <div class="head" data-in="0.3">Check every 3D box against the photo</div>
+  <img class="media" src="../data/explainer/stages/photo_3d.png" style="left:80px; top:190px; width:1440px; height:435px;" data-in="0.5" data-zoom="1.03">
+  <div class="cap" data-in="1.2">Each 3D box is projected into the camera picture, and a second network looks at both.
+    Today that mostly helps follow pedestrians.</div>
+</section>
+
+<!-- 6. Follow each object over time -->
+<section class="scene" data-start="41" data-end="53.4">
+  <img class="media full" data-seq="track_chase" data-from="0" data-fps="10">
+  <div class="shade" style="opacity:0.7"></div>
+  <div class="kicker" data-in="0.2">Step 4 · time</div>
+  <div class="head" data-in="0.3">Follow each object, frame by frame</div>
+  <div class="cap" data-in="1.0">A tracker gives every object a number, follows it as it moves, and estimates its speed.
+    <span class="dim">Trails show the last four seconds.</span></div>
+</section>
+
+<!-- 7. When a sensor fails -->
+<section class="scene" data-start="53.2" data-end="63.4">
+  <div class="kicker" data-in="0.2">Robustness</div>
+  <div class="head" data-in="0.3">When a sensor fails</div>
+  <img class="media" data-seq="drop90" data-from="0" data-fps="10" style="left:80px; top:200px; width:470px; height:470px;" data-in="0.4">
+  <img class="media" data-seq="camera_off" data-from="0" data-fps="10" style="left:565px; top:200px; width:470px; height:470px;" data-in="0.7">
+  <img class="media" data-seq="lidar_off" data-from="0" data-fps="10" style="left:1050px; top:200px; width:470px; height:470px;" data-in="1.0">
+  <div class="tag" style="left:96px; top:216px;" data-in="0.6">90% of the laser dots lost</div>
+  <div class="tag" style="left:581px; top:216px;" data-in="0.9">Camera off</div>
+  <div class="tag" style="left:1066px; top:216px;" data-in="1.2">Laser off: camera only</div>
+  <div class="cap" data-in="1.6">With half the laser dots gone it keeps 92% of its accuracy. Without the laser, the camera
+    still finds objects, with rough distances. Without the camera, it reports false pedestrians: the next fix.</div>
+</section>
+
+<!-- 8. The whole street -->
+<section class="scene" data-start="63.2" data-end="72.4">
+  <img class="media full" data-seq="map_fly" data-from="150" data-fps="30">
+  <div class="shade" style="opacity:0.6"></div>
+  <div class="kicker" data-in="0.2">The whole drive</div>
+  <div class="head" data-in="0.3">Every scan stitched into one 3D street</div>
+  <div class="cap" data-in="1.0">The white line is our car's path; the colored lines are the cars, pedestrians and cyclists it followed.</div>
+</section>
+
+<!-- 9. End card -->
+<section class="scene" data-start="72.2" data-end="80">
+  <div class="brand" style="top:120px" data-in="0.2">PERCEPTNET</div>
+  <div class="head" style="top:160px; font-size:52px" data-in="0.3">Measured, not promised</div>
+  <div class="stat" style="left:84px; top:300px" data-in="0.6"><b>5.1 ms</b><span>per frame, camera to tracks<br>(196 frames a second, one RTX A5000)</span></div>
+  <div class="stat" style="left:584px; top:300px" data-in="0.9"><b>78.8</b><span>car 3D accuracy (KITTI AP,<br>target above 75)</span></div>
+  <div class="stat" style="left:1084px; top:300px" data-in="1.2"><b>77.8</b><span>pedestrian tracking (MOTA,<br>target above 75)</span></div>
+  <div class="small" style="position:absolute; left:84px; top:560px; width:1400px; font-size:24px; line-height:1.5" data-in="1.6">
+    Open source, with every number measured on KITTI's validation data. Pedestrian detection (48.3) still misses its target of 55.</div>
+  <div style="position:absolute; left:84px; top:680px; font-size:30px; font-weight:650" data-in="2.0">github.com/vatsalp2008/PerceptNet</div>
+  <div class="small" style="position:absolute; left:84px; top:760px" data-in="2.2">Drive data: the KITTI Vision Benchmark Suite (Geiger, Lenz, Urtasun, CVPR 2012), CC BY-NC-SA 3.0.</div>
+</section>
+
+<script>
+  const FADE = 0.45;                       // seconds of fade at a scene's edges and an element's entry
+  const DATA = "../data/explainer/";
+  const DURATION = Math.max(...[...document.querySelectorAll(".scene")].map((s) => +s.dataset.end));
+  const seqLengths = {};                   // name -> frame count, from data/explainer/sequences.json
+
+  const clamp = (x) => Math.max(0, Math.min(1, x));
+  const ease = (x) => (x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2);
+
+  async function setTime(t) {
+    const pending = [];
+    for (const s of document.querySelectorAll(".scene")) {
+      const a = +s.dataset.start, b = +s.dataset.end;
+      const on = t >= a && t <= b;
+      s.style.opacity = on ? Math.min(clamp((t - a) / FADE), clamp((b - t) / FADE)) : 0;
+      s.style.display = on ? "" : "none";
+      if (!on) continue;
+      const local = t - a;
+      for (const el of s.querySelectorAll("[data-in], [data-zoom], [data-seq]")) {
+        let o = 1;
+        if (el.dataset.in !== undefined) o = ease(clamp((local - +el.dataset.in) / FADE));
+        if (el.dataset.out !== undefined) o = Math.min(o, ease(clamp((+el.dataset.out - local) / FADE)));
+        el.style.opacity = o;
+        const rise = el.dataset.in !== undefined && !el.classList.contains("media") ? (1 - o) * 14 : 0;
+        const zoom = el.dataset.zoom ? 1 + (+el.dataset.zoom - 1) * clamp(local / (b - a)) : 1;
+        el.style.transform = `translateY(${rise}px) scale(${zoom})`;
+        if (el.dataset.seq) {
+          const n = seqLengths[el.dataset.seq] || 1;
+          const k = Math.min(n - 1, +el.dataset.from + Math.floor(local * +el.dataset.fps));
+          const src = `${DATA}${el.dataset.seq}/${String(k).padStart(6, "0")}.png`;
+          if (!el.src.endsWith(src.slice(2))) { el.src = src; pending.push(el.decode().catch(() => {})); }
+        }
+      }
+    }
+    for (const img of document.querySelectorAll("img:not([data-seq])")) if (!img.complete) pending.push(img.decode().catch(() => {}));
+    await Promise.all(pending);
+    return true;
+  }
+
+  window.__ex = {
+    duration: DURATION,
+    setTime,
+    ready: fetch(DATA + "sequences.json").then((r) => r.json()).then((j) => Object.assign(seqLengths, j)).then(() => setTime(0)),
+  };
+  const q = new URLSearchParams(location.search);
+  window.__ex.ready.then(() => {
+    if (q.get("t")) setTime(+q.get("t"));
+    if (q.get("play") === "1") {
+      const t0 = performance.now();
+      const step = async () => { await setTime(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(step); };
+      step();
+    }
+  });
+</script>
+</body>
+</html>
