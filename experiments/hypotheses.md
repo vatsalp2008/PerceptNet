@@ -712,3 +712,24 @@ sequences, so no number below is a score, and nothing here is chosen from it.
   its own threshold, chosen on the ten tuning sequences with camera-off detection caches
   (`scripts/choose_publish_thresholds.py`). Have the health monitor report the camera-off mode.
   Only then look at val, once, as for any final model.
+- **Fixed (2026-12-16): a camera-off threshold for pedestrians, 0.35.**
+  - Chosen as A4c chose today's thresholds: `scripts/choose_publish_thresholds.py` on the ten
+    tuning sequences, the train_core pair (`B3-pp-p3-core-s0` + `A3-fh-h1p3-core-s0`, the
+    train_core camera), detections from `scripts/whatif_detections.py`. Its camera-on detections
+    reproduce A4c's cache on all ten sequences (same counts and scores), and the chooser returns
+    A4c's 0.15 (live MOTA 76.10, held out 74.36) from them.
+  - Camera off, pedestrians (1,322 labelled objects):
+
+    | Rule | Live MOTA | Held out | FN / FP |
+    |---|---|---|---|
+    | today's 0.15 | −84.11 | | |
+    | best single threshold, 0.35 | 48.34 | 48.34 | 549 / 134 |
+    | best of the family ({start 0.35, keep 0.35, min_hits 3}) | 52.87 | 47.73 | 563 / 60 |
+    | AB3DMOT's threshold afterwards (not live) | 71.48 | | 293 / 84 |
+
+    The family does not beat the single threshold held out, so the single threshold ships:
+    `publish_camera_off: {Pedestrian: 0.35}` in `configs/tracking.yaml`. The node applies it to
+    scans published without their image; the health monitor reports that mode ("LiDAR only").
+  - On drive 0015 (not a score), the camera-off replay now publishes 3.2 pedestrian tracks a
+    frame, against 8.9 before, 1.4 with the camera and 2.0 labelled.
+  - Not yet looked at on val: that comes with the next release's evaluation.

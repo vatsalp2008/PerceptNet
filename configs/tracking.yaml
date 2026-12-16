@@ -24,6 +24,12 @@ profiles:
     # publishing while the mean reaches `keep`, only after `min_hits` detections). With each tuning
     # sequence held out, such rules did not beat these thresholds (experiments/hypotheses.md, A4c).
     publish: {Car: 0.4, Pedestrian: 0.15, Cyclist: 0.55}
+    # Scans without their camera image (camera stale or out of the skew gate): the fusion head cannot
+    # re-score pedestrians, so far more weak LiDAR candidates reach the tracker. Chosen the same way on
+    # the tuning sequences, the train_core pair's camera-off detections: live MOTA 48.34 (held out
+    # 48.34) at 0.35, against -84.11 at 0.15. Cars and cyclists pass the LiDAR's detections through,
+    # camera or not.
+    publish_camera_off: {Pedestrian: 0.35}
     # What the node publishes as each track's covariance (perceptnet_msgs/TrackedObject): the Kalman
     # filter's, which serves association, times these factors (position block, velocity block). They
     # make 95% of ground-plane errors fall inside the published 95% ellipse on the tuning sequences,
