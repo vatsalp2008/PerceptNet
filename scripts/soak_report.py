@@ -52,12 +52,16 @@ def verdict(run: dict) -> dict:
                           "detail": f"{int(m.max())} of {hours * 60:.0f} minutes, "
                                     f"{'done file present' if done else 'no done file (crashed or still running)'}"}
     first = (m > 5) & (m <= 60)
+    if not first.any():
+        first = m <= 60
     last = m > m.max() - 60
     p99_first, p99_last = float(np.median(c["ms_p99"][first])), float(np.median(c["ms_p99"][last]))
     checks["latency steady"] = {"pass": bool(p99_last <= 1.10 * p99_first),
                                 "detail": f"p99 first hour {p99_first:.1f} ms, last hour {p99_last:.1f} ms "
                                           f"({100 * (p99_last / p99_first - 1):+.1f}%)"}
     late = m > 10
+    if not late.any():                                   # a short run: use what there is
+        late = m > 0
     rss = slope_per_hour(m[late], c["rss_mb"][late])
     gpu = slope_per_hour(m[late], c["gpu_reserved_mb"][late])
     checks["memory"] = {"pass": bool(rss < 50 and gpu < 50),

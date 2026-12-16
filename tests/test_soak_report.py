@@ -52,3 +52,8 @@ def test_the_report_prints_a_table(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "| memory | pass |" in out and "verdict: PASS" in out
     assert json.loads((tmp_path / "v.json").read_text())["pass"] is True
+
+
+def test_a_short_run_still_gets_a_report(tmp_path):
+    v = soak_report.verdict(soak_report.load(write_run(tmp_path, hours=0.1)))
+    assert set(v["checks"]) == {"finished", "latency steady", "memory", "state bounded", "restarts"}
