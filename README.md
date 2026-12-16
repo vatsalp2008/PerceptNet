@@ -26,7 +26,7 @@ see the whole drive stitched into one map. `make web-scene site-serve` runs it l
 
 > ### Status
 >
-> v1.3.0, with v1.2.0's models, trained and evaluated on KITTI (December 2026). Every number
+> v1.4.0, with v1.2.0's models, trained and evaluated on KITTI (December 2026). Every number
 > below is measured: detection on the 3,769-frame val split, tracking on the 11 KITTI tracking
 > val sequences that AB3DMOT uses, a zero-shot test on nuScenes-mini, and the ROS 2 node
 > replaying a recorded drive.
