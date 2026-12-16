@@ -52,6 +52,10 @@ released weights are listed with the release that ships them.
   `compare_arms.py --min-gain Pedestrian=1.0` checks A7's rule: a class named there must also reach
   that gain, with its bootstrap interval above zero.
 - Track frames from `scripts/track.py` and the node's track dicts carry each track's `hits`.
+- `cluster/explorer/nuscenes_fetch.sh` downloads and unpacks nuScenes v1.0-trainval on the
+  cluster's transfer node, resuming and skipping what is done. It reads the signed download links
+  from a private file and never prints, logs or passes them as arguments
+  (`tests/test_nuscenes_fetch.py`).
 
 ### Changed
 
