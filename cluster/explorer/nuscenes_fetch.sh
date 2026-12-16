@@ -12,7 +12,11 @@
 #   1. Log in at nuscenes.org, accept the terms (CC BY-NC-SA 4.0, non-commercial) and open the
 #      download page. Under "Full dataset (v1.0)", "Trainval", copy the US link of the metadata
 #      and of each of the 10 "File blobs" parts (11 links; about 300 GB). The test set, CAN bus,
-#      map expansion and lidarseg are not needed.
+#      map expansion and lidarseg are not needed. The page's buttons make each link on click, so
+#      a saved page holds none: start each download in the browser and copy its address from the
+#      downloads list. Some links point at S3, others at a CloudFront host serving the same files
+#      (same paths, sizes and ETags); from the cluster CloudFront was about 4x faster (26 against
+#      7 MB/s), so use its host for every link.
 #   2. On the cluster: `umask 077; cat > ~/.nuscenes_links`, paste the links, Ctrl-D.
 #   3. On the transfer node, start this script detached (below) and follow fetch.log.
 #   4. /scratch is purged monthly: keep the data in use, or copy it to /projects to keep it.

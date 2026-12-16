@@ -18,7 +18,7 @@ ssh explorer-xfer 'KITTI_BASE_URL=<prefix> bash ~/perceptnet/cluster/explorer/do
 ssh explorer-xfer 'KITTI_BASE_URL=<prefix> SET=tracking bash ~/perceptnet/cluster/explorer/download_kitti.sh'
 # nuScenes v1.0-trainval (needs your own nuscenes.org account; links in ~/.nuscenes_links, steps
 # at the top of the script; about 300 GB, resumable)
-ssh explorer-xfer 'cd ~/perceptnet && nohup setsid cluster/explorer/nuscenes_fetch.sh > /dev/null 2>&1 < /dev/null &'
+ssh explorer-xfer 'cd ~/perceptnet; nohup setsid cluster/explorer/nuscenes_fetch.sh > /dev/null 2>&1 < /dev/null &'
 
 # 3. check the GPU path and measure step time before committing GPU hours
 sbatch -A <account> cluster/explorer/gpu_smoke.sbatch
