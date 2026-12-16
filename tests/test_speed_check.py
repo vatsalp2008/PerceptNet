@@ -56,6 +56,9 @@ def test_reference_velocity_is_the_objects_own_motion_in_the_lidar_frame(yaw):
     assert np.allclose(rows[0]["ref"], (R.T @ v)[:2])
     assert np.linalg.norm(rows[0]["trk"] - rows[0]["ref"]) == pytest.approx(0.3)
     assert np.allclose(rows[0]["cov"], np.eye(2) * 0.04)        # (m/s)^2
+    assert np.allclose(rows[0]["pos_cov"], np.eye(2) * 0.0004) and np.allclose(rows[0]["pos_err"], 0.0)
+    scaled = sc.frame_pairs(seq, 5, [track], paths, gate=2.0, half_window=3, cov_scale={"Car": (4.0, 0.25)})
+    assert np.allclose(scaled[0]["pos_cov"], np.eye(2) * 0.0016) and np.allclose(scaled[0]["cov"], np.eye(2) * 0.01)
 
 
 def test_match_pairs_nearest_within_the_gate():
@@ -83,4 +86,9 @@ def test_summary_splits_standing_moving_and_by_detections():
     assert sc.summarize(honest)["Car"]["all"]["in_95"] == pytest.approx(1.0)   # all within 2.45 sigma
     tight = [dict(r, cov=np.eye(2) * 0.01) for r in rows[:3]]   # sigma 0.1: none of them inside
     assert sc.summarize(tight)["Car"]["all"]["in_95"] == 0.0
+    # the factor that puts 95% inside: the 95th percentile of d^2 = e^2 / 0.25 over 5.991
+    d2 = np.array([1.0, 0.25, 1.0]) / 0.25
+    assert sc.summarize(honest)["Car"]["all"]["scale_velocity"] == pytest.approx(np.percentile(d2, 95) / 5.991)
+    scaled = [dict(r, cov=r["cov"] * sc.summarize(honest)["Car"]["all"]["scale_velocity"]) for r in honest]
+    assert sc.summarize(scaled)["Car"]["all"]["in_95"] == pytest.approx(1.0)  # the worst pair on the edge
     assert "Car" in sc._table("published tracks", s)

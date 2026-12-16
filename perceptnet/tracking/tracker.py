@@ -92,6 +92,24 @@ def load_tracking_profile(path, profile: str, classes: Sequence[str]) -> Dict[st
     return {c: TrackerConfig.from_dict({**base, **((prof.get("classes") or {}).get(c) or {})}) for c in classes}
 
 
+def load_covariance_scale(path, profile: str, classes: Sequence[str]) -> Dict[str, tuple]:
+    """``{class: (position, velocity)}`` from ``profile``'s ``covariance_scale`` map: the factors
+    that make the published covariance match the errors measured on the tuning sequences
+    (``scripts/speed_check.py``). The Kalman covariance itself serves association; these only
+    scale what the node publishes. Classes the map leaves out get ``(1.0, 1.0)``."""
+    import yaml
+
+    profiles = yaml.safe_load(Path(path).read_text())["profiles"]
+    if profile not in profiles:
+        raise KeyError(f"no tracking profile {profile!r} in {path} (have {sorted(profiles)})")
+    scale = (profiles[profile] or {}).get("covariance_scale") or {}
+    unknown = set(scale) - set(classes)
+    if unknown:
+        raise ValueError(f"covariance_scale names unknown classes {sorted(unknown)}")
+    return {c: (float(scale.get(c, {}).get("position", 1.0)), float(scale.get(c, {}).get("velocity", 1.0)))
+            for c in classes}
+
+
 def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[str, object]:
     """``{class: threshold or rule}`` from ``profile``'s ``publish`` map in a
     ``configs/tracking.yaml``-style file: the running mean score a track needs before a live node

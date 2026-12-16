@@ -21,7 +21,12 @@ track: the median, mean and 90th percentile of the error, split by the object's 
 reference below ``--moving`` m/s) and by the track's number of detections (its filter starts at
 zero velocity). ``in_95`` is how often the error falls inside the track's own 95% velocity
 ellipse (the ground-plane block of the covariance the node publishes, chi-square with 2 degrees of
-freedom): 0.95 if that covariance is honest, less if it is overconfident. Scoring AB3DMOT's val sequences is a final model's evaluation (``--final
+freedom): 0.95 if that covariance is honest, less if it is overconfident, more if it is too
+cautious; ``pos_in_95`` the same for the centre. ``scale`` is, per class, the factor on each block
+that would make 95% of all pairs fall inside (the 95th percentile of the squared Mahalanobis
+distance over 5.991): what ``configs/tracking.yaml``'s ``covariance_scale`` takes, chosen on the
+tuning sequences. ``--apply-cov-scale`` scores the covariance with the profile's factors applied,
+as the node publishes it. Scoring AB3DMOT's val sequences is a final model's evaluation (``--final
 --reason``, logged; ADR-009); develop on ``--seqs tune``.
 """
 
@@ -84,7 +89,7 @@ def match(a_xy: np.ndarray, b_xy: np.ndarray, gate: float) -> List[tuple]:
 
 
 def frame_pairs(seq, frame: int, tracks: list, paths: dict, gate: float, half_window: int,
-                fps: float = FPS) -> List[dict]:
+                fps: float = FPS, cov_scale: Optional[dict] = None) -> List[dict]:
     """The frame's matched (track, labelled object) pairs with both velocities, LiDAR frame, m/s."""
     gt = seq.gt(frame, CLASSES)
     if frame >= len(seq.poses):
@@ -104,10 +109,13 @@ def frame_pairs(seq, frame: int, tracks: list, paths: dict, gate: float, half_wi
                 continue
             v_ref = R.T @ v_world
             v_trk = np.asarray(trk[i].velocity, dtype=float) * fps
-            row = {"cls": cls, "hits": int(trk[i].hits), "ref": v_ref[:2], "trk": v_trk[:2]}
+            row = {"cls": cls, "hits": int(trk[i].hits), "ref": v_ref[:2], "trk": v_trk[:2],
+                   "pos_err": a[i] - b[j]}
             cov = getattr(trk[i], "covariance", None)
-            if cov is not None:                       # ground-plane velocity block, (m/s)^2
-                row["cov"] = np.asarray(cov, dtype=float)[3:5, 3:5] * fps ** 2
+            if cov is not None:                       # ground-plane blocks: m^2 and (m/s)^2
+                sp, sv = (cov_scale or {}).get(cls, (1.0, 1.0))
+                row["pos_cov"] = np.asarray(cov, dtype=float)[0:2, 0:2] * sp
+                row["cov"] = np.asarray(cov, dtype=float)[3:5, 3:5] * fps ** 2 * sv
             rows.append(row)
     return rows
 
@@ -121,10 +129,17 @@ def summarize(rows: List[dict], moving: float = 0.5) -> dict:
         speed_err = np.array([np.linalg.norm(r["trk"]) - np.linalg.norm(r["ref"]) for r in sel])
         out = {"n": len(sel), "median": float(np.median(err)), "mean": float(err.mean()),
                "p90": float(np.percentile(err, 90)), "speed_bias": float(np.median(speed_err))}
+        if all("pos_err" in r for r in sel):
+            out["pos_median"] = float(np.median([np.linalg.norm(r["pos_err"]) for r in sel]))
         with_cov = [r for r in sel if "cov" in r]
         if with_cov:
-            d2 = [float(e @ np.linalg.solve(r["cov"], e)) for r in with_cov for e in [r["trk"] - r["ref"]]]
-            out["in_95"] = float(np.mean(np.asarray(d2) <= CHI2_95_2DOF))
+            d2 = np.array([float(e @ np.linalg.solve(r["cov"], e)) for r in with_cov for e in [r["trk"] - r["ref"]]])
+            out["in_95"] = float(np.mean(d2 <= CHI2_95_2DOF))
+            out["scale_velocity"] = float(np.percentile(d2, 95) / CHI2_95_2DOF)
+            if all("pos_cov" in r for r in with_cov):
+                d2p = np.array([float(r["pos_err"] @ np.linalg.solve(r["pos_cov"], r["pos_err"])) for r in with_cov])
+                out["pos_in_95"] = float(np.mean(d2p <= CHI2_95_2DOF))
+                out["scale_position"] = float(np.percentile(d2p, 95) / CHI2_95_2DOF)
         return out
 
     out = {}
@@ -157,7 +172,7 @@ def main(argv=None):
     from track import cached_detections
 
     from perceptnet.ros2.pipeline import make_publisher
-    from perceptnet.tracking.tracker import load_tracking_profile
+    from perceptnet.tracking.tracker import load_covariance_scale, load_tracking_profile
 
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--tracking-root", default=str(REPO / "data" / "kitti_tracking"))
@@ -168,6 +183,8 @@ def main(argv=None):
     p.add_argument("--gate", type=float, default=2.0, help="m: farthest a track may be from its object")
     p.add_argument("--half-window", type=int, default=3, help="frames each side for the reference slope")
     p.add_argument("--moving", type=float, default=0.5, help="m/s: slower objects count as standing")
+    p.add_argument("--apply-cov-scale", action="store_true",
+                   help="score the covariance with the profile's covariance_scale applied, as published")
     p.add_argument("--out", default=str(REPO / "outputs" / "tracking" / "speed_check.json"))
     p.add_argument("--final", action="store_true")
     p.add_argument("--reason", default=None)
@@ -177,6 +194,8 @@ def main(argv=None):
     check_val_sequences(seqs, AB3DMOT_VAL_SEQS, args.final, args.reason, "speed_check", REPO,
                         record={"det_cache": args.det_cache, "tracking_profile": args.profile})
     configs = load_tracking_profile(args.tracking_config, args.profile, CLASSES)
+    cov_scale = (load_covariance_scale(args.tracking_config, args.profile, CLASSES)
+                 if args.apply_cov_scale else None)
     rows = {"published": [], "reported": []}
     for s in seqs:
         seq = KittiTrackingSequence(args.tracking_root, s)
@@ -188,12 +207,23 @@ def main(argv=None):
         paths = world_tracks(seq)
         for which, per_frame in (("published", published), ("reported", reported)):
             for f, tracks in zip(seq.frames, per_frame):
-                rows[which] += frame_pairs(seq, f, tracks, paths, args.gate, args.half_window)
+                rows[which] += frame_pairs(seq, f, tracks, paths, args.gate, args.half_window, cov_scale=cov_scale)
         print(f"sequence {s}: {len(seq)} frames", flush=True)
     report = {"sequences": seqs, "profile": args.profile, "gate_m": args.gate, "half_window": args.half_window,
-              "moving_mps": args.moving, **{w: summarize(r, args.moving) for w, r in rows.items()}}
+              "moving_mps": args.moving, "covariance_scale_applied": cov_scale,
+              **{w: summarize(r, args.moving) for w, r in rows.items()}}
     for which in ("published", "reported"):
         print(_table(f"{which} tracks", report[which]))
+    print("== published tracks: centre error (median, m); covariance honesty and the factor that would make it "
+          "honest" + (" (profile's covariance_scale applied)" if cov_scale else ""))
+    print("| Class | Centre error | Position in 95% | Position scale | Velocity in 95% | Velocity scale |")
+    print("|---|---|---|---|---|---|")
+    for cls, s_ in report["published"].items():
+        a = s_["all"]
+        if a["n"]:
+            print(f"| {cls} | {a.get('pos_median', float('nan')):.2f} | {a.get('pos_in_95', float('nan')):.3f} | "
+                  f"{a.get('scale_position', float('nan')):.3f} | {a.get('in_95', float('nan')):.3f} | "
+                  f"{a.get('scale_velocity', float('nan')):.3f} |")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2) + "\n")

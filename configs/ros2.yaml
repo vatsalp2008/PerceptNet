@@ -24,6 +24,10 @@
                                    # the launch file sets it when replaying a KITTI tracking sequence
     max_sync_skew_ms: 50.0         # fuse a scan with the image nearest its stamp only within this (ADR-005)
     sync_wait_ms: 20.0             # how long a scan waits for its image or pose when it arrives first
+    # health (/diagnostics, perceptnet/ros2/health.py) and degrading without a sensor (ADR-006)
+    latency_budget_ms: 100.0       # a scan's processing must stay within this (the 10 Hz sensor period)
+    camera_fallback: true          # fusion: with no scan for lidar_fallback_ms, images drive detection
+    lidar_fallback_ms: 300.0      # = when the LiDAR counts as stale (3 scan periods)
     # topics
     camera_topic: "/sensor/camera/image_raw"
     lidar_topic: "/sensor/lidar/points"

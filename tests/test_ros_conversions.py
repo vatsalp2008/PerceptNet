@@ -189,6 +189,10 @@ def test_track_to_dict_gives_speed_in_metres_per_second_and_scales_the_covarianc
     assert np.allclose(np.diag(c), [1.0, 2.0, 3.0, 1.0, 2.25, 0.25])   # (m/s)^2 = (m/scan)^2 / 0.2^2
     assert c[0, 3] == pytest.approx(0.5) and c[3, 0] == pytest.approx(0.5)
     assert (d["age"], d["hits"], d["time_since_update"]) == (5, 4, 1)
+    c2 = np.array(track_to_dict(ts, period_s=0.2, cov_scale=(4.0, 0.25))["covariance"]).reshape(6, 6)
+    assert np.allclose(np.diag(c2), np.diag(c) * [4, 4, 4, 0.25, 0.25, 0.25])
+    assert c2[0, 3] == pytest.approx(c[0, 3])                   # sqrt(4) * sqrt(0.25) = 1
+    assert np.all(np.linalg.eigvalsh(c2) > 0)                   # still a covariance
     assert track_to_dict(TrackState(id=0, box=np.zeros(7), velocity=np.zeros(3), score=1.0, label=0, age=1,
                                     hits=1, time_since_update=0))["covariance"] is None
 

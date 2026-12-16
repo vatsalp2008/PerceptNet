@@ -24,6 +24,15 @@ profiles:
     # publishing while the mean reaches `keep`, only after `min_hits` detections). With each tuning
     # sequence held out, such rules did not beat these thresholds (experiments/hypotheses.md, A4c).
     publish: {Car: 0.4, Pedestrian: 0.15, Cyclist: 0.55}
+    # What the node publishes as each track's covariance (perceptnet_msgs/TrackedObject): the Kalman
+    # filter's, which serves association, times these factors (position block, velocity block). They
+    # make 95% of ground-plane errors fall inside the published 95% ellipse on the tuning sequences,
+    # the shipped models' published tracks against KITTI labels (scripts/speed_check.py). Unscaled,
+    # cars and cyclists held 100% of their errors and pedestrian positions only 75%.
+    covariance_scale:
+      Car: {position: 0.043, velocity: 0.030}
+      Pedestrian: {position: 4.07, velocity: 0.287}
+      Cyclist: {position: 0.005, velocity: 0.025}
     classes:
       Car: {score_high: 0.3}
       Pedestrian: {coast_frames: 1, p0: [0.003384738138138335, 0.0032284004984373346, 0.0028570527200692144, 0.015034964649756828, 0.006964982979241814, 0.008232095322325345, 0.15205232573355923, 10.0, 10.0, 10.0], q: [0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0001, 0.0007334239461655797, 0.0005596774171805058, 0.0011212946141609323], r: [0.003384738138138335, 0.0032284004984373346, 0.0028570527200692144, 0.015034964649756828, 0.006964982979241814, 0.008232095322325345, 0.15205232573355923]}

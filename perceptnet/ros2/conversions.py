@@ -62,21 +62,24 @@ def quaternion_from_yaw(yaw: float) -> Dict[str, float]:
     return {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2.0), "w": math.cos(yaw / 2.0)}
 
 
-def track_to_dict(track, period_s: float = 0.1) -> Dict:
+def track_to_dict(track, period_s: float = 0.1, cov_scale=(1.0, 1.0)) -> Dict:
     """Shape a :class:`~perceptnet.tracking.tracker.TrackState` into a plain dict mirroring a
     ``perceptnet_msgs/TrackedObject`` (and the ``vision_msgs/Detection3D`` fields).
 
     The tracker steps once per processed scan, so its velocity is in metres per scan;
     ``period_s`` (the time between processed scans, :class:`ScanClock`) turns it into m/s
     (``velocity_mps``) and scales the velocity part of the covariance to match. ``covariance``
-    is the row-major 6x6 of (x, y, z, vx, vy, vz), m and m/s, or None when the tracker gives none.
+    is the row-major 6x6 of (x, y, z, vx, vy, vz), m and m/s, or None when the tracker gives none;
+    ``cov_scale`` ``(position, velocity)`` multiplies its blocks (``D C D``, D the square roots on
+    the diagonal: still a covariance), the calibration of ``load_covariance_scale``.
     """
     box = np.asarray(track.box, dtype=float)
     v = np.asarray(track.velocity, dtype=float)
     mps = v / period_s
     cov = getattr(track, "covariance", None)
     if cov is not None:
-        scale = np.r_[np.ones(3), np.full(3, 1.0 / period_s)]
+        sp, sv = (float(c) for c in cov_scale)
+        scale = np.r_[np.full(3, np.sqrt(sp)), np.full(3, np.sqrt(sv) / period_s)]
         cov = (np.asarray(cov, dtype=float) * np.outer(scale, scale)).reshape(-1).tolist()
     return {
         "id": int(track.id),
@@ -95,8 +98,9 @@ def track_to_dict(track, period_s: float = 0.1) -> Dict:
     }
 
 
-def tracks_to_dicts(tracks, period_s: float = 0.1) -> List[Dict]:
-    return [track_to_dict(t, period_s) for t in tracks]
+def tracks_to_dicts(tracks, period_s: float = 0.1, cov_scales=None) -> List[Dict]:
+    """``cov_scales``: per label ``(position, velocity)`` (None: unscaled)."""
+    return [track_to_dict(t, period_s, (cov_scales or {}).get(int(t.label), (1.0, 1.0))) for t in tracks]
 
 
 class ScanClock:

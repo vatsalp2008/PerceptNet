@@ -8,6 +8,8 @@ ROI fusion) and the AB3DMOT tracker, and publishes:
     /perception/objects       vision_msgs/Detection3DArray   tracked boxes (LiDAR frame)
     /perception/markers       visualization_msgs/MarkerArray boxes + track-id labels for RViz2
     /perception/camera_debug  sensor_msgs/Image              3D boxes projected on the image
+    /diagnostics              diagnostic_msgs/DiagnosticArray input ages, latency, skipped scans,
+                              working mode, GPU memory (perceptnet/ros2/health.py), once a second
 
 Threading: the subscription callbacks only store messages (images and odometry poses in
 time-indexed buffers, scans in a one-slot mailbox), so the middleware's queues never back
@@ -19,6 +21,10 @@ within ``max_sync_skew_ms``, waiting up to ``sync_wait_ms`` for an image still o
 otherwise the scan runs without the camera, as in a camera dropout. Projection needs the
 camera calibration, given as a KITTI ``calib`` file of either benchmark (``calib_file``
 parameter).
+
+Degrading (ADR-006): a scan without its camera image runs LiDAR-only; in ``fusion``, once no scan
+has arrived for ``lidar_fallback_ms`` while images still do, the images drive detection through
+the monocular fallback until scans return.
 
 Tracking: one AB3DMOT tracker per class (ids unique across them). With ``odom_topic``
 set (``nav_msgs/Odometry`` whose child frame is the LiDAR), tracks are ego-motion
@@ -43,6 +49,7 @@ import numpy as np
 import rclpy
 import torch
 import yaml
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import Point, Quaternion, Vector3
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
@@ -59,10 +66,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from perceptnet.data.calibration import Calibration
 from perceptnet.models.builder import build_perceptnet
+from perceptnet.ros2.health import ChangeLog, HealthMonitor
 from perceptnet.ros2.conversions import (EgoMotion, Mailbox, StampBuffer, format_pairing, format_stages,
                                          pose_to_matrix, uint8_payload, xyzi_to_pointcloud2_fields)
 from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, make_publisher, stamp_ns
-from perceptnet.tracking.tracker import load_tracking_profile
+from perceptnet.tracking.tracker import load_covariance_scale, load_tracking_profile
 from perceptnet.utils import get_device, limit_cpu_threads
 
 try:                                   # built from ros2_ws/src/perceptnet_msgs (docker/Dockerfile.ros2)
@@ -101,6 +109,8 @@ class PerceptNetNode(Node):
             "odom_topic": "",
             "lidar_engine": "", "camera_engine": "",       # TensorRT engines (scripts/benchmark.py builds them)
             "max_sync_skew_ms": 50.0, "sync_wait_ms": 20.0,  # image <-> scan pairing (ADR-005)
+            "latency_budget_ms": 100.0,                     # /diagnostics: per-scan time it must stay within
+            "camera_fallback": True, "lidar_fallback_ms": 300.0,  # fusion: images drive detection without scans
         }
         for k, v in defaults.items():
             self.declare_parameter(k, v)
@@ -152,7 +162,10 @@ class PerceptNetNode(Node):
                                        max_track_age=int(P("max_track_age")), images=self.images, ego=self.ego,
                                        tracker_backend=str(P("tracker_backend")) or None,
                                        sync_wait_s=self.sync_wait_s, draw_debug=self.publish_debug,
-                                       device=self.device, tracker_configs=tracker_configs, publisher=publisher)
+                                       device=self.device, tracker_configs=tracker_configs, publisher=publisher,
+                                       covariance_scale=(load_covariance_scale(_resolve(P("tracking_config")),
+                                                                               profile, CLASS_NAMES)
+                                                         if profile else None))
         self._frame_ms = []                            # per-scan processing time (scan in -> objects out)
         self._stage_ms = []                            # per scan: input, model, tracking + objects, debug image
         self._skew_ms = []                             # per scan: nearest image's stamp - scan stamp (nan: none)
@@ -175,6 +188,14 @@ class PerceptNetNode(Node):
         self.pub_markers = self.create_publisher(MarkerArray, P("markers_topic"), 10)
         self.pub_debug = self.create_publisher(Image, P("camera_debug_topic"), 5)
         mode = "camera_only" if self.camera_only else ("fusion" if use_fusion else "lidar_only")
+        # health: input ages, latency, skipped scans, working mode (perceptnet/ros2/health.py)
+        self.camera_fallback = bool(P("camera_fallback")) and use_fusion and self.calib is not None
+        self.health = HealthMonitor(mode, odometry=self.ego is not None, budget_ms=float(P("latency_budget_ms")),
+                                    camera_fallback=self.camera_fallback,
+                                    lidar_fallback_s=float(P("lidar_fallback_ms")) / 1000.0)
+        self._changes = ChangeLog(hold=2)
+        self.pub_diag = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
+        self.create_timer(1.0, self._publish_diagnostics)
         self._warm = threading.Event()
         self._worker = threading.Thread(target=self._work, name="perceptnet_worker")
         self._worker.start()
@@ -257,17 +278,20 @@ class PerceptNetNode(Node):
     # ------------------------------------------------------------------ #
     # Subscription callbacks (the executor's thread): store the message and return
     def _on_image(self, msg: Image):
+        self.health.message("camera")
         self.processor.image_shape = (msg.height, msg.width)  # the scans' camera-FOV crop needs it
-        if self.camera_only:
-            self.mailbox.put(msg)                              # camera_only: images drive the pipeline
+        if self.camera_only or (self.camera_fallback and self.health.lidar_stale()):
+            self.mailbox.put(msg)                              # images drive the pipeline (camera_only / fallback)
         else:
             self.images.add(stamp_ns(msg.header.stamp), msg)   # decoded only if a scan pairs with it
 
     def _on_odom(self, msg: Odometry):
+        self.health.message("odometry")
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         self.ego.add(stamp_ns(msg.header.stamp), pose_to_matrix((p.x, p.y, p.z), (q.x, q.y, q.z, q.w)))
 
     def _on_points(self, msg: PointCloud2):
+        self.health.message("lidar")
         if not self.camera_only:
             self.mailbox.put(msg)
 
@@ -281,7 +305,7 @@ class PerceptNetNode(Node):
             if msg is None:                                    # stop() closed the mailbox
                 return
             try:
-                self._process_image(msg) if self.camera_only else self._process_scan(msg)
+                self._process_image(msg) if isinstance(msg, Image) else self._process_scan(msg)
             except Exception:
                 if not rclpy.ok():                             # shut down mid-scan: publishing fails
                     return
@@ -293,10 +317,13 @@ class PerceptNetNode(Node):
         self._worker.join()
 
     def _process_image(self, msg: Image):
+        t0 = time.perf_counter()
         self.processor.draw_debug = self.publish_debug and self.pub_debug.get_subscription_count() > 0
         result = self.processor.process_image(msg)
         if result is not None:
             self._publish_result(result, msg.header)
+            self.health.scan((time.perf_counter() - t0) * 1000, self.mailbox.skipped, None, len(result.tracks),
+                             self.processor.tracking_resets)
 
     def _process_scan(self, msg: PointCloud2):
         t0 = time.perf_counter()
@@ -311,6 +338,11 @@ class PerceptNetNode(Node):
         self.get_logger().debug(f"{result.n_points} pts -> {len(result.tracks)} tracks in {ms:.0f} ms")
         self._frame_ms.append(ms)
         self._stage_ms.append(result.node_stages_ms())
+        paired = None
+        if self.use_fusion:
+            paired = result.skew_ms is not None and bool(np.isfinite(result.skew_ms)) and \
+                abs(result.skew_ms) <= self.max_skew_ms
+        self.health.scan(ms, self.mailbox.skipped, paired, len(result.tracks), self.processor.tracking_resets)
         if result.skew_ms is not None:
             self._skew_ms.append(result.skew_ms)
         if len(self._frame_ms) % 50 == 0:              # throughput on this host, scan in -> objects out
@@ -332,6 +364,29 @@ class PerceptNetNode(Node):
             t = time.perf_counter()
             self._publish_debug_image(result.debug_bgr, header, result.image_frame)
             result.stages_ms["debug"] = result.stages_ms.get("debug", 0.0) + 1000 * (time.perf_counter() - t)
+
+    def _publish_diagnostics(self) -> None:
+        """/diagnostics once a second; a status that changes level and holds it for 2 s is also logged."""
+        if self.device.type == "cuda":
+            free, total = torch.cuda.mem_get_info()
+            self.health.gpu(total - free, total)
+        arr = DiagnosticArray()
+        arr.header.stamp = self.get_clock().now().to_msg()
+        statuses = self.health.statuses()
+        for st in statuses:
+            arr.status.append(DiagnosticStatus(level=bytes([st.level]), name=st.name, message=st.message,
+                                               hardware_id="perceptnet",
+                                               values=[KeyValue(key=k, value=v) for k, v in st.values.items()]))
+        self.pub_diag.publish(arr)
+        for st in self._changes.changes(statuses):
+            # one call per severity: rclpy refuses a call site that logs at more than one
+            text = f"{st.name}: {st.message}"
+            if st.level >= 2:
+                self.get_logger().error(text)
+            elif st.level == 1:
+                self.get_logger().warn(text)
+            else:
+                self.get_logger().info(text)
 
     # ------------------------------------------------------------------ #
     @staticmethod

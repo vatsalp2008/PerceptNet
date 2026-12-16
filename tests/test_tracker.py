@@ -241,3 +241,15 @@ def test_batched_iou_matches_the_reference():
     assert np.allclose(got, want, rtol=0, atol=1e-12) and np.array_equal(got > 0, want > 0)
     assert (want > 0).sum() > 50 and np.allclose(np.diag(got[20:25, 20:25]), 1.0)
     assert iou_3d_batched(np.zeros((0, 7)), b).shape == (0, len(b))
+
+
+def test_covariance_scale_loads_per_class_with_defaults(tmp_path):
+    from perceptnet.tracking.tracker import load_covariance_scale
+
+    f = tmp_path / "t.yaml"
+    f.write_text("profiles:\n  a:\n    covariance_scale: {Car: {position: 0.1, velocity: 0.02}}\n  b: {}\n"
+                 "  c:\n    covariance_scale: {Truck: {position: 1}}\n")
+    assert load_covariance_scale(f, "a", ("Car", "Pedestrian")) == {"Car": (0.1, 0.02), "Pedestrian": (1.0, 1.0)}
+    assert load_covariance_scale(f, "b", ("Car",)) == {"Car": (1.0, 1.0)}
+    with pytest.raises(ValueError):
+        load_covariance_scale(f, "c", ("Car",))

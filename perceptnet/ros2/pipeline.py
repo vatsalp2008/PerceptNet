@@ -96,6 +96,8 @@ class ScanProcessor:
             score so far reaches their class's threshold are returned (None: every reported track).
         max_gap_s: a scan stamped earlier than the last one (a replay looping back) or more than
             this after it restarts tracking (:meth:`reset_tracking`), counted in ``tracking_resets``.
+        covariance_scale: per class name ``(position, velocity)`` factors for the published
+            covariance (:func:`~perceptnet.tracking.tracker.load_covariance_scale`); None: unscaled.
 
     Each class's tracker takes what the model's tracker input says
     (:meth:`PerceptNet.tracker_detections`): the detections, or the fusion head's plain
@@ -106,12 +108,15 @@ class ScanProcessor:
                  track_iou_threshold: float = 0.1, max_track_age: int = 3,
                  images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
                  sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None,
-                 tracker_configs: Optional[dict] = None, publisher=None, max_gap_s: float = 1.0):
+                 tracker_configs: Optional[dict] = None, publisher=None, max_gap_s: float = 1.0,
+                 covariance_scale: Optional[dict] = None):
         self.model, self.calib, self.conf = model, calib, float(conf)
         self.publisher = publisher
         self.clock = ScanClock(max_gap_s=max_gap_s)
         self.max_gap_ns = int(max_gap_s * 1e9)
         self.tracking_resets = 0
+        self.cov_scales = ({CLASS_NAMES.index(c): v for c, v in covariance_scale.items()}
+                           if covariance_scale else None)
         self.use_fusion = modality == "fusion" and model.fusion is not None
         self.camera_only = modality == "camera_only"
         self.images, self.ego, self.sync_wait_s = images, ego, float(sync_wait_s)
@@ -276,7 +281,7 @@ class ScanProcessor:
         if self.publisher is not None:
             tracks = self.publisher(tracks)
         t = _lap(st, "tracking", t)
-        dicts = tracks_to_dicts(tracks, self.clock.period_s)
+        dicts = tracks_to_dicts(tracks, self.clock.period_s, self.cov_scales)
         _lap(st, "objects", t)
         return dicts
 
