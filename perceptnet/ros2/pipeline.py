@@ -44,9 +44,11 @@ def make_publisher(tracking_config, profile: str, tracker_configs: Optional[dict
     thresholds = load_publish_thresholds(tracking_config, profile, CLASS_NAMES)
     if not thresholds:
         return None
+    camera_off = load_publish_thresholds(tracking_config, profile, CLASS_NAMES, key="publish_camera_off")
     longest = max((c.max_age + c.coast_frames for c in (tracker_configs or {}).values()), default=3)
     return TrackPublisher({CLASS_NAMES.index(c): v for c, v in thresholds.items()}, forget_after=longest + 1,
-                          rule=load_publish_rule(tracking_config, profile))
+                          rule=load_publish_rule(tracking_config, profile),
+                          camera_off={CLASS_NAMES.index(c): v for c, v in camera_off.items()})
 
 
 def stamp_ns(stamp) -> int:
@@ -209,7 +211,7 @@ class ScanProcessor:
                 with profiling.stage("sync"):
                     torch.cuda.synchronize()       # GPU time counts as the model's, not the first copy's
             _lap(st, "model", t)
-            tracks = self._track(out, stamp, st)
+            tracks = self._track(out, stamp, st, camera=self.use_fusion and rgb is not None)
             debug = self._draw(rgb, tracks, st)
         result = ScanResult(tracks, n_points, st, skew, image_frame, debug, period_s=self.clock.period_s,
                             ego_compensated=self.ego is not None and self.ego.prev is not None)
@@ -259,7 +261,8 @@ class ScanProcessor:
                           period_s=self.clock.period_s)
 
     # ------------------------------------------------------------------ #
-    def _track(self, out: dict, stamp: int, st: dict) -> List[dict]:
+    def _track(self, out: dict, stamp: int, st: dict, camera: bool = True) -> List[dict]:
+        """``camera``: whether the detections used the camera image (the publisher's rule may differ)."""
         t = time.perf_counter()
         det = self.model.tracker_detections(out) if hasattr(self.model, "tracker_detections") else out
         # one device-to-host copy of boxes, scores and labels (labels are small integers: exact
@@ -279,7 +282,7 @@ class ScanProcessor:
             m = labels == k
             tracks += tracker.update(boxes[m], scores[m], labels[m], ego_transform=ego_T)
         if self.publisher is not None:
-            tracks = self.publisher(tracks)
+            tracks = self.publisher(tracks, camera=camera)
         t = _lap(st, "tracking", t)
         dicts = tracks_to_dicts(tracks, self.clock.period_s, self.cov_scales)
         _lap(st, "objects", t)

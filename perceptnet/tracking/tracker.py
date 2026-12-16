@@ -110,8 +110,9 @@ def load_covariance_scale(path, profile: str, classes: Sequence[str]) -> Dict[st
             for c in classes}
 
 
-def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[str, object]:
-    """``{class: threshold or rule}`` from ``profile``'s ``publish`` map in a
+def load_publish_thresholds(path, profile: str, classes: Sequence[str], key: str = "publish") -> Dict[str, object]:
+    """``{class: threshold or rule}`` from ``profile``'s ``publish`` map (or ``key``'s, e.g.
+    ``publish_camera_off``: the classes whose rule differs for scans without a camera image) in a
     ``configs/tracking.yaml``-style file: the running mean score a track needs before a live node
     publishes it, or a rule ``{start, keep, min_hits}``
     (:class:`perceptnet.tracking.publish.TrackPublisher`, checked by
@@ -124,7 +125,7 @@ def load_publish_thresholds(path, profile: str, classes: Sequence[str]) -> Dict[
     profiles = yaml.safe_load(Path(path).read_text())["profiles"]
     if profile not in profiles:
         raise KeyError(f"no tracking profile {profile!r} in {path} (have {sorted(profiles)})")
-    publish = (profiles[profile] or {}).get("publish") or {}
+    publish = (profiles[profile] or {}).get(key) or {}
     unknown = set(publish) - set(classes)
     if unknown:
         raise KeyError(f"publish thresholds for unknown classes {sorted(unknown)}")

@@ -185,6 +185,7 @@ def choose_class(gts: list, trk: list, cls: str, min_gain: float, lags=LAGS) -> 
                   "held_out": ho_plain["mota"], "held_out_picks": [grid[s] for s in ho_plain["picks"]]},
         "extended": {"rule": grid[best_all], "mota": pooled(errs[best_all]), "errors": totals(errs[best_all]),
                      "held_out": ho_all["mota"], "held_out_picks": [grid[s] for s in ho_all["picks"]]},
+        "plain_curve": {f"{grid[k]['start']:.2f}": pooled(errs[k]) for k in plain},   # MOTA per threshold
         "adopt_extended": bool(adopt), "min_gain": min_gain,
         "chosen": {"rule": grid[chosen], "mota": pooled(errs[chosen])},
         "lag_curve": curve,

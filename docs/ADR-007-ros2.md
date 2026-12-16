@@ -256,3 +256,26 @@ RTX A5000 with the one-engine path: 8 ms per scan (11 ms p99) at 1x and 2x, 13 m
 viewer, every skipped scan among the first 50; offline 7.2 ms (9.0 p99), tracking 1.9 ms, still two
 host synchronizations per scan.
 
+
+## Update: tracked objects with velocity and covariance, health, restarts (December 2026)
+- **`/perception/tracked_objects`** (`perceptnet_msgs/TrackedObjectArray`, built from
+  `ros2_ws/src/perceptnet_msgs`): per track the id, class, score, pose, size, velocity and speed in
+  m/s, the 6x6 covariance of position and velocity, age, hits and scans since the last detection.
+  `/perception/objects` (`vision_msgs/Detection3DArray`) is unchanged for existing subscribers.
+  The package builds into an overlay before the image's pip installs: a pip-installed setuptools
+  with Ubuntu's `packaging` breaks ament's Python build.
+- **Velocity in m/s from real stamps.** The Kalman filter steps once per processed scan, so its
+  velocity is in metres per scan; a `ScanClock` divides by the median time between processed
+  scans. On a host that keeps up that is 0.1 s; a CPU replay that processed every fourth scan
+  measured 0.40 s, as it should.
+- **Covariance that means what it says.** The filter's covariance serves association, and as a
+  statement of uncertainty it was far off: on the tuning sequences 100% of car and cyclist velocity
+  errors fell inside the 95% ellipse, and only 75% of pedestrian positions. The profile's
+  `covariance_scale` (per class, position and velocity) rescales what is published, fitted on the
+  tuning sequences by `scripts/speed_check.py`.
+- **Tracking restarts when time jumps.** A scan stamped before the last one (a bag looping) or
+  more than 1 s after it restarts the trackers and the publisher, without an ego-motion step
+  across the jump; ids keep counting, so none is reused.
+- **`/diagnostics`** once a second: input ages, per-scan time against the 100 ms budget, skipped
+  scans, the working mode and GPU memory. A status that changes level and holds it for 2 s is
+  also logged, so a loaded host's late callbacks do not flood the log.

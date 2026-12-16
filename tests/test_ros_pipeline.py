@@ -144,3 +144,20 @@ def test_tracking_restarts_when_time_jumps_back_or_pauses(frame):
     assert all(d["age"] == 1 for d in r.tracks) and r.period_s == 0.1
     proc.process_scan(scan_msg(pts, 3_000_000_000))             # a 2.5 s pause
     assert proc.tracking_resets == 2
+
+
+def test_scans_without_their_image_are_published_by_the_camera_off_rule(frame):
+    from perceptnet.tracking.publish import TrackPublisher
+
+    pts, _, calib = frame
+    seen = []
+
+    class Spy(TrackPublisher):
+        def __call__(self, tracks, camera=True):
+            seen.append(camera)
+            return super().__call__(tracks, camera)
+
+    m = model()
+    proc = ScanProcessor(m, calib, modality="lidar_only", conf=0.0, draw_debug=False, publisher=Spy({0: 0.0}))
+    proc.process_scan(scan_msg(pts, 1_000_000_000))
+    assert seen == [False]                                     # no fusion: never the camera's rule

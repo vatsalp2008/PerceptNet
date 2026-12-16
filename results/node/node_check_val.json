@@ -1,0 +1,43 @@
+{
+  "sequences": [
+    "0001",
+    "0006",
+    "0008",
+    "0010",
+    "0012",
+    "0013",
+    "0014",
+    "0015",
+    "0016",
+    "0018",
+    "0019"
+  ],
+  "profile": "tuned",
+  "conf": 0.1,
+  "publish": {
+    "Car": 0.4,
+    "Pedestrian": 0.15,
+    "Cyclist": 0.55
+  },
+  "publish_rule": "mean",
+  "classes": {
+    "Car": {
+      "mota_post_hoc": 0.8631101563432391,
+      "best_threshold": 0.5157574326731265,
+      "publish_threshold": 0.4,
+      "mota_published": 0.8068981978756415
+    },
+    "Pedestrian": {
+      "mota_post_hoc": 0.7781751302748544,
+      "best_threshold": 0.2581452615559101,
+      "publish_threshold": 0.15,
+      "mota_published": 0.7609073260447532
+    },
+    "Cyclist": {
+      "mota_post_hoc": 0.7774480712166172,
+      "best_threshold": 0.5194976390213579,
+      "publish_threshold": 0.55,
+      "mota_published": 0.6580118694362018
+    }
+  }
+}

@@ -79,12 +79,13 @@ EMPTY = {"boxes": np.zeros((0, 7)), "scores": np.zeros(0), "names": np.zeros(0, 
 # Tracks, as the node computes them
 # --------------------------------------------------------------------------- #
 def replay_tracks(seq: KittiTrackingSequence, detect: Callable, tracker_configs: Dict, publisher=None,
-                  ego_motion: bool = True, classes: Sequence[str] = CLASSES) -> tuple:
+                  ego_motion: bool = True, classes: Sequence[str] = CLASSES, camera: bool = True) -> tuple:
     """Run the node's trackers over ``seq``. Returns ``(reported, published)``: per frame a list
     of :class:`~perceptnet.tracking.tracker.TrackState`, before and after ``publisher``.
 
     Mirrors ``ScanProcessor._track``: one tracker per class with a shared id counter, each fed
-    its class's detections with the label of its class, then the publisher over all classes."""
+    its class's detections with the label of its class, then the publisher over all classes
+    (``camera``: whether the detections had the camera image, which picks the publisher's rules)."""
     ids = itertools.count()
     trackers = [Tracker(config=tracker_configs[c], id_source=ids) for c in classes]
     reported, published, prev = [], [], None
@@ -97,7 +98,7 @@ def replay_tracks(seq: KittiTrackingSequence, detect: Callable, tracker_configs:
             tracks += trackers[k].update(np.asarray(det["boxes"])[m], np.asarray(det["scores"])[m],
                                          np.full(int(m.sum()), k, dtype=np.int64), ego_transform=T)
         reported.append(list(tracks))
-        published.append(publisher(list(tracks)) if publisher is not None else list(tracks))
+        published.append(publisher(list(tracks), camera=camera) if publisher is not None else list(tracks))
         prev = frame
     return reported, published
 

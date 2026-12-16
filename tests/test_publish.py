@@ -144,3 +144,23 @@ def test_a_long_enough_lag_is_the_whole_track_mean():
     late = mod.lag_masks([frames], 0.4, 10)[0]
     assert [m.tolist() for m in late] == [[False, True]] * 3                     # whole-track means 0.367, 0.5
     assert [m.tolist() for m in mod.lag_masks([frames], 0.4, 1)[0]] == [[True, False], [False, True], [False, True]]
+
+
+def test_frames_without_the_camera_use_the_camera_off_rule():
+    pub = TrackPublisher({0: 0.4, 1: 0.15}, camera_off={1: 0.5})
+    frame = [track(1, 0, 0.45), track(2, 1, 0.3)]
+    assert [t.id for t in pub(frame)] == [1, 2]                                   # with the camera: 0.15
+    assert [t.id for t in pub(frame, camera=False)] == [1]                        # without: 0.5 (cars unchanged)
+    assert [t.id for t in pub([track(1, 0, 0.45), track(2, 1, 0.3)], camera=True)] == [1, 2]
+
+
+def test_camera_off_thresholds_come_from_their_own_map(tmp_path):
+    cfg = tmp_path / "tracking.yaml"
+    cfg.write_text("profiles:\n  tuned:\n    publish: {Car: 0.4, Pedestrian: 0.15}\n"
+                   "    publish_camera_off: {Pedestrian: 0.5}\n")
+    classes = ("Car", "Pedestrian", "Cyclist")
+    assert load_publish_thresholds(cfg, "tuned", classes, key="publish_camera_off") == {"Pedestrian": 0.5}
+    from perceptnet.ros2.pipeline import make_publisher
+
+    pub = make_publisher(cfg, "tuned")
+    assert pub.camera_off_rules[1]["start"] == 0.5 and pub.rules[1]["start"] == 0.15

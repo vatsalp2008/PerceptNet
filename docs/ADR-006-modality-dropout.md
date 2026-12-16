@@ -80,3 +80,20 @@ With half the points gone, fusion now loses 7% of its mAP, inside the spec's 8%;
 models lost 15% (fusion) and 20% (LiDAR only). One cost shows up: with the camera gone *and*
 the scan thinned, fusion ends 0.6 mAP below LiDAR-only, the only case here in which the
 zero-filled image features do worse than no second stage.
+
+## Update: degrading at run time, and telling the subscriber (December 2026)
+The node now switches between these behaviours by itself, and says which one it is in
+(`perceptnet/ros2/health.py`, published on `/diagnostics` once a second):
+
+- **No camera image within the skew gate:** the scan runs through the fusion head with the image
+  features zeroed, as above. The mode reads "LiDAR only".
+- **No LiDAR scan for 300 ms** (three scan periods, when the LiDAR also counts as stale) while
+  images still arrive: images drive detection through the monocular fallback until scans return
+  (`camera_fallback`, `lidar_fallback_ms`). The mode reads "camera only". Before this, a node in
+  `fusion` published nothing while the LiDAR was out.
+- **Neither:** the mode is an error.
+
+A replay of drive 0015 with the LiDAR topic cut from 12 to 24 s (`perceptnet/ros2/topic_gate.py`)
+kept publishing tracked objects through the outage, and `/diagnostics` went "camera + LiDAR",
+"camera only", "camera + LiDAR" with no gap. Tracking carries on across the switch in the same
+trackers. The camera-only boxes keep objects and coarse positions, not the LiDAR's accuracy.

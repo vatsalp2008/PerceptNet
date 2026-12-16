@@ -56,15 +56,21 @@ class TrackPublisher:
             far (AB3DMOT's statistic, causal). ``"current"``: its score in this frame. ``"latch"``:
             the mean so far, and a track that reached its threshold once stays published, as
             AB3DMOT keeps a qualifying track whole.
+        camera_off: per label, the threshold or rule for frames without a camera image (called
+            with ``camera=False``); labels it leaves out keep their ``thresholds`` entry. The fusion
+            head re-scores pedestrians with the image, so without it far more weak LiDAR candidates
+            reach the tracker.
     """
 
     RULES = ("mean", "current", "latch")
 
-    def __init__(self, thresholds: Dict[int, PublishSpec], forget_after: int = 10, rule: str = "mean"):
+    def __init__(self, thresholds: Dict[int, PublishSpec], forget_after: int = 10, rule: str = "mean",
+                 camera_off: Optional[Dict[int, PublishSpec]] = None):
         if rule not in self.RULES:
             raise ValueError(f"rule must be one of {self.RULES}, got {rule!r}")
         self.rule = rule
         self.rules = {int(k): publish_rule(v, rule) for k, v in thresholds.items()}
+        self.camera_off_rules = {int(k): publish_rule(v, rule) for k, v in (camera_off or {}).items()}
         self.forget_after = int(forget_after)
         self._sum: Dict[int, float] = {}
         self._count: Dict[int, int] = {}
@@ -87,7 +93,8 @@ class TrackPublisher:
         n = self._count.get(int(track_id))
         return self._sum[int(track_id)] / n if n else None
 
-    def __call__(self, tracks: List) -> List:
+    def __call__(self, tracks: List, camera: bool = True) -> List:
+        """The tracks to publish this frame; ``camera``: whether the frame had its camera image."""
         self.frame += 1
         published = []
         for t in tracks:
@@ -96,6 +103,8 @@ class TrackPublisher:
             self._count[tid] = self._count.get(tid, 0) + 1
             self._last[tid] = self.frame
             r = self.rules.get(int(t.label))
+            if not camera:
+                r = self.camera_off_rules.get(int(t.label), r)
             if r is None:
                 published.append(t)
                 continue
