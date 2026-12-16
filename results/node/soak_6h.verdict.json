@@ -1,0 +1,47 @@
+{
+  "pass": true,
+  "checks": {
+    "finished": {
+      "pass": true,
+      "detail": "360 of 360 minutes, done file present"
+    },
+    "latency steady": {
+      "pass": true,
+      "detail": "p99 first hour 59.8 ms, last hour 59.6 ms (-0.2%)"
+    },
+    "memory": {
+      "pass": true,
+      "detail": "RSS 1702 -> 1736 MB (+5.8 MB/h); GPU reserved -0.0 MB/h"
+    },
+    "state bounded": {
+      "pass": true,
+      "detail": "live tracks max 25 first hour, 25 last hour; publisher entries max 27 first hour, 28 last hour"
+    },
+    "restarts": {
+      "pass": true,
+      "detail": "526 restarts for 527 drives played (want 526)"
+    }
+  },
+  "scans": 215788,
+  "max_track_id": 290793,
+  "meta": {
+    "seqs": [
+      "0000",
+      "0002",
+      "0003",
+      "0004",
+      "0005",
+      "0007",
+      "0009",
+      "0011",
+      "0017",
+      "0020"
+    ],
+    "hours": 6.0,
+    "rate": 10.0,
+    "device": "cuda",
+    "gpu": "Tesla P100-PCIE-12GB",
+    "engines": false,
+    "profile": "tuned"
+  }
+}

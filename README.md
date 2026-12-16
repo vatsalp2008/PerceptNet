@@ -375,6 +375,14 @@ noise in it:
   for 12 s kept publishing tracked objects throughout, and `/diagnostics` reported each switch.
 - **Tracking restarts when time jumps** (a bag looping back, or a pause over 1 s), so no track
   coasts across the gap. Ids keep counting up.
+- **It holds steady for hours.** A 6-hour soak replayed the ten tuning drives back to back at
+  10 Hz through the node's per-scan code, 215,788 scans on a P100 with PyTorch (`scripts/soak.py`,
+  [`results/node/soak_6h.verdict.json`](results/node/soak_6h.verdict.json)): p99 59.8 ms in the first
+  hour and 59.6 in the last, resident memory +5.8 MB per hour, at most 25 live tracks in both, and
+  exactly one tracking restart at each of the 526 drive boundaries. One thing to plan for:
+  PyTorch's allocator kept 11.6 GB of GPU memory reserved for 147 MB in use. It did not grow, but
+  on a 12 GB card the node's own health report warns about it; a smaller or shared GPU needs the
+  allocator capped.
 
 ### Figures
 

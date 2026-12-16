@@ -22,7 +22,11 @@ released weights are listed with the release that ships them.
 - `perceptnet/ros2/topic_gate.py` drops a topic for a set window, to test outages.
 - **Long stability runs:** `scripts/soak.py` replays the tuning sequences back to back for hours,
   and `scripts/soak_report.py` judges latency drift, memory growth, track state and restarts
-  (`cluster/explorer/soak.sbatch`).
+  (`cluster/explorer/soak.sbatch`). A 6-hour run on a P100 passed: p99 59.8 ms in the first hour,
+  59.6 in the last, memory +5.8 MB/h, one restart at each of 526 drive boundaries. PyTorch kept
+  11.6 GB of GPU memory reserved for 147 MB in use, flat throughout.
+- `scripts/speed_check.py` and `scripts/published_mota.py`: the node's speed error, covariance
+  honesty and published MOTA from detection caches.
 
 ### Changed
 
