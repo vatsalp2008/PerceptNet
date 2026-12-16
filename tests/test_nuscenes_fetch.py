@@ -75,7 +75,7 @@ def test_refused_link_and_damaged_archive(tmp_path, server):
                              f"{server}/v1.0-trainval01_blobs.tgz?{TOKEN}"])      # not a gzip
     assert r.returncode == 1
     assert "v1.0-trainval02_blobs.tgz: download failed (curl exit 22" in out
-    assert "v1.0-trainval02_blobs.tgz: downloading, attempt 2" not in out         # refused: no retry
+    assert r.stdout.count("v1.0-trainval02_blobs.tgz: downloading") == 1       # refused: no retry
     assert "v1.0-trainval01_blobs.tgz: unpacking failed" in out
     archives = tmp_path / "dest" / "archives"
     assert not any(archives.glob("v1.0-trainval01_blobs.tgz*"))                  # downloaded again next time

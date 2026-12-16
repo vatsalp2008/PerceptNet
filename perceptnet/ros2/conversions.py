@@ -62,10 +62,22 @@ def quaternion_from_yaw(yaw: float) -> Dict[str, float]:
     return {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2.0), "w": math.cos(yaw / 2.0)}
 
 
-def track_to_dict(track) -> Dict:
-    """Shape a :class:`~perceptnet.tracking.tracker.TrackState` into a plain dict
-    mirroring a ``vision_msgs/Detection3D`` (center, size, orientation, velocity, id)."""
+def track_to_dict(track, period_s: float = 0.1) -> Dict:
+    """Shape a :class:`~perceptnet.tracking.tracker.TrackState` into a plain dict mirroring a
+    ``perceptnet_msgs/TrackedObject`` (and the ``vision_msgs/Detection3D`` fields).
+
+    The tracker steps once per processed scan, so its velocity is in metres per scan;
+    ``period_s`` (the time between processed scans, :class:`ScanClock`) turns it into m/s
+    (``velocity_mps``) and scales the velocity part of the covariance to match. ``covariance``
+    is the row-major 6x6 of (x, y, z, vx, vy, vz), m and m/s, or None when the tracker gives none.
+    """
     box = np.asarray(track.box, dtype=float)
+    v = np.asarray(track.velocity, dtype=float)
+    mps = v / period_s
+    cov = getattr(track, "covariance", None)
+    if cov is not None:
+        scale = np.r_[np.ones(3), np.full(3, 1.0 / period_s)]
+        cov = (np.asarray(cov, dtype=float) * np.outer(scale, scale)).reshape(-1).tolist()
     return {
         "id": int(track.id),
         "label": int(track.label),
@@ -73,13 +85,57 @@ def track_to_dict(track) -> Dict:
         "center": box[:3].tolist(),
         "size": box[3:6].tolist(),
         "orientation": quaternion_from_yaw(float(box[6])),
-        "velocity": np.asarray(track.velocity, dtype=float).tolist(),
+        "velocity": v.tolist(),                                    # metres per processed scan
+        "velocity_mps": mps.tolist(),
+        "speed_mps": float(np.hypot(mps[0], mps[1])),             # over the ground plane
+        "covariance": cov,
+        "age": int(getattr(track, "age", 0)),
         "hits": int(getattr(track, "hits", 0)),
+        "time_since_update": int(getattr(track, "time_since_update", 0)),
     }
 
 
-def tracks_to_dicts(tracks) -> List[Dict]:
-    return [track_to_dict(t) for t in tracks]
+def tracks_to_dicts(tracks, period_s: float = 0.1) -> List[Dict]:
+    return [track_to_dict(t, period_s) for t in tracks]
+
+
+class ScanClock:
+    """The time between processed scans, from their stamps: the period a velocity in metres
+    per scan is divided by to give m/s.
+
+    ``tick(stamp_ns)`` records one processed scan; ``period_s`` is the median of the last
+    ``window`` intervals (``nominal_s`` until there is one). A scan skipped while the node was
+    busy makes its interval longer, as it makes the tracker's step longer. An interval of zero
+    or less, or longer than ``max_gap_s`` (a replay restarting, a sensor pause), starts the
+    count again instead of entering the median.
+    """
+
+    def __init__(self, nominal_s: float = 0.1, window: int = 20, max_gap_s: float = 1.0):
+        self.nominal_s, self.max_gap_s = float(nominal_s), float(max_gap_s)
+        self._intervals = collections.deque(maxlen=int(window))
+        self._last = None
+
+    @property
+    def last_ns(self):
+        """The stamp of the last processed scan (None before the first)."""
+        return self._last
+
+    def reset(self) -> None:
+        self._intervals.clear()
+        self._last = None
+
+    def tick(self, stamp_ns: int) -> None:
+        if self._last is not None:
+            dt = (int(stamp_ns) - self._last) / 1e9
+            if 0.0 < dt <= self.max_gap_s:
+                self._intervals.append(dt)
+            else:
+                self._intervals.clear()
+        self._last = int(stamp_ns)
+
+    @property
+    def period_s(self) -> float:
+        return float(np.median(self._intervals)) if self._intervals else self.nominal_s
 
 
 # --------------------------------------------------------------------------- #
@@ -142,6 +198,13 @@ class StampBuffer:
         with self._cond:
             self._items.append((int(stamp_ns), item))
             self._cond.notify_all()
+
+    def drop_after(self, stamp_ns: int) -> None:
+        """Forget items stamped after ``stamp_ns``: what was buffered before time jumped back."""
+        with self._cond:
+            kept = [p for p in self._items if p[0] <= int(stamp_ns)]
+            self._items.clear()
+            self._items.extend(kept)
 
     def nearest(self, stamp_ns: int, wait_s: float = 0.0):
         stamp_ns = int(stamp_ns)

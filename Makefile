@@ -152,7 +152,7 @@ ros2-build: ## build the ROS 2 Humble docker image
 	docker build -f docker/Dockerfile.ros2 -t perceptnet:ros2 .
 
 ros2-track: ## ROS 2 tracking demo: replay KITTI tracking drive SEQ (default 0001) with OXTS ego-motion
-	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true kitti_root:=/workspace/perceptnet_src/data/kitti_tracking/training sequence:=$(or $(SEQ),0001)"
+	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash -lc "source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true kitti_root:=/workspace/perceptnet_src/data/kitti_tracking/training sequence:=$(or $(SEQ),0001)"
 
 ros2-record: ## record KITTI tracking drive SEQ (default 0001) as a ROS 2 bag in outputs/ros2_bags/
 	docker run --rm -v $(CURDIR):/workspace/perceptnet_src perceptnet:ros2 bash docker/ros2_bag.sh record \
@@ -167,7 +167,7 @@ ros2-replay: ## replay that bag into the perception node at RATE x (default 1) o
 ros2-run: ## run node + KITTI player on the fixture inside the ROS 2 container (released LiDAR model: make weights)
 	$(call need,$(LIDAR_CKPT))
 	docker run --rm -v $(CURDIR)/checkpoints:/workspace/perceptnet_src/checkpoints:ro perceptnet:ros2 bash -lc \
-		"source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
+		"source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py player:=true modality:=lidar_only"
 
 docker-train: ## build + run training in the CUDA container
 	docker compose run --rm train

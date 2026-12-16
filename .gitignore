@@ -52,10 +52,10 @@ env/
 # Local Claude Code settings (machine-specific)
 .claude/settings.local.json
 
-# ROS 2 build artifacts
-ros2/install/
-ros2/build/
-ros2/log/
+# ROS 2 build artifacts (colcon in ros2_ws/)
+ros2_ws/install/
+ros2_ws/build/
+ros2_ws/log/
 
 # Saved reference pages / papers (not part of the repo)
 *.pdf

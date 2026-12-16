@@ -16,6 +16,10 @@
 #   over shared memory (FASTRTPS_DEFAULT_PROFILES_FILE=docker/fastdds_shm.xml; ADR-007).
 set -eo pipefail
 source /opt/ros/humble/setup.bash
+# the node's messages (perceptnet_msgs): the Docker image's overlay or the Apptainer image's
+for ws in /workspace/ros2_ws /opt/perceptnet_ws; do
+  [ -f "$ws/install/setup.bash" ] && source "$ws/install/setup.bash"
+done
 TOPICS=(/sensor/camera/image_raw /sensor/lidar/points /sensor/odometry)
 count() {  # <bag dir> <topic>: messages recorded on that topic
   ros2 bag info "$1" | sed -n "s|.*Topic: $2 .*Count: \([0-9]*\).*|\1|p"
@@ -45,7 +49,9 @@ case $cmd in
       kill -0 $node 2>/dev/null || { cat "$log"; exit 1; }
       sleep 1
     done
-    ros2 bag record -o "$out" /perception/objects > "/tmp/record_$$.log" 2>&1 &
+    out_topics=(/perception/objects)
+    python3 -c "import perceptnet_msgs" 2>/dev/null && out_topics+=(/perception/tracked_objects)
+    ros2 bag record -o "$out" "${out_topics[@]}" > "/tmp/record_$$.log" 2>&1 &
     rec=$!
     viewers=()
     if [ -n "${VIEWER:-}" ]; then          # stand-ins for RViz: subscribe to the debug image and markers

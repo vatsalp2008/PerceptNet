@@ -135,6 +135,12 @@ class TrackState:
     age: int                   # frames since birth
     hits: int                  # number of detections associated so far
     time_since_update: int     # frames since the last associated detection
+    covariance: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+    # (6, 6) Kalman covariance of (x, y, z, vx, vy, vz): m and m per frame
+
+
+# the state indices of position and velocity, in the order of TrackState.covariance
+POS_VEL = np.array([0, 1, 2, 7, 8, 9])
 
 
 @dataclass
@@ -186,6 +192,7 @@ class Track:
             age=self.age,
             hits=self.hits,
             time_since_update=self.time_since_update,
+            covariance=self.kf.P[np.ix_(POS_VEL, POS_VEL)].copy(),
         )
 
 
@@ -344,7 +351,8 @@ class BatchedTracker(Tracker):
     def _state(self, t: int, score: Optional[float] = None) -> TrackState:
         return TrackState(id=int(self._ids[t]), box=self._bank.x[t, :7].copy(), velocity=self._bank.x[t, 7:10].copy(),
                           score=float(self._scores[t]) if score is None else float(score), label=int(self._labels[t]),
-                          age=int(self._age[t]), hits=int(self._hits[t]), time_since_update=int(self._tsu[t]))
+                          age=int(self._age[t]), hits=int(self._hits[t]), time_since_update=int(self._tsu[t]),
+                          covariance=self._bank.P[t][np.ix_(POS_VEL, POS_VEL)].copy())
 
     def update(
         self,

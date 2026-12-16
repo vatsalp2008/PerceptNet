@@ -9,8 +9,12 @@
 #   apptainer build --fakeroot perceptnet_ros2_cuda.sif docker/perceptnet_ros2_cuda.def
 #   apptainer exec --nv --bind $PWD perceptnet_ros2_cuda.sif bash -c \
 #       "source /opt/ros/humble/setup.bash && cd $PWD && bash docker/ros2_bag.sh replay ..."
+# (build from the repository root: %files copies ros2_ws/src)
 Bootstrap: docker
 From: ros:humble-perception
+
+%files
+    ros2_ws/src /opt/perceptnet_ws/src
 
 %post
     export DEBIAN_FRONTEND=noninteractive
@@ -18,6 +22,11 @@ From: ros:humble-perception
     apt-get install -y --no-install-recommends python3-pip ros-humble-vision-msgs ros-humble-sensor-msgs-py \
         ros-humble-rosbag2 libgl1 libglib2.0-0
     rm -rf /var/lib/apt/lists/*
+    # the node's messages (perceptnet_msgs/TrackedObjectArray); source /opt/perceptnet_ws/install/setup.bash
+    # (before the pip installs: a pip setuptools with Ubuntu's packaging fails ament's Python build)
+    . /opt/ros/humble/setup.sh && cd /opt/perceptnet_ws && colcon build --packages-select perceptnet_msgs && \
+        rm -rf build log
+    cd /
     # Ubuntu 22.04's pip cannot build tensorrt-cu12, a source package that pulls NVIDIA's wheels
     python3 -m pip install --no-cache-dir --upgrade pip
     python3 -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu126 torch torchvision

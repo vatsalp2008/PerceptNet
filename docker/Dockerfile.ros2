@@ -20,6 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgl1 libglib2.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
+# the node's own messages (perceptnet_msgs/TrackedObjectArray), built into an overlay workspace
+# before the pip installs: a pip setuptools with Ubuntu's packaging fails ament's Python build
+COPY ros2_ws/src /workspace/ros2_ws/src
+RUN . /opt/ros/humble/setup.sh && cd /workspace/ros2_ws && \
+    colcon build --packages-select perceptnet_msgs && rm -rf build log
+
 RUN pip install --no-cache-dir --index-url ${TORCH_INDEX} torch torchvision && \
     pip install --no-cache-dir "numpy>=1.24,<2.0" "scipy>=1.11,<1.13" "opencv-python-headless>=4.8,<4.11" \
         "ultralytics>=8.1,<8.3" "pyyaml>=6.0" pillow transforms3d "threadpoolctl>=3.1"
@@ -27,8 +33,8 @@ RUN pip install --no-cache-dir --index-url ${TORCH_INDEX} torch torchvision && \
 COPY . /workspace/perceptnet_src
 RUN pip install --no-cache-dir --no-deps -e /workspace/perceptnet_src
 
-RUN echo "source /opt/ros/humble/setup.bash" >> /root/.bashrc
+RUN echo "source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash" >> /root/.bashrc
 ENV PYTHONUNBUFFERED=1
 # one BLAS thread: a full-size OpenBLAS pool starves PyTorch's on the same cores (plan P1)
 ENV OPENBLAS_NUM_THREADS=1
-CMD ["bash", "-lc", "source /opt/ros/humble/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py"]
+CMD ["bash", "-lc", "source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash && ros2 launch perceptnet/ros2/launch/perceptnet.launch.py"]

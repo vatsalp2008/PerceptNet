@@ -72,6 +72,11 @@ class TrackPublisher:
         self._on: set = set()
         self.frame = 0
 
+    def reset(self) -> None:
+        """Forget every track (tracking restarted)."""
+        self._sum.clear(), self._count.clear(), self._last.clear(), self._on.clear()
+        self.frame = 0
+
     @property
     def thresholds(self) -> Dict[int, float]:
         """Per label the score a track needs to start being published (``start``)."""

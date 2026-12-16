@@ -27,6 +27,7 @@
     # topics
     camera_topic: "/sensor/camera/image_raw"
     lidar_topic: "/sensor/lidar/points"
+    tracked_objects_topic: "/perception/tracked_objects"   # perceptnet_msgs: velocity, covariance
     objects_topic: "/perception/objects"
     markers_topic: "/perception/markers"
     camera_debug_topic: "/perception/camera_debug"

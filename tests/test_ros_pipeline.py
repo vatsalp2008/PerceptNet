@@ -119,3 +119,28 @@ def test_the_publisher_decides_which_tracks_leave_the_node(frame):
                             publisher=TrackPublisher({0: 2.0, 1: 2.0, 2: 2.0}))      # no score reaches 2
     assert everything.process_scan(scan_msg(pts, 1_000_000_000)).tracks
     assert nothing.process_scan(scan_msg(pts, 1_000_000_000)).tracks == []
+
+
+def test_tracking_restarts_when_time_jumps_back_or_pauses(frame):
+    from perceptnet.tracking.publish import TrackPublisher
+
+    pts, _, _ = frame
+    pub = TrackPublisher({0: 0.0, 1: 0.0, 2: 0.0})
+    proc = ScanProcessor(model(), modality="lidar_only", conf=0.0, draw_debug=False, publisher=pub,
+                         ego=EgoMotion(), sync_wait_s=0.0)
+    proc.ego.add(1_000_000_000, np.eye(4))
+    proc.ego.add(9_000_000_000, np.eye(4))                      # buffered before time jumps back
+    ids, periods = [], []
+    for ns in (1_000_000_000, 1_100_000_000, 1_200_000_000):
+        r = proc.process_scan(scan_msg(pts, ns))
+        ids.append({d["id"] for d in r.tracks})
+        periods.append(r.period_s)
+    assert proc.tracking_resets == 0 and ids[0] == ids[1] == ids[2]   # same objects, same tracks
+    assert periods[-1] == pytest.approx(0.1)
+    assert all("velocity_mps" in d and d["covariance"] is not None for d in r.tracks)
+    r = proc.process_scan(scan_msg(pts, 500_000_000))           # a replay looping back
+    assert proc.tracking_resets == 1 and len(proc.ego.poses) == 1   # odometry from 9 s is dropped
+    assert min(d["id"] for d in r.tracks) > max(ids[2])         # fresh tracks; no id is reused
+    assert all(d["age"] == 1 for d in r.tracks) and r.period_s == 0.1
+    proc.process_scan(scan_msg(pts, 3_000_000_000))             # a 2.5 s pause
+    assert proc.tracking_resets == 2

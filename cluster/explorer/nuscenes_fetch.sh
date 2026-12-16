@@ -67,17 +67,28 @@ for i in "${!urls[@]}"; do
   [ -f "$part.done" ] && { log "$n: already unpacked"; continue; }
   if [ ! -f "$part.complete" ]; then
     t0=$(date +%s)
-    ok=0
-    for attempt in $(seq 1 "${ATTEMPTS:-20}"); do
-      have=$( [ -f "$part" ] && du -BM "$part" | cut -f1 || echo 0M )
-      log "$n: downloading, attempt $attempt (have $have)"
-      # the link goes to curl on stdin as a config line, never as an argument; -C - resumes
+    ok=0 fails=0 rc=0
+    # the archive's size, from a 1-byte request (the link again on stdin)
+    total=$(printf 'url = "%s"\n' "${urls[$i]}" | curl -K - -sS --fail --location -r 0-0 -D - -o /dev/null \
+              2>> "$LOG" | tr -d '\r' | sed -n 's#^[Cc]ontent-[Rr]ange: bytes 0-0/##p' | tail -1) || true
+    size() { [ -f "$part" ] && stat -c %s "$part" || echo 0; }
+    while :; do
+      before=$(size)
+      [ -n "$total" ] && [ "$before" = "$total" ] && { ok=1; break; }
+      log "$n: downloading ($((before / 1000000)) of $(( ${total:-0} / 1000000 )) MB)"
+      # the link goes to curl on stdin as a config line, never as an argument; -C - resumes. A
+      # connection lasts at most CONN_S: a long one can slow to a crawl while a new one runs at
+      # full speed (seen from the cluster: 1 MB/s against 170-200)
       rc=0
-      printf 'url = "%s"\n' "${urls[$i]}" | curl -K - -sS --fail --location -C - \
-          --connect-timeout 60 --speed-limit 102400 --speed-time 300 -o "$part" 2>> "$LOG" || rc=$?
+      printf 'url = "%s"\n' "${urls[$i]}" | curl -K - -sS --fail --location -C - --max-time "${CONN_S:-300}" \
+          --connect-timeout 60 --speed-limit 102400 --speed-time 120 -o "$part" 2>> "$LOG" || rc=$?
       [ "$rc" = 0 ] && { ok=1; break; }
+      [ -n "$total" ] && [ "$(size)" = "$total" ] && { ok=1; break; }
       # 22: the server refused (403 = the link expired, 404 = a wrong link); retrying will not help
       [ "$rc" = 22 ] && break
+      [ "$(size)" -gt "$before" ] && continue          # it got further: reconnect at once
+      fails=$((fails + 1))
+      [ "$fails" -ge "${ATTEMPTS:-20}" ] && break
       sleep 30
     done
     if [ "$ok" != 1 ]; then

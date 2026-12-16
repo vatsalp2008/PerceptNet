@@ -224,6 +224,7 @@ def test_batched_tracker_reports_the_reference_tracks(config, ego):
                [(s.id, s.label, s.score, s.age, s.hits, s.time_since_update) for s in b], f"frame {f}"
         for sa, sb in zip(a, b):
             assert np.array_equal(sa.box, sb.box) and np.array_equal(sa.velocity, sb.velocity), f"frame {f}"
+            assert sa.covariance.shape == (6, 6) and np.allclose(sa.covariance, sb.covariance), f"frame {f}"
         assert ref.active_ids == fast.active_ids
     assert len(fast.tracks) == len(ref.tracks)
 

@@ -3,6 +3,8 @@
 Subscribes to a camera image + LiDAR point cloud, runs the detector (LiDAR-only or
 ROI fusion) and the AB3DMOT tracker, and publishes:
 
+    /perception/tracked_objects  perceptnet_msgs/TrackedObjectArray  tracks with velocity (m/s),
+                              covariance, age and hits (needs the perceptnet_msgs package built)
     /perception/objects       vision_msgs/Detection3DArray   tracked boxes (LiDAR frame)
     /perception/markers       visualization_msgs/MarkerArray boxes + track-id labels for RViz2
     /perception/camera_debug  sensor_msgs/Image              3D boxes projected on the image
@@ -63,6 +65,11 @@ from perceptnet.ros2.pipeline import CLASS_NAMES, ScanProcessor, make_publisher,
 from perceptnet.tracking.tracker import load_tracking_profile
 from perceptnet.utils import get_device, limit_cpu_threads
 
+try:                                   # built from ros2_ws/src/perceptnet_msgs (docker/Dockerfile.ros2)
+    from perceptnet_msgs.msg import TrackedObject, TrackedObjectArray
+except ImportError:                    # not built: the node publishes the other topics only
+    TrackedObject = TrackedObjectArray = None
+
 REPO = Path(__file__).resolve().parents[2]
 COLORS = [(0.0, 1.0, 0.0), (1.0, 0.5, 0.0), (0.0, 0.6, 1.0)]
 
@@ -88,6 +95,7 @@ class PerceptNetNode(Node):
             "lidar_checkpoint": "", "fusion_checkpoint": "", "camera_weights": "", "calib_file": "",
             "camera_topic": "/sensor/camera/image_raw", "lidar_topic": "/sensor/lidar/points",
             "objects_topic": "/perception/objects", "markers_topic": "/perception/markers",
+            "tracked_objects_topic": "/perception/tracked_objects",
             "camera_debug_topic": "/perception/camera_debug", "publish_debug_image": True,
             "debug_image_every_n": 1,                      # draw the debug image on every n-th scan
             "odom_topic": "",
@@ -158,6 +166,12 @@ class PerceptNetNode(Node):
         if self.ego is not None:
             self.create_subscription(Odometry, P("odom_topic"), self._on_odom, 20)
         self.pub_objects = self.create_publisher(Detection3DArray, P("objects_topic"), 10)
+        self.pub_tracked = None
+        if TrackedObjectArray is not None:
+            self.pub_tracked = self.create_publisher(TrackedObjectArray, P("tracked_objects_topic"), 10)
+        else:
+            self.get_logger().warn("perceptnet_msgs is not built: no tracked objects with velocity "
+                                   f"on {P('tracked_objects_topic')} (see docker/Dockerfile.ros2)")
         self.pub_markers = self.create_publisher(MarkerArray, P("markers_topic"), 10)
         self.pub_debug = self.create_publisher(Image, P("camera_debug_topic"), 5)
         mode = "camera_only" if self.camera_only else ("fusion" if use_fusion else "lidar_only")
@@ -311,6 +325,8 @@ class PerceptNetNode(Node):
         """Objects and markers, then the debug image; their time goes into the result's stages."""
         t = time.perf_counter()
         self._publish(result.tracks, header)
+        if self.pub_tracked is not None:
+            self.pub_tracked.publish(self._tracked_objects(result, header))
         result.stages_ms["publish"] = 1000 * (time.perf_counter() - t)
         if result.debug_bgr is not None:
             t = time.perf_counter()
@@ -318,6 +334,25 @@ class PerceptNetNode(Node):
             result.stages_ms["debug"] = result.stages_ms.get("debug", 0.0) + 1000 * (time.perf_counter() - t)
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _tracked_objects(result, header):
+        """The scan's tracks as a perceptnet_msgs/TrackedObjectArray (fields from track_to_dict)."""
+        arr = TrackedObjectArray(header=header, ego_motion_compensated=bool(result.ego_compensated),
+                                 scan_period=float(result.period_s))
+        for d in result.tracks:
+            o = TrackedObject(id=int(d["id"]), score=float(d["score"]), age=int(d["age"]), hits=int(d["hits"]),
+                              scans_since_detection=int(d["time_since_update"]), speed=float(d["speed_mps"]))
+            o.class_id = CLASS_NAMES[d["label"]] if d["label"] < len(CLASS_NAMES) else str(d["label"])
+            o.pose.position = Point(x=d["center"][0], y=d["center"][1], z=d["center"][2])
+            o.pose.orientation = Quaternion(**d["orientation"])
+            o.size = Vector3(x=d["size"][0], y=d["size"][1], z=d["size"][2])
+            vx, vy, vz = d["velocity_mps"]
+            o.velocity = Vector3(x=vx, y=vy, z=vz)
+            if d["covariance"] is not None:
+                o.covariance = [float(c) for c in d["covariance"]]
+            arr.objects.append(o)
+        return arr
+
     def _publish(self, track_dicts, header):
         det_array = Detection3DArray(header=header)
         markers = self.pub_markers.get_subscription_count() > 0       # RViz boxes only for a viewer
@@ -350,8 +385,7 @@ class PerceptNetNode(Node):
             text.pose.position = Point(x=d["center"][0], y=d["center"][1], z=d["center"][2] + d["size"][2])
             text.scale.z = 0.8
             text.color.r = text.color.g = text.color.b = text.color.a = 1.0
-            speed = float(np.linalg.norm(d["velocity"][:2])) * 10.0          # m/frame -> m/s at 10 Hz
-            text.text = f"{hyp.hypothesis.class_id} #{d['id']} {speed:.1f} m/s"
+            text.text = f"{hyp.hypothesis.class_id} #{d['id']} {d['speed_mps']:.1f} m/s"
             marker_array.markers += [box, text]
 
         self.pub_objects.publish(det_array)

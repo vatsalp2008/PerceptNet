@@ -24,8 +24,8 @@ import torch
 
 from perceptnet import profiling
 from perceptnet.data.calibration import fov_mask_torch
-from perceptnet.ros2.conversions import (EgoMotion, StampBuffer, image_msg_to_rgb, pointcloud2_to_xyzi,
-                                         rgb_to_tensor, tracks_to_dicts)
+from perceptnet.ros2.conversions import (EgoMotion, ScanClock, StampBuffer, image_msg_to_rgb,
+                                         pointcloud2_to_xyzi, rgb_to_tensor, tracks_to_dicts)
 from perceptnet.tracking.tracker import Tracker
 
 CLASS_NAMES = ("Car", "Pedestrian", "Cyclist")
@@ -66,6 +66,8 @@ class ScanResult:
     debug_bgr: Optional[np.ndarray] = None      # annotated camera image, when drawing is on
     model_ms: Dict[str, float] = field(default_factory=dict)       # profiling: model stages, host
     model_gpu_ms: Dict[str, float] = field(default_factory=dict)   # profiling: model stages, GPU
+    period_s: float = 0.1                       # time between processed scans (velocities are per scan)
+    ego_compensated: bool = False               # odometry seen: velocities are over the ground
 
     def node_stages_ms(self) -> tuple:
         """The node's four log stages (input, model, tracking + objects, debug image)."""
@@ -92,6 +94,8 @@ class ScanProcessor:
             tracker with ``track_iou_threshold`` and ``max_track_age`` for every class.
         publisher: a :class:`~perceptnet.tracking.publish.TrackPublisher`: only tracks whose mean
             score so far reaches their class's threshold are returned (None: every reported track).
+        max_gap_s: a scan stamped earlier than the last one (a replay looping back) or more than
+            this after it restarts tracking (:meth:`reset_tracking`), counted in ``tracking_resets``.
 
     Each class's tracker takes what the model's tracker input says
     (:meth:`PerceptNet.tracker_detections`): the detections, or the fusion head's plain
@@ -102,25 +106,48 @@ class ScanProcessor:
                  track_iou_threshold: float = 0.1, max_track_age: int = 3,
                  images: Optional[StampBuffer] = None, ego: Optional[EgoMotion] = None,
                  sync_wait_s: float = 0.02, draw_debug: bool = True, device=None, tracker_backend=None,
-                 tracker_configs: Optional[dict] = None, publisher=None):
+                 tracker_configs: Optional[dict] = None, publisher=None, max_gap_s: float = 1.0):
         self.model, self.calib, self.conf = model, calib, float(conf)
         self.publisher = publisher
+        self.clock = ScanClock(max_gap_s=max_gap_s)
+        self.max_gap_ns = int(max_gap_s * 1e9)
+        self.tracking_resets = 0
         self.use_fusion = modality == "fusion" and model.fusion is not None
         self.camera_only = modality == "camera_only"
         self.images, self.ego, self.sync_wait_s = images, ego, float(sync_wait_s)
         self.draw_debug = bool(draw_debug)
         self.device = torch.device(device) if device is not None else model.device
         self.gpu_fov_crop = True                 # on CUDA: crop to the camera's view on the GPU (plan P2)
-        ids = itertools.count()
-        if tracker_configs is not None:
-            self.trackers = [Tracker(config=tracker_configs[c], id_source=ids, backend=tracker_backend or None)
-                             for c in CLASS_NAMES]
-        else:
-            self.trackers = [Tracker(iou_threshold=float(track_iou_threshold), max_age=int(max_track_age),
-                                     id_source=ids, backend=tracker_backend or None) for _ in CLASS_NAMES]
+        self._ids = itertools.count()            # shared by the per-class trackers, and kept across resets
+        self._tracker_args = (tracker_configs, float(track_iou_threshold), int(max_track_age), tracker_backend or None)
+        self.trackers = self._new_trackers()
         self.image_shape = None                  # (height, width) of the camera images seen
         self._pinned_image = None                # on CUDA: the image's bytes, staged for the copy
         self._pinned_points = None               # on CUDA: the scan's points, staged for the copy
+
+    def _new_trackers(self) -> list:
+        configs, iou, max_age, backend = self._tracker_args
+        if configs is not None:
+            return [Tracker(config=configs[c], id_source=self._ids, backend=backend) for c in CLASS_NAMES]
+        return [Tracker(iou_threshold=iou, max_age=max_age, id_source=self._ids, backend=backend)
+                for _ in CLASS_NAMES]
+
+    def reset_tracking(self, stamp_ns: Optional[int] = None) -> None:
+        """Start tracking afresh: new trackers (ids keep counting up, so none is reused), the
+        publisher's per-track means and the scan clock forgotten, and no ego-motion step across
+        the jump. Buffered odometry and images stamped more than a second after ``stamp_ns`` (what
+        arrived before time jumped back) are dropped."""
+        self.trackers = self._new_trackers()
+        if self.publisher is not None and hasattr(self.publisher, "reset"):
+            self.publisher.reset()
+        self.clock.reset()
+        if self.ego is not None:
+            self.ego.prev = None
+            if stamp_ns is not None:
+                self.ego.poses.drop_after(stamp_ns + self.ego.poses.live_ns)
+        if self.images is not None and stamp_ns is not None:
+            self.images.drop_after(stamp_ns + self.images.live_ns)
+        self.tracking_resets += 1
 
     # ------------------------------------------------------------------ #
     def process_scan(self, msg) -> Optional[ScanResult]:
@@ -179,7 +206,8 @@ class ScanProcessor:
             _lap(st, "model", t)
             tracks = self._track(out, stamp, st)
             debug = self._draw(rgb, tracks, st)
-        result = ScanResult(tracks, n_points, st, skew, image_frame, debug)
+        result = ScanResult(tracks, n_points, st, skew, image_frame, debug, period_s=self.clock.period_s,
+                            ego_compensated=self.ego is not None and self.ego.prev is not None)
         if rec is not None:
             result.model_ms, result.model_gpu_ms = rec.host_ms(), rec.gpu_ms()
         return result
@@ -222,7 +250,8 @@ class ScanProcessor:
             torch.cuda.synchronize()
         _lap(st, "model", t)
         tracks = self._track(out, stamp_ns(msg.header.stamp), st)
-        return ScanResult(tracks, 0, st, None, msg.header.frame_id, self._draw(rgb, tracks, st))
+        return ScanResult(tracks, 0, st, None, msg.header.frame_id, self._draw(rgb, tracks, st),
+                          period_s=self.clock.period_s)
 
     # ------------------------------------------------------------------ #
     def _track(self, out: dict, stamp: int, st: dict) -> List[dict]:
@@ -235,6 +264,10 @@ class ScanProcessor:
         keep = packed[:, 7] >= self.conf
         boxes, scores, labels = packed[keep, :7], packed[keep, 7], packed[keep, 8].astype(np.int64)
         t = _lap(st, "d2h", t)
+        last = self.clock.last_ns
+        if last is not None and (stamp < last or stamp - last > self.max_gap_ns):
+            self.reset_tracking(stamp)                      # a replay looped back, or the sensor paused
+        self.clock.tick(stamp)
         ego_T = self.ego.step(stamp, self.sync_wait_s) if self.ego is not None else None
         tracks = []
         for k, tracker in enumerate(self.trackers):         # a car track never takes a pedestrian
@@ -243,7 +276,7 @@ class ScanProcessor:
         if self.publisher is not None:
             tracks = self.publisher(tracks)
         t = _lap(st, "tracking", t)
-        dicts = tracks_to_dicts(tracks)
+        dicts = tracks_to_dicts(tracks, self.clock.period_s)
         _lap(st, "objects", t)
         return dicts
 

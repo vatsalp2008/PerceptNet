@@ -1,6 +1,7 @@
 """Tests for the ROS-free conversion helpers (no rclpy needed; run on any platform)."""
 
 import numpy as np
+import pytest
 
 from perceptnet.ros2.conversions import quaternion_from_yaw, track_to_dict, tracks_to_dicts
 from perceptnet.tracking.tracker import TrackState
@@ -174,3 +175,45 @@ def test_pose_matrix_roundtrip_and_ego_motion():
     T = ego.step(200)
     assert np.allclose(T @ [10.0, 0, 0, 1], [8.5, 0, 0, 1])   # a static point 10 m ahead is now 8.5 m ahead
     assert EgoMotion().step(5) is None                    # no odometry at all
+
+
+def test_track_to_dict_gives_speed_in_metres_per_second_and_scales_the_covariance():
+    cov = np.diag([1.0, 2.0, 3.0, 0.04, 0.09, 0.01])
+    cov[0, 3] = cov[3, 0] = 0.1                                 # position-velocity cross term
+    ts = TrackState(id=3, box=np.zeros(7), velocity=np.array([0.3, 0.4, 0.0]), score=0.9, label=1,
+                    age=5, hits=4, time_since_update=1, covariance=cov)
+    d = track_to_dict(ts, period_s=0.2)
+    assert np.allclose(d["velocity"], [0.3, 0.4, 0.0])         # per scan, unchanged
+    assert np.allclose(d["velocity_mps"], [1.5, 2.0, 0.0]) and d["speed_mps"] == pytest.approx(2.5)
+    c = np.array(d["covariance"]).reshape(6, 6)
+    assert np.allclose(np.diag(c), [1.0, 2.0, 3.0, 1.0, 2.25, 0.25])   # (m/s)^2 = (m/scan)^2 / 0.2^2
+    assert c[0, 3] == pytest.approx(0.5) and c[3, 0] == pytest.approx(0.5)
+    assert (d["age"], d["hits"], d["time_since_update"]) == (5, 4, 1)
+    assert track_to_dict(TrackState(id=0, box=np.zeros(7), velocity=np.zeros(3), score=1.0, label=0, age=1,
+                                    hits=1, time_since_update=0))["covariance"] is None
+
+
+def test_scan_clock_takes_the_median_interval_and_starts_over_after_a_jump():
+    from perceptnet.ros2.conversions import ScanClock
+
+    clock = ScanClock(nominal_s=0.1, window=5, max_gap_s=1.0)
+    assert clock.period_s == 0.1 and clock.last_ns is None
+    for t in (0, 100, 200, 400, 500, 600):                     # one skipped scan (200 -> 400)
+        clock.tick(t * 1_000_000)
+    assert clock.period_s == pytest.approx(0.1) and clock.last_ns == 600_000_000
+    for t in (800, 1000, 1200, 1400):                          # every other scan from now on
+        clock.tick(t * 1_000_000)
+    assert clock.period_s == pytest.approx(0.2)
+    clock.tick(100_000_000)                                    # back in time: no interval left
+    assert clock.period_s == 0.1
+    clock.tick(150_000_000)
+    clock.tick(5_000_000_000)                                  # a 4.85 s pause: starts over too
+    assert clock.period_s == 0.1
+
+
+def test_stamp_buffer_drops_what_was_stamped_after_a_time():
+    buf = StampBuffer(maxlen=10, max_skew_ns=10)
+    for t in (100, 200, 300):
+        buf.add(t, f"m{t}")
+    buf.drop_after(200)
+    assert len(buf) == 2 and buf.nearest(300)[0] is None and buf.nearest(200)[0] == "m200"
