@@ -5,6 +5,14 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-16
+
+Code only: the weights are v1.2.0's, and `make weights` fetches the same files. The ROS node now
+publishes each tracked object's velocity in m/s with a calibrated covariance on a new topic
+(`/perception/tracked_objects`; `/perception/objects` is unchanged), reports its health on
+`/diagnostics`, falls back to the camera when the LiDAR stops, publishes far fewer false
+pedestrians when the camera stops, and passed a 6-hour soak.
+
 ### Added
 
 - **Tracked objects with velocity and uncertainty** on `/perception/tracked_objects`
