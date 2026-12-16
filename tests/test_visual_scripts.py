@@ -83,7 +83,8 @@ def test_devtools_client_frames_requests_and_reads_large_replies():
     assert got[0]["method"] == "Runtime.evaluate" and got[1]["params"] == {"format": "png"}
 
 
-@pytest.mark.parametrize("name", ["capture_viewer", "explain_frame", "whatif_detections", "export_web_scene"])
+@pytest.mark.parametrize("name", ["capture_viewer", "explain_frame", "whatif_detections", "export_web_scene",
+                                  "speed_check", "published_mota", "soak", "soak_report"])
 def test_command_lines_parse(name, capsys):
     mod = load_script(name)
     with pytest.raises(SystemExit) as e:

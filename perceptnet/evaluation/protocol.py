@@ -44,6 +44,15 @@ def short_path(value) -> Optional[str]:
     return str(Path(*["<user>" if part in names else part for part in (p.parent.name, p.name) if part]))
 
 
+def _short_arg(arg) -> str:
+    """A command-line argument for the ledger: an absolute path shortened, also after ``KEY=``."""
+    a = str(arg)
+    if a.startswith("/"):
+        return short_path(a)
+    key, sep, value = a.partition("=")
+    return f"{key}={short_path(value)}" if sep and value.startswith("/") else a
+
+
 def touches_val(frame_ids: Iterable[str]) -> int:
     """How many of ``frame_ids`` belong to KITTI's val split."""
     return len(set(frame_ids) & set(read_split("val")))
@@ -78,7 +87,7 @@ def _require_final(n: int, unit: str, instead: str, final: bool, reason: Optiona
     now = datetime.now(timezone.utc)
     entry = {"utc": now.isoformat(timespec="seconds"), "what": what, "reason": reason,
              "code": source_version(repo),
-             "argv": [short_path(a) if str(a).startswith("/") else a for a in sys.argv[1:]],
+             "argv": [_short_arg(a) for a in sys.argv[1:]],
              **{k: short_path(v) if isinstance(v, str) and v.startswith("/") else v for k, v in record.items()}}
     out = Path(repo) / LEDGER_DIR / f"{now.strftime('%Y%m%dT%H%M%SZ')}_{what}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

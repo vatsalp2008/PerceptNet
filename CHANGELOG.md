@@ -28,7 +28,8 @@ released weights are listed with the release that ships them.
 
 - **Pedestrians published from scans without their camera image need a mean score of 0.35**
   (`publish_camera_off` in `configs/tracking.yaml`), chosen on the tuning sequences: live MOTA
-  48.34 there, against −84.11 with the camera's 0.15. Cars and cyclists are unchanged.
+  48.34 there, against −84.11 with the camera's 0.15. On val, scored once: 49.42, against −150.42
+  (`scripts/published_mota.py`). Cars and cyclists are unchanged.
 - **Tracking restarts when time jumps** back or forward by more than 1 s (a bag looping): new
   trackers, the publisher's state forgotten, ids still counting up.
 - Track states carry the Kalman covariance of position and velocity (both backends).

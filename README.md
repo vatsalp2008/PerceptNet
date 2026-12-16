@@ -368,8 +368,9 @@ noise in it:
   at 80%: their factor rests on 270 matches.
 - **It degrades instead of going quiet** ([ADR-006](docs/ADR-006-modality-dropout.md)). Without
   a camera image a scan runs LiDAR-only, and pedestrians are then published from a mean score of
-  0.35 instead of 0.15, chosen on the tuning sequences: on drive 0015 with the camera off the node
-  publishes 3.2 pedestrian tracks a frame (2.0 labelled), against 8.9 before. With no LiDAR scan for
+  0.35 instead of 0.15, chosen on the tuning sequences. On val, scored once, pedestrians published
+  without the camera reach MOTA 49.42 with it, against −150.42 with the camera's threshold (76.09
+  with the camera). With no LiDAR scan for
   300 ms, camera images drive detection through the monocular fallback: a replay with the LiDAR cut
   for 12 s kept publishing tracked objects throughout, and `/diagnostics` reported each switch.
 - **Tracking restarts when time jumps** (a bag looping back, or a pause over 1 s), so no track

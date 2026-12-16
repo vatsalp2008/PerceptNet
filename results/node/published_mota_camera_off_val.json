@@ -1,0 +1,49 @@
+{
+  "sequences": [
+    "0001",
+    "0006",
+    "0008",
+    "0010",
+    "0012",
+    "0013",
+    "0014",
+    "0015",
+    "0016",
+    "0018",
+    "0019"
+  ],
+  "profile": "tuned",
+  "sources": {
+    "Pedestrian": "camera_off"
+  },
+  "classes": {
+    "Pedestrian": {
+      "post_hoc": {
+        "threshold": 0.4394637128072126,
+        "mota": 0.6573005006641464
+      },
+      "published": {
+        "publish": {
+          "threshold": 0.15,
+          "mota": -1.5042403187902318,
+          "errors": {
+            "num_gt": 9787,
+            "FN": 596,
+            "FP": 23906,
+            "IDS": 7
+          }
+        },
+        "publish_camera_off": {
+          "threshold": 0.35,
+          "mota": 0.49422703586390104,
+          "errors": {
+            "num_gt": 9787,
+            "FN": 1228,
+            "FP": 3716,
+            "IDS": 6
+          }
+        }
+      }
+    }
+  }
+}

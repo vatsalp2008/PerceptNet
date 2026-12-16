@@ -732,4 +732,9 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     scans published without their image; the health monitor reports that mode ("LiDAR only").
   - On drive 0015 (not a score), the camera-off replay now publishes 3.2 pedestrian tracks a
     frame, against 8.9 before, 1.4 with the camera and 2.0 labelled.
-  - Not yet looked at on val: that comes with the next release's evaluation.
+  - **On val, scored once (2026-12-16;** v1.2's shipped models and fusion config, camera-off
+    detections of the 11 val sequences, `scripts/published_mota.py`,
+    `results/node/published_mota_camera_off_val.json`): pedestrians published without the camera
+    score live MOTA **49.42** with 0.35 (FN 1,228, FP 3,716, IDS 6; 9,787 objects), against −150.42
+    with the camera's 0.15 (23,906 false positives) and 65.73 with AB3DMOT's threshold afterwards.
+    With the camera they score 76.09 as published.
