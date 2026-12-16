@@ -69,7 +69,8 @@ MAP_HEIGHT_SCALE = 0.02                    # map.bin's height above the road: m 
 SCENARIO_META = {
     "lidar_drop_50": {"drop": 0.5, "text": "Half of each scan's points removed before detection."},
     "lidar_drop_90": {"drop": 0.9, "text": "90% of each scan's points removed before detection."},
-    "camera_off": {"camera_off": True, "text": "No image: the second stage zero-fills its image features."},
+    "camera_off": {"camera_off": True, "text": "No image: the second stage zero-fills its image features, and "
+                                               "pedestrians need a higher score to be published."},
     "lidar_off": {"drop": 1.0, "text": "No scan: the camera-only fallback (2D boxes lifted to 3D)."},
 }
 EMPTY = {"boxes": np.zeros((0, 7)), "scores": np.zeros(0), "names": np.zeros(0, dtype=object)}
@@ -252,7 +253,10 @@ def export_scene(root: Path, seq_id: str, detect: Callable, tracker_configs: Dic
 
     reported, live = replay_tracks(seq, detect, tracker_configs, make_publisher())
     _, no_ego = replay_tracks(seq, detect, tracker_configs, make_publisher(), ego_motion=False)
-    extra = {name: replay_tracks(seq, fn, tracker_configs, make_publisher())[1] for name, fn in (extra_sets or {}).items()}
+    # a set without the camera is published by the camera-off rules, as the node does
+    extra = {name: replay_tracks(seq, fn, tracker_configs, make_publisher(),
+                                 camera=not (extra_meta or {}).get(name, {}).get("camera_off", False))[1]
+             for name, fn in (extra_sets or {}).items()}
     check = compare_with_results(reported, check_results, seq) if check_results else None
 
     frames = [f for f in seq.frames if f >= first]

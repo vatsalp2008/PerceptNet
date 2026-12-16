@@ -84,10 +84,12 @@
       <figure><video src="data/media/clip_drop90.mp4" muted loop playsinline autoplay preload="none"></video>
         <figcaption><b>90% of the laser dots lost.</b> Far and small objects go first; near ones are still found.</figcaption></figure>
       <figure><video src="data/media/clip_camera_off.mp4" muted loop playsinline autoplay preload="none"></video>
-        <figcaption><b>Camera off.</b> Cars and cyclists hold up on the laser alone. Pedestrians do not: it reports
-          false ones, a gap we found with this very view and are fixing next.</figcaption></figure>
+        <figcaption><b>Camera off.</b> Cars and cyclists hold up on the laser alone. Without the camera's second
+          look, a pedestrian now needs a higher score before it is reported, which keeps most false ones out
+          (a gap this very view revealed).</figcaption></figure>
       <figure><video src="data/media/clip_lidar_off.mp4" muted loop playsinline autoplay preload="none"></video>
-        <figcaption><b>Laser off.</b> The camera alone keeps the objects, with rough distances.</figcaption></figure>
+        <figcaption><b>Laser off.</b> The camera alone keeps the objects, with rough distances. The live software
+          switches to it by itself within 0.3 s of the laser going quiet.</figcaption></figure>
       <figure class="wide"><video src="data/media/clip_ego.mp4" muted loop playsinline autoplay preload="none"></video>
         <figcaption><b>Ignoring the car's own motion</b> (right): objects seem to jump and keep getting new numbers.
           Corrected for it (left), each keeps its number.</figcaption></figure>
@@ -169,9 +171,9 @@
     <h2>Built like production software</h2>
     <div class="cards four">
       <article class="card"><h3>Fast</h3><p>The whole laser stage runs as one TensorRT engine with custom GPU plugins; the full pipeline takes 5 ms.</p></article>
-      <article class="card"><h3>Robot-ready</h3><p>A ROS 2 node keeps up with the 10 Hz sensors, pairing each scan with the camera image of the same moment.</p></article>
+      <article class="card"><h3>Robot-ready</h3><p>A ROS 2 node keeps up with the 10 Hz sensors and sends each object's speed with an honest uncertainty, plus a health report every second.</p></article>
       <article class="card"><h3>Honest numbers</h3><p>Ideas are chosen on held-out practice data with rules written in advance; the final test set is scored once per model.</p></article>
-      <article class="card"><h3>Reproducible</h3><p>Released weights with checksums, over 380 automated tests, Docker images, and a written decision record for every major choice.</p></article>
+      <article class="card"><h3>Reproducible</h3><p>Released weights with checksums, over 400 automated tests, Docker images, and a written decision record for every major choice.</p></article>
     </div>
   </section>
 </main>
