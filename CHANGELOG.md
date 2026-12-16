@@ -5,6 +5,13 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-15
+
+Code only: the weights are v1.2.0's, and `make weights` fetches the same files. New: a project page
+and a 3D web viewer of a tracking drive, with what-if replays (sensors failing) and the tools behind
+them; live publishing rules with hysteresis and minimum hits; and the val MOTA of what the ROS node
+publishes. Experiment A7 (the camera for pedestrians only) is recorded: not adopted.
+
 ### Added
 
 - **A project page and an 80-second explainer**, published on GitHub Pages
