@@ -5,6 +5,34 @@ released weights are listed with the release that ships them.
 
 ## [Unreleased]
 
+### Added
+
+- **Tracked objects with velocity and uncertainty** on `/perception/tracked_objects`
+  (`perceptnet_msgs/TrackedObjectArray`, a new message package in `ros2_ws/src`): id, class, score,
+  box, velocity and speed in m/s, the 6x6 position-velocity covariance, age, hits and coasting.
+  Velocity uses the measured time between processed scans. On val, scored once
+  (`scripts/speed_check.py`): median velocity error 0.26 / 0.17 / 0.34 m/s (Car / Pedestrian /
+  Cyclist). The published covariance is the tracker's scaled per class (`covariance_scale`, fitted
+  on the tuning sequences); on val it holds 93–99% of velocity errors in its 95% ellipse, and 80%
+  of cyclist positions.
+- **Health on `/diagnostics`** (`perceptnet/ros2/health.py`): input ages, time per scan against the
+  100 ms budget, skipped scans, the working mode and GPU memory; lasting changes are logged.
+- **A camera fallback when the LiDAR stops:** in `fusion`, after 300 ms without a scan, camera
+  images drive detection through the monocular fallback until scans return.
+- `perceptnet/ros2/topic_gate.py` drops a topic for a set window, to test outages.
+- **Long stability runs:** `scripts/soak.py` replays the tuning sequences back to back for hours,
+  and `scripts/soak_report.py` judges latency drift, memory growth, track state and restarts
+  (`cluster/explorer/soak.sbatch`).
+
+### Changed
+
+- **Pedestrians published from scans without their camera image need a mean score of 0.35**
+  (`publish_camera_off` in `configs/tracking.yaml`), chosen on the tuning sequences: live MOTA
+  48.34 there, against −84.11 with the camera's 0.15. Cars and cyclists are unchanged.
+- **Tracking restarts when time jumps** back or forward by more than 1 s (a bag looping): new
+  trackers, the publisher's state forgotten, ids still counting up.
+- Track states carry the Kalman covariance of position and velocity (both backends).
+
 ## [1.3.0] — 2026-12-15
 
 Code only: the weights are v1.2.0's, and `make weights` fetches the same files. New: a project page

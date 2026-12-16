@@ -338,6 +338,43 @@ standing in for RViz):
   Getting there took four fixes outside the model, from a 171 ms message setter to the DDS
   transport ([ADR-007](docs/ADR-007-ros2.md)).
 
+### What the node publishes: speed, uncertainty, health
+
+- **`/perception/tracked_objects`** (`perceptnet_msgs/TrackedObjectArray`, `ros2_ws/src/perceptnet_msgs`):
+  per track the id, class, score, box, velocity and speed in m/s, the 6x6 covariance of position
+  and velocity, its age and detections, and whether this scan detected it or its box is predicted.
+  `/perception/objects` (`vision_msgs/Detection3DArray`) is unchanged.
+- **`/diagnostics`** once a second: how old each input is, the time per scan against the 100 ms
+  budget, skipped scans, the working mode and GPU memory (`perceptnet/ros2/health.py`).
+
+Speed against KITTI's labels on the 11 val sequences, the published tracks of v1.2's models,
+scored once (`scripts/speed_check.py`, [`results/node/speed_val.json`](results/node/speed_val.json)).
+The reference is each labelled object's motion over 0.6 s; label jitter leaves about 0.2 m/s of
+noise in it:
+
+| Class | Velocity error, median: all / moving / standing | First 1–2 detections | Velocity errors in the 95% ellipse | Position errors in the 95% ellipse |
+|---|---|---|---|---|
+| Car | 0.26 / 0.55 / 0.13 m/s | 1.06 m/s (1 in 10 over 9.2) | 0.93 | 0.96 |
+| Pedestrian | 0.17 / 0.17 / 0.15 m/s | 1.05 m/s | 0.97 | 0.98 |
+| Cyclist | 0.34 / 0.40 / 0.09 m/s | 1.90 m/s (8 cases) | 0.99 | **0.80** |
+
+- **Speeds are good once a track has a few detections, and poor before.** The filter starts each
+  track at zero velocity. Its covariance says so, which is what it is for: a planner should weight
+  a speed by it.
+- **The covariance is calibrated.** As the tracker keeps it, it was far too cautious for cars and
+  cyclists (all of their errors inside the 95% ellipse) and too confident for pedestrian positions
+  (75%). Per-class factors fitted on the tuning sequences (`covariance_scale` in
+  `configs/tracking.yaml`) bring val to 93–99% for velocity. Cyclist positions are the exception
+  at 80%: their factor rests on 270 matches.
+- **It degrades instead of going quiet** ([ADR-006](docs/ADR-006-modality-dropout.md)). Without
+  a camera image a scan runs LiDAR-only, and pedestrians are then published from a mean score of
+  0.35 instead of 0.15, chosen on the tuning sequences: on drive 0015 with the camera off the node
+  publishes 3.2 pedestrian tracks a frame (2.0 labelled), against 8.9 before. With no LiDAR scan for
+  300 ms, camera images drive detection through the monocular fallback: a replay with the LiDAR cut
+  for 12 s kept publishing tracked objects throughout, and `/diagnostics` reported each switch.
+- **Tracking restarts when time jumps** (a bag looping back, or a pause over 1 s), so no track
+  coasts across the gap. Ids keep counting up.
+
 ### Figures
 
 ![One frame, step by step: YOLO's 2D boxes, the 3D detections in the image, the LiDAR pillars, the anchor head's per-class scores, and the 3D boxes from above](docs/figures/stages_0015_120.jpg)
@@ -466,7 +503,7 @@ All training scripts resume with `--resume auto` and log to `<checkpoint_dir>/me
 | Camera-only fallback — monocular geometric lifting of YOLO boxes (Module 4) | CPU/GPU | ✅ tested; used when LiDAR is missing (`camera_only`, or automatically by `fusion` on an empty cloud); a simple geometric baseline: 0.4 3D mAP at the official IoU (10.4 with loose matching) |
 | Tracker — AB3DMOT + ego-motion compensation + KITTI tracking runner (Module 5) | CPU | ✅ on the 11 KITTI tracking val sequences, `tuned` profile: MOTA 86.3 / 77.8 / 77.7, 0 / 5 / 0 ID switches |
 | ONNX / TensorRT (Module 6) | ONNX on CPU / TRT on GPU | ✅ one LiDAR engine from points to detections, with pillarization, decoding and NMS as TensorRT plugins that match the PyTorch code exactly (ADR-010): 2.1 ms per frame in FP16 on an RTX A5000 (TensorRT 11.5), plus a YOLO backbone + neck FP16 engine; FP32 / FP16 / INT8 built and measured, FP16 ships (INT8 loses 1.7 Car and 3.4 Cyclist AP against FP32, ADR-004); full pipeline 5.1 ms, within every per-stage budget |
-| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{objects,markers,camera_debug}`; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay and with 2x on an RTX A5000 with TensorRT (8 ms per scan, 13 with a viewer; v1.0.0 on a V100 with PyTorch, 36 ms); tracks as `scripts/track.py` does and publishes each track live once its mean score reaches a per-class threshold; `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
+| ROS 2 node + KITTI player (Module 7) | ROS 2 Humble in Docker / Apptainer | ✅ runs in `docker/Dockerfile.ros2` (arm64 + x86) and, on GPU clusters, `docker/perceptnet_ros2_cuda.def`: player -> fusion -> per-class trackers -> `/perception/{tracked_objects,objects,markers,camera_debug}` (tracked objects with velocity in m/s and a calibrated covariance) and `/diagnostics`; degrades to LiDAR-only without the camera and to the monocular fallback without the LiDAR; fuses each scan with the camera image of its timestamp (ADR-005); keeps up with a 10 Hz bag replay and with 2x on an RTX A5000 with TensorRT (8 ms per scan, 13 with a viewer; v1.0.0 on a V100 with PyTorch, 36 ms); tracks as `scripts/track.py` does and publishes each track live once its mean score reaches a per-class threshold; `make ros2-track` replays a KITTI tracking drive with OXTS odometry for ego-motion-compensated tracking; `camera_only` mode runs on camera frames alone |
 | Evaluation — official KITTI protocol, robustness study, KITTI 3D MOT (AB3DMOT protocol), zero-shot nuScenes with nuScenes' metrics | CPU | ✅ implemented + tested; KITTI AP cross-checked against KITTI's devkit, MOT against AB3DMOT's script |
 
 ---
