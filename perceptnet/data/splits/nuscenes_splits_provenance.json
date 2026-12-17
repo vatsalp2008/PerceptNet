@@ -1,0 +1,9 @@
+{
+  "description": "The official nuScenes v1.0-trainval detection splits: train = 700 scenes (the devkit's train_detect + train_track), val = 150 scenes. Copied from the nuScenes devkit (Apache License 2.0), scene names only, sorted.",
+  "source": "https://github.com/nutonomy/nuscenes-devkit/blob/b40adc467b919192899405d9b77871afee8efa07/python-sdk/nuscenes/utils/splits.py",
+  "source_sha256": "eab6fa5e2536a2a85bd9451fb35771833e262b4b96319a6b26fee1dce8f4e2cd",
+  "files": {
+    "nuscenes_train.txt": 700,
+    "nuscenes_val.txt": 150
+  }
+}
