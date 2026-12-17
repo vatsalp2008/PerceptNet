@@ -738,3 +738,71 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     score live MOTA **49.42** with 0.35 (FN 1,228, FP 3,716, IDS 6; 9,787 objects), against −150.42
     with the camera's 0.15 (23,906 false positives) and 65.73 with AB3DMOT's threshold afterwards.
     With the camera they score 76.09 as published.
+
+## A8 — box painting: the camera's 2D boxes on the LiDAR points (written 2026-12-16, before any run)
+- **Hypothesis.** Late fusion re-scores boxes the LiDAR has already found, so it cannot add a
+  pedestrian the LiDAR missed; on dev it never gained clearly (A3, A6, A7). Early fusion can. Each
+  LiDAR point gets the camera's per-class score at its pixel before PointPillars sees it. The
+  pillar network can then find pedestrians that have few points (far away, partly hidden) where
+  the camera is sure. Expected: pedestrians gain a few AP; cars barely change; cyclists uncertain
+  (about 110 Moderate cyclists on dev). PointPainting (Vora et al., CVPR 2020) reported its
+  largest gains on pedestrians with PointPillars, using segmentation masks instead of boxes.
+- **Fixed before the runs:**
+  - Paint: three channels (Car, Pedestrian, Cyclist). A point's value for a class is the highest
+    score among that class's 2D boxes containing its pixel, 0 if none; boxes below 0.1 are
+    ignored. Points become x, y, z, intensity, car, pedestrian, cyclist
+    (`model.num_point_features: 7`).
+  - 2D boxes: the camera network's own pass on the image padded at the bottom and right, the pass
+    that already gives the fusion head its features. Per-class NMS at IoU 0.45; boxes kept from
+    0.05 in the cache (`scripts/cache_detections_2d.py`).
+  - Cross-fitting: each training frame is painted by the fold camera that never saw it (A6's
+    `kitti_yolov8m_core_f{0,1}` on `train_core_fold{0,1}`). Dev is painted by the train_core camera
+    (`kitti_yolov8m_core`), as A6 and A7 used it.
+  - Pasted objects (GT sampling) carry the paint of their own source frame, from the same
+    cross-fitted detections.
+  - Paint dropout: 20% of training frames have all paint set to zero (ADR-006's camera dropout
+    rate), so the model also learns to detect without the camera.
+  - Everything else is P3's recipe (`experiments.sh p3`): seeds 0 and 1, 80 epochs, trained on
+    train_core and validated on dev while training (progress only).
+- **Arms.** A: P3, `B3-pp-p3-core-s{0,1}` (exist). B: `A8-pp-paint-core-s{0,1}`
+  (`experiments.sh a8 <seed>`). Both are scored LiDAR-only on dev, B with its painted points.
+- **Dev rule.** Two-seed means, paired drive-level bootstrap (24 dev drives, 1000 resamples,
+  `compare_arms.py --min-gain mAP=0 Pedestrian=1.5 --max-drop Car=1.0 Pedestrian=1.0 Cyclist=1.0
+  --no-map-interval`). Adopt B if all hold:
+  1. Pedestrian B − A ≥ +1.5 AP, with its 95% interval above zero;
+  2. mAP B − A ≥ 0;
+  3. no class below A by more than 1.0 AP;
+  4. robustness, F1's acceptance applied to the new model:
+     - at 50% point dropout (camera on), B loses less than 8% of its mAP
+       (`robustness.py --split dev`);
+     - with the camera off (all paint zero, `evaluate.py --no-paint`), every class is within
+       1.0 AP of A. The node runs one LiDAR model, so the painted model must also stand in for
+       P3 when the camera fails.
+- **If adopted:**
+  - the final model `F2-pp-paint-train-s0`: P3 with painting on the full train split, seed 0.
+    Train frames are painted by the train-fold cameras (`kitti_yolov8m_f{0,1}`, kept from A7 for
+    this), val by v1.2.0's camera (the full-train YOLO, which never saw val);
+  - the fusion head is retrained on it with v1.2's recipe and camera (`F2-fh-h1-paint-train-s0`),
+    every class passed through (the owner's v1.2 decision). Pedestrians' tracker input is
+    re-chosen on the tuning sequences with a train_core pair (`A8-pp-paint-core-s0` and a head on
+    it). The head's plain re-scoring stays unless the painted detections are ≥ 0.5 pooled MOTA
+    better and the held-out diagnostic agrees;
+  - val is scored once: AP, loose IoU, the six robustness scenarios, the devkit check, and
+    tracking if it ships;
+  - **shipping rule:** it ships if, on val, mAP ≥ v1.2's LiDAR-only 63.31; with the camera off,
+    every class is within 1.0 AP of v1.2's LiDAR-only; and less than 8% is lost at 50% point
+    dropout. Otherwise nothing ships, recorded as val-informed;
+  - run time: the camera runs before the LiDAR stage, and one camera pass gives both the boxes
+    and the head's features. Painting runs on the GPU. The TensorRT pillar plugin gets a
+    point-width parameter (checked with `scripts/plugin_parity.py`). Without an image the node
+    paints zeros.
+- **If not adopted:** recorded here and in ADR-001; nothing ships. Phase 3 moves on to IoU-aware
+  re-scoring.
+- **Limitations, stated now:**
+  - Box painting paints everything inside a box, including background behind a pedestrian;
+    segmentation would be sharper.
+  - The train_core camera that paints dev saw twice as many frames as the fold cameras that
+    painted training, so test-time paint is somewhat better than training paint. The final model
+    has the same gap.
+  - With 24 dev drives an effect needs to be about 3 AP for its interval to clear zero (A7), so
+    a real gain of 1.5 to 3 AP can fail rule 1.
