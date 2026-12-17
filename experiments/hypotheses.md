@@ -1000,3 +1000,41 @@ sequences, so no number below is a score, and nothing here is chosen from it.
   - A8's limitations still hold: box paint covers the background inside a box; the camera that
     paints dev saw twice the frames of the fold cameras; and with 24 drives, an effect needs
     about 3 AP for its interval to clear zero.
+
+## N1 — the first nuScenes model (written 2026-12-17, before any full run)
+- **What.** ADR-013's model exactly as configured (`configs/nuscenes_pointpillars.yaml`, commit
+  edb8d5c): PointPillars on ten sweeps with a velocity output, the 10 detection classes, no GT
+  sampling, no CBGS, one head, 24 epochs.
+- **Done before writing this, not a result.** A 300-step timing run on train_core: 0.45–0.52 s per
+  step on an RTX A5000 at batch 4 (about 50 minutes an epoch), 12.5 GiB peak GPU memory, 36 ms per
+  keyframe at inference. Validation with nuScenes' metrics ran on 200 dev keyframes.
+- **Runs.** Seed 0 for both:
+  1. `N1-pp-nus-core-s0`: train_core (630 scenes), validated on dev (70 scenes) every 8 epochs.
+  2. `N1-pp-nus-train-s0`: train (700 scenes), the final model. Its in-training validation runs on
+     dev, which it trains on (a progress signal only).
+
+  The two may train at the same time, to save calendar time, but run 2's val score is only taken
+  if run 1 passes the dev gate.
+- **Dev gate** (run 1 at epoch 24, `last_eval.json`). It checks that the pipeline works before val
+  is used, and does not compare models:
+  - dev NDS ≥ 44 and dev mAP ≥ 28, about five points below the single-head reference on val;
+  - every class AP above 0.
+
+  If the gate fails, the problem is found on dev, val stays untouched, and any fix gets its own
+  pre-registration.
+- **Val, once** (run 2; `evaluate.py --final --reason`, logged in the val ledger): the parity rule
+  is val mAP ≥ 34.33 and NDS ≥ 49.1 (mmdetection3d's single-head PointPillars, ADR-013). Reported
+  in full either way:
+  - AP per class and the five TP errors;
+  - night and rain AP;
+  - the same detections scored by the official devkit (`scripts/nuscenes_devkit_check.py` checks
+    the metric itself beforehand on synthetic detections).
+- **If parity:** a v2.0.0 candidate (`perceptnet-nuscenes`). The owner is asked before any release.
+- **If not:** recorded here and in ADR-013. The next steps (GT sampling, CBGS, a multi-head) are
+  each pre-registered on dev.
+- **Limitations, stated now:**
+  - One seed.
+  - The reference trained with batch 32 on 8 GPUs; ours is batch 4 on one.
+  - The model-zoo tables do not state their split. The nuScenes paper's table is on val, and the
+    repositories evaluate on val by default.
+  - The scratch purge (ADR-013) may force a re-download partway through.
