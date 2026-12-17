@@ -283,3 +283,34 @@ def test_velocity_output_through_targets_loss_and_decoding():
     cls[pos.nonzero()[0, 0], ct[pos][0]] = 5.0
     det = decode_detections(cls, bt.clone(), None, collate._anchors)
     assert det["boxes"].shape == (1, 7) and det["velocity"].shape == (1, 2)
+
+
+def test_nuscenes_dev_split_balances_scenes_and_keeps_every_location(tmp_path):
+    import importlib.util
+
+    rng = np.random.default_rng(0)
+    recs = []
+    for s in range(40):
+        loc = ["boston-seaport", "singapore-onenorth", "singapore-queenstown"][s % 3]
+        desc = "Night, rain" if s % 7 == 0 else "Day"
+        for f in range(int(rng.integers(30, 45))):
+            names = rng.choice(DETECTION_CLASSES, size=int(rng.integers(1, 12)))
+            recs.append({"scene": f"scene-{s:04d}", "location": loc, "description": desc,
+                         "gt_names": np.asarray(names, dtype=object), "num_lidar_pts": np.ones(len(names), int),
+                         "gt_boxes": np.c_[rng.normal(size=(len(names), 3)), np.ones((len(names), 4))]})
+    infos = tmp_path / "train.pkl"
+    with open(infos, "wb") as f:
+        pickle.dump(recs, f)
+    spec = importlib.util.spec_from_file_location("make_nuscenes_dev", REPO / "scripts/make_nuscenes_dev.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.main(["--infos", str(infos), "--fraction", "0.25", "--tolerance", "0.03", "--restarts", "3",
+              "--out-dir", str(tmp_path)])
+    dev = (tmp_path / "nuscenes_dev.txt").read_text().split()
+    core = (tmp_path / "nuscenes_train_core.txt").read_text().split()
+    assert set(dev).isdisjoint(core) and len(dev) + len(core) == 40
+    prov = json.loads((tmp_path / "nuscenes_dev_provenance.json").read_text())
+    assert abs(prov["dev_shares"]["frames"] - 0.25) <= 0.03
+    locs = {r["location"] for r in recs if r["scene"] in set(dev)}
+    assert len(locs) == 3                                               # every location in dev
+    assert prov["train_core_class_statistics"]["car"]["size"] == [1.0, 1.0, 1.0]

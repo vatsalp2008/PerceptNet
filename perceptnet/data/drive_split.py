@@ -16,7 +16,7 @@ from __future__ import annotations
 import random
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Sequence, Set
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 # KITTI's Moderate difficulty: 2D box at least 25 px tall, at most partly occluded, at most 30%
 # truncated (devkit evaluate_object.cpp; Easy objects are Moderate too).
@@ -69,12 +69,14 @@ def drive_date(drive: str) -> str:
 def select_drives(stats: Mapping[str, Counter], fraction: float = 0.2, tolerance: float = 0.02,
                   seed: int = 0, restarts: int = 200, keys: Sequence[str] = DEFAULT_KEYS,
                   weights: Sequence[float] = DEFAULT_WEIGHTS, min_counts: Mapping[str, int] = None,
-                  prefer: Iterable[str] = (), prefer_weight: float = 1e-3) -> Set[str]:
+                  prefer: Iterable[str] = (), prefer_weight: float = 1e-3,
+                  group: Optional[Callable[[str], str]] = drive_date) -> Set[str]:
     """Drives whose shares of ``keys`` come closest to ``fraction`` (weighted squared error).
 
-    Hard constraints: the share of frames lies within ``fraction ± tolerance``, every recording
-    date appears among the chosen drives, and ``min_counts`` (e.g. ``{"mod_Cyclist": 90}``) are
-    met. ``prefer`` drives earn a small bonus (``prefer_weight`` times the squared share of their
+    Hard constraints: the share of frames lies within ``fraction ± tolerance``, every group
+    (``group(drive)``: KITTI's recording date by default; a nuScenes scene's location; None for
+    no such constraint) appears among the chosen drives, and ``min_counts`` (e.g.
+    ``{"mod_Cyclist": 90}``) are met. ``prefer`` drives earn a small bonus (``prefer_weight`` times the squared share of their
     frames left out). Random greedy starts, each refined by add / remove / swap moves until none
     improves; the result depends only on ``seed``.
     """
@@ -88,7 +90,8 @@ def select_drives(stats: Mapping[str, Counter], fraction: float = 0.2, tolerance
     totals = [float(sum(stats[d][k] for d in drives)) or 1.0 for k in tracked]
     vec = {d: [float(stats[d][k]) for k in tracked] for d in drives}
     pref_frames = float(sum(stats[d]["frames"] for d in prefer)) or 1.0
-    dates = {drive_date(d) for d in drives}
+    group = group or (lambda _d: "")
+    dates = {group(d) for d in drives}
     fi = tracked.index("frames")
     lo, hi = fraction - tolerance, fraction + tolerance
     need = [(tracked.index(k), float(n)) for k, n in min_counts.items()]
@@ -97,7 +100,7 @@ def select_drives(stats: Mapping[str, Counter], fraction: float = 0.2, tolerance
         """0 when every hard constraint holds; grows with how far the subset is from them."""
         share = sums[fi] / totals[fi]
         v = max(0.0, lo - share, share - hi) / tolerance
-        v += len(dates - {drive_date(d) for d in chosen})
+        v += len(dates - {group(d) for d in chosen})
         v += sum(max(0.0, n - sums[i]) / n for i, n in need if n > 0)
         return v
 
