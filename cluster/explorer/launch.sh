@@ -27,6 +27,9 @@ cd "$(dirname "$0")/../.."
 GPU_SLOTS=${GPU_SLOTS:-4}            # per-user running-job limit on `gpu` (QOS)
 SHARING_TRAIN_SLOTS=${SHARING_TRAIN_SLOTS:-1}   # of `sharing`'s 2 per-user slots (QOS), for training
 COURSES_SLOTS=${COURSES_SLOTS:-2}    # per-user running-job limit on `courses-gpu` (QOS)
+# `sharing` GPU types tried, fastest first; a run whose epochs take most of an hour on the slower ones
+# leaves them out, since 1 h segments must fit a whole epoch (nuScenes: SHARING_TYPES="h200 h100 a100 l40s")
+SHARING_TYPES=${SHARING_TYPES:-h200 h100 a100 l40s l40 a6000}
 START_SLACK_MIN=${START_SLACK_MIN:-20}
 TEST_ARGS=()                         # the caller's sbatch args minus any dependency
 for a in "$@"; do [[ $a == --dependency* ]] || TEST_ARGS+=("$a"); done
@@ -81,7 +84,7 @@ if [ "$others_waiting" -eq 0 ] && [ "$gpu_running" -lt "$GPU_SLOTS" ]; then
   done
 fi
 if [ ${#choice[@]} -eq 0 ] && [ "$sharing_train" -lt "$SHARING_TRAIN_SLOTS" ] && [ "$sharing_all" -lt 2 ]; then
-  for t in h200 h100 a100 l40s l40 a6000; do
+  for t in $SHARING_TYPES; do
     try=(-p sharing --gres=gpu:$t:1 --time=00:59:00 --export=ALL,TIME_BUDGET_MIN=52)
     if [ "$(unclaimed_gpus sharing $t)" -gt 0 ] && starts_soon "${try[@]}"; then
       choice=("${try[@]}")
