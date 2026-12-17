@@ -123,10 +123,15 @@ class NuScenesNativeDataset:
         return (np.asarray(rec["gt_boxes"], dtype=np.float64)[keep],
                 np.asarray(rec["gt_velocity"], dtype=np.float64)[keep], labels)
 
-    def get_annotation(self, idx: int) -> Dict:
-        """A record's ground truth for the nuScenes metrics: every detection-class box (no point
-        filter: the metric drops objects no sensor saw itself), velocities, attributes, counts."""
-        rec = self.records[idx]
+    def get_annotation(self, key) -> Dict:
+        """A record's ground truth for the nuScenes metrics, by index or token: every
+        detection-class box (no point filter: the metric drops objects no sensor saw itself),
+        velocities, attributes, counts and bicycle racks."""
+        if isinstance(key, str):
+            if not hasattr(self, "_index"):
+                self._index = {t: i for i, t in enumerate(self.frame_ids)}
+            key = self._index[key]
+        rec = self.records[key]
         names = np.asarray(rec["gt_names"], dtype=object)
         keep = np.array([n in self.class_to_idx for n in names], dtype=bool)
         return {"frame_id": rec["token"], "scene": rec["scene"], "description": rec.get("description", ""),

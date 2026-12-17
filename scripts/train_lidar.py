@@ -106,7 +106,49 @@ def evenly_spaced(ids, n):
     return [ids[i] for i in idx]
 
 
+def build_nuscenes_datasets(args, cfg_dict, pp_cfg):
+    """The native nuScenes model's datasets (ADR-013): records of the configured infos files,
+    filtered to the split's scenes."""
+    from perceptnet.data.nuscenes_infos import read_scene_split
+    from perceptnet.data.nuscenes_native import NuScenesNativeDataset, load_records
+
+    ds = cfg_dict["dataset"]
+    root = Path(args.data_root or ds["root"])
+    records = [r for infos in ds["infos"] for r in load_records(root / infos)]
+    train_scenes, val_scenes = set(read_scene_split(ds["train_split"])), set(read_scene_split(ds["val_split"]))
+    if train_scenes & val_scenes:
+        raise ValueError(f"{ds['train_split']} and {ds['val_split']} share scenes")
+    train_recs = [r for r in records if r["scene"] in train_scenes]
+    val_recs = [r for r in records if r["scene"] in val_scenes]
+    if args.overfit is not None:
+        train_recs = val_recs = train_recs[: args.overfit]
+    val_n = args.val_frames if args.val_frames is not None else cfg_dict["train"].get("val_frames", 0)
+    val_recs = evenly_spaced(val_recs, val_n) if val_n else val_recs
+    aug_cfg = dict(cfg_dict.get("augmentation") or {})
+    gts = aug_cfg.pop("gt_sampling", None) or {}
+    if gts.get("enabled"):
+        raise NotImplementedError("GT sampling is not built for nuScenes yet (ADR-013): set "
+                                  "augmentation.gt_sampling.enabled=false")
+    for key in ("point_dropout_safe", "beam_sim"):
+        if aug_cfg.pop(key, None):
+            raise NotImplementedError(f"augmentation.{key} is KITTI-only")
+    augment = cfg_dict["train"].get("augment", True) and not args.no_augment and args.overfit is None
+    common = dict(classes=ds["classes"], max_sweeps=ds.get("max_sweeps", 10), pc_range=pp_cfg.pc_range,
+                  min_points=ds.get("min_points", 1), ego_radius=ds.get("ego_radius", 1.0))
+    train_set = NuScenesNativeDataset(root, train_recs, augment=augment, augment_cfg=aug_cfg, seed=args.seed, **common)
+    val_set = NuScenesNativeDataset(root, val_recs, **common)
+    print(f"nuScenes: train {len(train_set)} keyframes ({ds['train_split']}), validation {len(val_set)} "
+          f"({ds['val_split']}), {common['max_sweeps']} sweeps", flush=True)
+    return train_set, val_set
+
+
+def is_nuscenes(cfg_dict) -> bool:
+    return (cfg_dict.get("dataset") or {}).get("type") == "nuscenes"
+
+
 def build_datasets(args, cfg_dict, pp_cfg):
+    if is_nuscenes(cfg_dict):
+        return build_nuscenes_datasets(args, cfg_dict, pp_cfg)
     ds = cfg_dict["dataset"]
     root = args.data_root or (str(FIXTURE) if args.fixture or args.smoke else ds["root"])
     classes = ds["classes"]
@@ -185,6 +227,13 @@ def run_validation(model, val_set, cfg_dict, device, num_workers: int = 0):
     model.eval()
     wrapper = PerceptNet.from_config(model, cfg_dict.get("postprocess"))
     classes = tuple(cfg_dict["dataset"]["classes"])
+    if is_nuscenes(cfg_dict):                   # nuScenes' metrics (ADR-013)
+        from perceptnet.evaluation.nuscenes_runner import evaluate_native
+
+        results, timing = evaluate_native(lambda s: wrapper.propose(s["points"].to(device)), val_set, classes,
+                                          num_workers=num_workers, log_every=1000)
+        model.train()
+        return results, timing
     results, timing = evaluate_model(
         lambda s: wrapper.predict(s["points"].to(device), modality="lidar_only"),
         val_set, classes, min_overlaps=cfg_dict.get("eval", {}).get("iou_thresholds"),
@@ -397,6 +446,22 @@ def main(argv=None):
                 refresh_batchnorm(model, [val_set[i]["points"].to(device) for i in range(len(val_set))])
             results, timing = run_validation(model, val_set, cfg_dict, device,
                                              num_workers=min(4, loader.num_workers))
+            if is_nuscenes(cfg_dict):
+                from perceptnet.evaluation.nuscenes_runner import format_native_results
+
+                print(format_native_results(results))
+                rec = {"type": "eval", "epoch": epoch + 1, "step": step, "results": results,
+                       "mAP": results["summary"]["mAP"], "NDS": results["summary"].get("NDS"),
+                       "ms_per_frame": timing["mean_ms"]}
+                log(rec)
+                print(f"validation NDS = {rec['NDS']:.2f}, mAP = {rec['mAP']:.2f}; {timing['mean_ms']:.0f} ms/frame",
+                      flush=True)
+                if mlflow:
+                    mlflow.log_metrics({"val_NDS": rec["NDS"], "val_mAP": rec["mAP"]}, step=step)
+                (ckpt_dir / "last_eval.json").write_text(json.dumps(rec, indent=2, default=float))
+                if last:
+                    (ckpt_dir / "DONE").write_text(f"{epochs} epochs\n")
+                continue
             print(format_kitti_results(results))
             rec = {"type": "eval", "epoch": epoch + 1, "step": step, "results": results,
                    "mAP3d_mod_R40": moderate_map(results, "3d"), "mAPbev_mod_R40": moderate_map(results, "bev"),

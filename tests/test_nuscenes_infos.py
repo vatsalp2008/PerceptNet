@@ -321,3 +321,35 @@ def test_nuscenes_dev_split_balances_scenes_and_keeps_every_location(tmp_path):
     locs = {r["location"] for r in recs if r["scene"] in set(dev)}
     assert len(locs) == 3                                               # every location in dev
     assert prov["train_core_class_statistics"]["car"]["size"] == [1.0, 1.0, 1.0]
+
+
+def test_one_nuscenes_training_epoch_and_validation(nusc, tmp_path):
+    """train_lidar.py on native nuScenes records: a velocity model trains an epoch and is scored with
+    nuScenes' metrics (NDS, per class, night and rain)."""
+    import copy
+    import importlib.util
+
+    write_clouds(nusc)
+    recs = records(nusc)
+    val = [dict(copy.deepcopy(r), scene="scene-0002") for r in recs]     # a second scene, for validation
+    (nusc / "perceptnet").mkdir()
+    with open(nusc / "perceptnet" / "infos.pkl", "wb") as f:
+        pickle.dump(recs + val, f)
+    (tmp_path / "tr.txt").write_text("scene-0001\n")
+    (tmp_path / "va.txt").write_text("scene-0002\n")
+    spec = importlib.util.spec_from_file_location("train_lidar", REPO / "scripts/train_lidar.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "run"
+    mod.main(["--config", str(REPO / "configs/nuscenes_pointpillars.yaml"), "--data-root", str(nusc),
+              "--checkpoint-dir", str(out), "--device", "cpu", "--workers", "0", "--epochs", "1", "--batch-size", "2",
+              "--set", "dataset.infos=[perceptnet/infos.pkl]", f"dataset.train_split={tmp_path / 'tr.txt'}",
+              f"dataset.val_split={tmp_path / 'va.txt'}", "model.pc_range=[-25.6,-25.6,-3.0,25.6,25.6,5.0]",
+              "model.max_pillars=2000"])
+    rec = json.loads((out / "last_eval.json").read_text())
+    assert (out / "DONE").exists() and "NDS" in rec and set(rec["results"]["conditions"]) == {"night", "rain"}
+    assert rec["results"]["conditions"]["night"]["keyframes"] == 2
+    import yaml
+
+    saved = yaml.safe_load((out / "config.yaml").read_text())
+    assert saved["model"]["velocity"] is True and saved["dataset"]["type"] == "nuscenes"

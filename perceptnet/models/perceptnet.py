@@ -584,9 +584,12 @@ class PerceptNet:
         with stage("propose"):
             proposals = self.propose(points, keep)
         if modality == "lidar_only" or self.fusion is None:
-            return {"boxes": proposals["boxes"], "scores": proposals["scores"],
-                    "labels": proposals["labels"], "modality": "lidar_only",
-                    "camera_used": False, "proposals": proposals}
+            out = {"boxes": proposals["boxes"], "scores": proposals["scores"],
+                   "labels": proposals["labels"], "modality": "lidar_only",
+                   "camera_used": False, "proposals": proposals}
+            if "velocity" in proposals:                 # a nuScenes model's (vx, vy) per box (ADR-013)
+                out["velocity"] = proposals["velocity"]
+            return out
 
         roi_feats = valid = None
         with stage("fusion"):

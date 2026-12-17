@@ -1,0 +1,97 @@
+# nuScenes PointPillars (ADR-013): the native nuScenes model, 10 classes, full circle, ten sweeps, a
+# velocity output. Records from scripts/create_nuscenes_infos.py; the frame is each keyframe's vehicle
+# frame (x forward, y left, z up, origin on the ground under the rear axle). Dev runs train on
+# nuscenes_train_core and validate on nuscenes_dev (--set dataset.train_split=nuscenes_train_core
+# dataset.val_split=nuscenes_dev); val is scored once per final model (ADR-009).
+dataset:
+  type: nuscenes
+  root: data/nuscenes
+  infos: [perceptnet/nuscenes_infos_nuscenes_train.pkl, perceptnet/nuscenes_infos_nuscenes_val.pkl]  # under root
+  classes: [car, truck, construction_vehicle, bus, trailer, barrier, motorcycle, bicycle, pedestrian, traffic_cone]
+  train_split: nuscenes_train          # 700 scenes (the final model)
+  val_split: nuscenes_val              # 150 scenes
+  max_sweeps: 10                       # the keyframe and nine earlier sweeps (0.5 s)
+  min_points: 1                        # training targets need a LiDAR point (OpenPCDet: FILTER_MIN_POINTS_IN_GT 1)
+  ego_radius: 1.0                      # sweep points this close to their sensor are the car itself
+
+model:
+  num_point_features: 5                # x, y, z, intensity 0-1, time lag (s)
+  voxel_size: [0.2, 0.2, 8.0]          # OpenPCDet's nuScenes PointPillars
+  pc_range: [-51.2, -51.2, -3.0, 51.2, 51.2, 5.0]   # its [-5, 3] in the LiDAR frame, 1.84 m higher
+  max_points_per_pillar: 20
+  max_pillars: 30000
+  pillar_feat_channels: 64
+  num_classes: 10
+  num_rotations: 2
+  # mean l, w, h and center height of each class's train_core boxes with a LiDAR point
+  # (perceptnet/data/splits/nuscenes_dev_provenance.json; within 0.7 m of OpenPCDet's anchors)
+  anchor_sizes: [[4.64, 1.96, 1.74], [6.99, 2.53, 2.87], [6.52, 2.85, 3.18], [11.19, 2.95, 3.48], [12.42, 2.93, 3.87],
+                 [0.49, 2.51, 0.99], [2.10, 0.77, 1.47], [1.70, 0.61, 1.31], [0.73, 0.67, 1.77], [0.41, 0.40, 1.08]]
+  anchor_z: [0.92, 1.55, 1.64, 1.93, 2.08, 0.61, 0.87, 0.81, 1.05, 0.57]
+  anchor_rotations: [0.0, 1.5707963]
+  dir_offset: 0.78539
+  num_dir_bins: 2
+  backbone_layer_nums: [3, 5, 5]
+  bev_pad_multiple: 8
+  pfn_center_z: true
+  pfn_mask_after_relu: false
+  norm_eps: 0.001
+  norm_momentum: 0.01
+  pfn_batch_norm: batch
+  velocity: true                       # (vx, vy) as the 8th and 9th box numbers
+
+assigner:
+  iou_mode: nearest
+  # OpenPCDet's nuScenes PointPillars (matched / unmatched thresholds per class)
+  pos_iou: 0.6
+  neg_iou: 0.45
+  class_pos_iou: [0.6, 0.55, 0.5, 0.55, 0.5, 0.55, 0.5, 0.5, 0.6, 0.6]
+  class_neg_iou: [0.45, 0.4, 0.35, 0.4, 0.35, 0.4, 0.3, 0.35, 0.4, 0.4]
+
+loss:                                  # mmdetection3d's single-head PointPillars (the parity reference)
+  cls_weight: 1.0
+  box_weight: 1.0
+  dir_weight: 0.2
+  sin_difference: true
+  normalize: frame
+  code_weights: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.2]
+
+augmentation:                          # OpenPCDet's nuScenes augmentations, without GT sampling (ADR-013)
+  flip_prob: 0.5                       # mirror across x (left-right)
+  flip_y_prob: 0.5                     # and across y (front-back): the data covers the full circle
+  rot_range: [-0.3925, 0.3925]
+  scale_range: [0.95, 1.05]
+  point_dropout_prob: 0.0
+  point_dropout_max: 0.0
+  shuffle_points: true
+  gt_sampling:
+    enabled: false
+
+postprocess:
+  score_threshold: 0.05
+  nms_pre: 1000
+  nms_iou: 0.2                         # rotated BEV IoU, per class
+  max_detections: 500                  # the nuScenes benchmark's limit per keyframe
+  rotated_nms: true
+  class_agnostic_nms: false
+
+train:
+  epochs: 24                           # the reference's "2x" schedule
+  batch_size: 4
+  optimizer: adamw
+  lr: 0.001                            # OpenPCDet's nuScenes one-cycle peak
+  weight_decay: 0.01
+  pct_start: 0.4
+  div_factor: 10
+  grad_clip: 10.0
+  amp: false
+  augment: true
+  num_workers: 6
+  checkpoint_dir: checkpoints/pointpillars_nuscenes
+  eval_every: 8
+  val_frames: 0
+  log_every: 200
+  mlflow_experiment: perceptnet-lidar-nuscenes
+
+eval:
+  metric: nuscenes
