@@ -77,6 +77,18 @@ def check_val_sequences(seqs, val_seqs, final: bool, reason: Optional[str], what
                        {"val_sequences": n, **(record or {})})
 
 
+def check_val_scenes(scenes, final: bool, reason: Optional[str], what: str, repo: Path,
+                     record: Optional[dict] = None) -> None:
+    """The nuScenes counterpart (ADR-013): the official val split's scenes are scored once per final
+    model; models are chosen on ``nuscenes_dev``, held-out train scenes."""
+    from perceptnet.data.nuscenes_infos import read_scene_split
+
+    n = len(set(scenes) & set(read_scene_split("nuscenes_val")))
+    if n:
+        _require_final(n, "nuScenes val scenes", "--split nuscenes_dev", final, reason, what, repo,
+                       {"val_scenes": n, **(record or {})})
+
+
 def _require_final(n: int, unit: str, instead: str, final: bool, reason: Optional[str], what: str, repo: Path,
                    record: dict) -> None:
     if not (final and reason):

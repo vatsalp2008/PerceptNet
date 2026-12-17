@@ -391,3 +391,35 @@ def test_scene_overlap_check():
     assert mod.check_scene_overlap("tr", "dev", {"a", "b", "c"}, {"c"}) is False
     with pytest.raises(ValueError, match="share 1 scenes"):
         mod.check_scene_overlap("tr", "va", {"a", "b"}, {"b", "c"})
+
+
+def test_evaluate_nuscenes_native_guards_val_and_writes_a_submission(nusc, tmp_path, monkeypatch):
+    """evaluate_nuscenes_native.py: an official val scene needs --final --reason (logged); the run
+    writes the metrics and a global-frame devkit submission of every keyframe."""
+    import importlib.util
+
+    write_clouds(nusc)
+    recs = [dict(r, scene="scene-0003") for r in records(nusc)]        # scene-0003 is an official val scene
+    (nusc / "perceptnet").mkdir(exist_ok=True)
+    with open(nusc / "perceptnet" / "infos.pkl", "wb") as f:
+        pickle.dump(recs, f)
+    (tmp_path / "va.txt").write_text("scene-0003\n")
+    spec = importlib.util.spec_from_file_location("evaluate_nuscenes_native",
+                                                  REPO / "scripts/evaluate_nuscenes_native.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "LEDGER_ROOT", tmp_path)
+    argv = ["--data-root", str(nusc), "--split", str(tmp_path / "va.txt"), "--device", "cpu", "--workers", "0",
+            "--version", "v1.0-test", "--out", str(tmp_path / "res.json"), "--submission-dir", str(tmp_path / "sub"),
+            "--set", "dataset.infos=[perceptnet/infos.pkl]", "model.pc_range=[-25.6,-25.6,-3.0,25.6,25.6,5.0]",
+            "model.max_pillars=2000"]
+    with pytest.raises(SystemExit, match="final"):
+        mod.main(argv)
+    mod.main(argv + ["--final", "--reason", "test"])
+    (entry,) = (tmp_path / "outputs" / "val_ledger").glob("*_evaluate_nuscenes_native.json")
+    assert json.loads(entry.read_text())["val_scenes"] == 1
+    res = json.loads((tmp_path / "res.json").read_text())
+    assert res["keyframes"] == 2 and "NDS" in res["summary"]
+    sub = json.loads((tmp_path / "sub" / "submission.json").read_text())
+    assert set(sub["results"]) == {"k0", "k1"} and sub["meta"]["use_lidar"] is True
+    assert "summary" in json.loads((tmp_path / "sub" / "ours.json").read_text())

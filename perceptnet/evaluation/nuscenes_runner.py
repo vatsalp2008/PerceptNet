@@ -10,12 +10,14 @@ mention them), the per-condition result ADR-013 asks for.
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
+from perceptnet.data.nuscenes_dataset import quaternion_to_matrix
 from perceptnet.evaluation.nuscenes_metrics import default_attribute, nuscenes_eval
 from perceptnet.evaluation.runner import _as_is, _FramesWithAnnotations
 
@@ -73,6 +75,38 @@ def evaluate_native(predict_fn: Callable[[dict], dict], dataset, classes: Sequen
                                            "AP": {c: v["mAP"] for c, v in sub["classes"].items()}}
     timing = {"mean_ms": 1000 * float(np.mean(times)) if times else 0.0, "frames": len(times)}
     return results, timing
+
+
+def yaw_quaternion(yaw: float):
+    return [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
+
+
+def quat_mul(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return [w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2]
+
+
+def to_submission(token: str, det: dict, ego: dict) -> list:
+    """One keyframe's detections (vehicle frame, as :func:`detections_to_native_anno` gives them) in
+    the devkit's global-frame submission format; ``ego`` is the lidar sample's ego pose record."""
+    R = quaternion_to_matrix(ego["rotation"])
+    t = np.asarray(ego["translation"], dtype=float)
+    out = []
+    for b, n, s, v, a in zip(det["boxes_lidar"], det["name"], det["score"], det["velocity"], det["attribute"]):
+        center = R @ b[:3] + t
+        vg = R[:2, :2] @ np.asarray(v, dtype=float)
+        out.append({"sample_token": token, "translation": center.tolist(), "size": [float(b[4]), float(b[3]),
+                    float(b[5])], "rotation": quat_mul(list(ego["rotation"]), yaw_quaternion(float(b[6]))),
+                    "velocity": vg.tolist(), "detection_name": str(n), "detection_score": float(s),
+                    "attribute_name": str(a)})
+    return out
+
+
+def submission_meta() -> dict:
+    """The submission's ``meta``: a LiDAR-only model."""
+    return {"use_camera": False, "use_lidar": True, "use_radar": False, "use_map": False, "use_external": False}
 
 
 def format_native_results(results: dict) -> str:

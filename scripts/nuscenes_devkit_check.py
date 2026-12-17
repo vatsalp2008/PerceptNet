@@ -27,10 +27,10 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from perceptnet.data.nuscenes_dataset import quaternion_to_matrix  # noqa: E402
 from perceptnet.data.nuscenes_infos import DETECTION_CLASSES  # noqa: E402
 from perceptnet.data.nuscenes_native import NuScenesNativeDataset  # noqa: E402
 from perceptnet.evaluation.nuscenes_metrics import default_attribute, nuscenes_eval  # noqa: E402
+from perceptnet.evaluation.nuscenes_runner import submission_meta, to_submission  # noqa: E402,F401
 
 def synthetic_detections(gt: dict, rng: np.random.Generator) -> dict:
     """Detections built from one keyframe's ground truth (see the module docstring)."""
@@ -65,32 +65,6 @@ def synthetic_detections(gt: dict, rng: np.random.Generator) -> dict:
             "attribute": np.array([default_attribute(n, v) for n, v in zip(names, vel)], dtype=object)}
 
 
-def yaw_quaternion(yaw: float):
-    return [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
-
-
-def quat_mul(a, b):
-    w1, x1, y1, z1 = a
-    w2, x2, y2, z2 = b
-    return [w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2]
-
-
-def to_submission(token: str, det: dict, ego: dict) -> list:
-    """One keyframe's detections in the devkit's global-frame submission format."""
-    R = quaternion_to_matrix(ego["rotation"])
-    t = np.asarray(ego["translation"], dtype=float)
-    out = []
-    for b, n, s, v, a in zip(det["boxes_lidar"], det["name"], det["score"], det["velocity"], det["attribute"]):
-        center = R @ b[:3] + t
-        vg = R[:2, :2] @ np.asarray(v, dtype=float)
-        out.append({"sample_token": token, "translation": center.tolist(), "size": [float(b[4]), float(b[3]),
-                    float(b[5])], "rotation": quat_mul(list(ego["rotation"]), yaw_quaternion(float(b[6]))),
-                    "velocity": vg.tolist(), "detection_name": str(n), "detection_score": float(s),
-                    "attribute_name": str(a)})
-    return out
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", required=True)
@@ -117,9 +91,7 @@ def main(argv=None):
         token = g["frame_id"]
         ego = tables.ego_pose[tables.lidar_key[token]["ego_pose_token"]]
         results[token] = to_submission(token, d, ego)
-    (out / "submission.json").write_text(json.dumps({"meta": {"use_camera": False, "use_lidar": True,
-                                                              "use_radar": False, "use_map": False,
-                                                              "use_external": False}, "results": results}))
+    (out / "submission.json").write_text(json.dumps({"meta": submission_meta(), "results": results}))
     print(f"wrote {out / 'ours.json'} and {out / 'submission.json'}; now run scripts/nuscenes_devkit_eval.py")
 
 
