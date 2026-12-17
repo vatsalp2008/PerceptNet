@@ -47,6 +47,8 @@
 #       run A8-pp-paint-core-s<seed>
 #   f8  A8's final model: f3 with box painting, train cross-fitted, val by v1.2.0's camera;
 #       run F2-pp-paint-train-s<seed>
+#   a10 A10: p3 with box painting, the pedestrian channel only and 50% paint dropout (fresh seeds 2 and 3);
+#       run A10-pp-paintped-core-s<seed>
 #   a9  A9: h1p3 with the IoU score target (the head's score predicts the box's overlap with the object);
 #       run A9-fh-iou-core-s<seed>; scored on dev by head_dev_eval.sbatch
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
@@ -54,7 +56,7 @@
 # the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, cam_f, paint, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, a8, a9, f3, f8, fh or fx}; shift
+ARM=${1:?arm: prep, rings, cam_f, paint, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, a8, a9, a10, f3, f8, fh or fx}; shift
 
 if [ "$ARM" = cam_f ]; then
   WHICH=${1:?cam_f needs core or train}; shift
@@ -164,6 +166,9 @@ BEAMS=(augmentation.beam_sim.prob=0.25)
 # box painting (A8): + adds the section to v1.0.0's recipe, which predates it
 paint() { echo "+painting.enabled=true +painting.train_cache=detections_2d/$1.npz +painting.eval_cache=detections_2d/$2.npz
                 +painting.min_score=0.1 +painting.dropout=0.2 model.num_point_features=7"; }
+# A10: the pedestrian channel only, half the training frames unpainted
+paint_ped() { echo "+painting.enabled=true +painting.train_cache=detections_2d/$1.npz +painting.eval_cache=detections_2d/$2.npz
+                    +painting.min_score=0.1 +painting.dropout=0.5 +painting.channels=Pedestrian model.num_point_features=5"; }
 CONFIG=configs/archive/kitti_pointpillars_v1.yaml   # the arms' overrides apply to v1.0.0's recipe
 case $ARM in
   p0) SPLIT=core; SETS=("${CORE[@]}" "${P0[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core.pkl) ;;
@@ -176,6 +181,8 @@ case $ARM in
       [ "$ARM" = c1s ] && SETS+=(train.epochs=20) ;;
   a8) SPLIT=core; SETS=("${CORE[@]}" "${BUNDLE[@]}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl
                          $(paint train_core_xfit dev_core)) ;;
+  a10) SPLIT=core; SETS=("${CORE[@]}" "${BUNDLE[@]}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl
+                          $(paint_ped train_core_xfit dev_core)) ;;
   f3) SPLIT=train; SETS=(dataset.train_split=train dataset.val_split=dev "${BUNDLE[@]}" "${PDSAFE[@]}"
                          augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
   # in-training validation on dev, which it trains on (progress only), painted cross-fitted like the rest of train
@@ -189,7 +196,7 @@ case $ARM in
 esac
 PHASE=B1; MODEL=pp; RECIPE=$ARM
 case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; f3) PHASE=F1 ;;
-             a8) PHASE=A8; RECIPE=paint ;; f8) PHASE=F2; RECIPE=paint ;; esac   # b2 kept the B1 prefix of its first submission
+             a8) PHASE=A8; RECIPE=paint ;; a10) PHASE=A10; RECIPE=paintped ;; f8) PHASE=F2; RECIPE=paint ;; esac   # b2 kept the B1 prefix of its first submission
 RUN=$PHASE-$MODEL-$RECIPE-$SPLIT-s$SEED
 export RUN EXTRA="--seed $SEED --config $CONFIG --set ${SETS[*]}"
 echo "$RUN: $EXTRA"

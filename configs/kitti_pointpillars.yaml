@@ -84,6 +84,8 @@ painting:
   eval_cache: null            # the scored split's (evaluate.py --paint-cache overrides it)
   min_score: 0.1              # boxes below this paint nothing
   dropout: 0.2                # share of training frames with all paint zero (ADR-006's camera dropout)
+  channels: null              # classes that get a paint column (null: every class, A8; A10: [Pedestrian]);
+                              # model.num_point_features = 4 + their number
 
 postprocess:
   score_threshold: 0.1

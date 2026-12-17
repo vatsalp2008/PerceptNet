@@ -155,7 +155,8 @@ def build_datasets(args, cfg_dict, pp_cfg):
     val_painter = build_painter(cfg_dict, root, "eval")
     if paint is not None:
         print(f"box painting: train {paint.get('train_cache')}, validation {paint.get('eval_cache')}, "
-              f"boxes from {paint.get('min_score', 0.1)}, paint dropout {paint.get('dropout', 0.0)}")
+              f"boxes from {paint.get('min_score', 0.1)}, paint dropout {paint.get('dropout', 0.0)}, "
+              f"channels {list(train_painter.channel_names)}")
     train_set = KITTIDataset(root, "training", classes=classes, augment=augment, frame_ids=train_ids,
                              fov_only=fov, pc_range=pp_cfg.pc_range, load_image=False,
                              gt_sampler=sampler, augment_cfg=aug_cfg, seed=args.seed, road_planes=road_planes,

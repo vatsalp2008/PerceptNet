@@ -155,23 +155,31 @@ class Painter:
         classes: the detector's classes, in order; they must be the cache's.
         min_score: boxes below this are ignored (A8: 0.1).
         calib_dir: KITTI ``calib`` directory, for pasted objects' source frames.
+        channels: the classes that get a paint column, in the detector's order (None: every class,
+            A8; A10: Pedestrian only).
     """
 
-    def __init__(self, cache: DetectionCache, classes: Sequence[str], min_score: float = 0.1, calib_dir=None):
+    def __init__(self, cache: DetectionCache, classes: Sequence[str], min_score: float = 0.1, calib_dir=None,
+                 channels: Optional[Sequence[str]] = None):
         if tuple(cache.meta.get("classes", ())) != tuple(classes):
             raise ValueError(f"the detection cache has classes {cache.meta.get('classes')}, the model {list(classes)}")
         self.cache, self.classes, self.min_score = cache, tuple(classes), float(min_score)
+        self.channel_names = channel_names(classes, channels)
+        self._keep = [self.classes.index(c) for c in self.channel_names]
         self.calib_dir = Path(calib_dir) if calib_dir is not None else None
         self._calibs: Dict[str, object] = {}
 
     @property
     def channels(self) -> int:
-        return len(self.classes)
+        return len(self.channel_names)
 
     def paint(self, frame_id, points: np.ndarray, calib, image_shape=None) -> np.ndarray:
-        """``(N, C)`` paint of ``points`` (that frame's LiDAR frame) from the frame's detections."""
+        """``(N, C)`` paint of ``points`` (that frame's LiDAR frame) from the frame's detections, one
+        column per paint channel."""
         boxes, scores, labels, hw = self.cache.get(frame_id)
-        return paint_cloud(points, calib, image_shape or hw, boxes, scores, labels, self.channels, self.min_score)
+        full = paint_cloud(points, calib, image_shape or hw, boxes, scores, labels, len(self.classes),
+                           self.min_score)
+        return full if len(self._keep) == len(self.classes) else np.ascontiguousarray(full[:, self._keep])
 
     def _calib(self, frame_id):
         if frame_id not in self._calibs:
@@ -203,12 +211,27 @@ def painting_config(cfg_dict: dict) -> Optional[dict]:
     return p if p.get("enabled") else None
 
 
+def channel_names(classes: Sequence[str], channels: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
+    """The classes that get a paint column, in the detector's class order: ``channels`` (a subset of
+    ``classes``) or every class when None."""
+    classes = tuple(classes)
+    if channels is None:
+        return classes
+    if isinstance(channels, str):                     # one class, e.g. --set +painting.channels=Pedestrian
+        channels = [channels]
+    unknown = [c for c in channels if c not in classes]
+    if unknown or not channels:
+        raise ValueError(f"painting.channels must be a non-empty subset of {list(classes)}, got {list(channels)}")
+    return tuple(c for c in classes if c in set(channels))
+
+
 def check_point_features(cfg_dict: dict) -> int:
     """Paint channels of a config (0 without painting); raises if ``model.num_point_features`` does
     not leave room for them."""
-    if painting_config(cfg_dict) is None:
+    p = painting_config(cfg_dict)
+    if p is None:
         return 0
-    channels = len(cfg_dict["dataset"]["classes"])
+    channels = len(channel_names(cfg_dict["dataset"]["classes"], p.get("channels")))
     nf = int(cfg_dict["model"].get("num_point_features", 4))
     if nf != 4 + channels:
         raise ValueError(f"painting adds {channels} channels to x, y, z, intensity: model.num_point_features must be "
@@ -236,4 +259,4 @@ def build_painter(cfg_dict: dict, root, which: str, cache=None) -> Optional[Pain
     if not path.is_file():
         raise FileNotFoundError(f"2D detection cache {path} missing: run scripts/cache_detections_2d.py")
     return Painter(DetectionCache.load(path), cfg_dict["dataset"]["classes"], min_score=p.get("min_score", 0.1),
-                   calib_dir=Path(root) / "training" / "calib")
+                   calib_dir=Path(root) / "training" / "calib", channels=p.get("channels"))

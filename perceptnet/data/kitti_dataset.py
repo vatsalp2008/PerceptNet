@@ -152,6 +152,8 @@ class KITTIDataset(_TorchDataset):
             one column per class after intensity, the camera's score at its pixel; pasted objects
             get their source frame's.
         paint_off: paint columns of zeros, as when the camera is off (needs no painter).
+        paint_channels: with ``paint_off``, how many zero columns (default one per class; a painted
+            config's count is ``perceptnet.data.painting.check_point_features``). A painter sets its own.
         paint_dropout: share of training frames whose paint is all set to zero (ADR-006), drawn
             from the sample's own stream.
     """
@@ -175,6 +177,7 @@ class KITTIDataset(_TorchDataset):
         painter=None,
         paint_off: bool = False,
         paint_dropout: float = 0.0,
+        paint_channels: Optional[int] = None,
     ):
         if not _HAS_TORCH:
             raise ImportError("KITTIDataset requires torch; install requirements.txt")
@@ -206,7 +209,12 @@ class KITTIDataset(_TorchDataset):
             raise ValueError("beam simulation needs a GT sampler with rings (GTSampler(rings=True))")
         self.painter = painter
         self.paint_off = bool(paint_off)
-        self.paint_channels = len(self.classes) if (painter is not None or self.paint_off) else 0
+        if painter is not None:
+            self.paint_channels = painter.channels
+        elif self.paint_off:
+            self.paint_channels = int(paint_channels) if paint_channels else len(self.classes)
+        else:
+            self.paint_channels = 0
         self.paint_dropout = float(paint_dropout) if augment else 0.0
         if self.paint_channels and self.beam_sim is not None:
             raise ValueError("box painting and beam simulation cannot be combined (both add point columns)")

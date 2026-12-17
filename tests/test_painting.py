@@ -121,6 +121,43 @@ def test_painted_scan_has_one_column_per_class(cache_path):
                      beam_sim={"prob": 0.5}, gt_sampler=type("S", (), {"rings": True})())
 
 
+def test_pedestrian_only_paint_keeps_that_column(cache_path, tmp_path):
+    """A10: painting.channels picks the classes that get a column; the others are not painted."""
+    c = DetectionCache.load(cache_path)
+    full = Painter(c, CLASSES, calib_dir=FIXTURE / "training" / "calib")
+    ped = Painter(c, CLASSES, calib_dir=FIXTURE / "training" / "calib", channels=["Pedestrian"])
+    assert ped.channels == 1 and ped.channel_names == ("Pedestrian",)
+    s_full = KITTIDataset(FIXTURE, load_image=False, painter=full)[0]
+    s_ped = KITTIDataset(FIXTURE, load_image=False, painter=ped)[0]
+    assert s_ped["paint_channels"] == 1 and s_ped["points"].shape[1] == 5
+    np.testing.assert_array_equal(s_ped["points"][:, 4].numpy(), s_full["points"][:, 5].numpy())
+    assert s_ped["points"][:, 4].abs().sum() > 0
+    off = KITTIDataset(FIXTURE, load_image=False, paint_off=True, paint_channels=1)[0]
+    assert off["points"].shape[1] == 5 and off["points"][:, 4].abs().sum() == 0
+    assert camera_dropout(s_ped)["points"][:, 4].abs().sum() == 0
+    # pasted objects get the same single column
+    ds = KITTIDataset(FIXTURE, load_image=False, fov_only=False)
+    build_gt_database(ds, tmp_path / "db", tmp_path / "dbinfos.pkl", log_every=0)
+    sampler = GTSampler(tmp_path / "dbinfos.pkl", CLASSES, {"Car": 5, "Pedestrian": 3, "Cyclist": 3}, seed=0,
+                        skip_difficulty=())
+    info = sampler.pools["Pedestrian"][0]
+    rel = np.fromfile(sampler.db_dir / info["path"], dtype=np.float32).reshape(-1, 4)
+    np.testing.assert_allclose(ped.paint_object(info, rel), full.paint_object(info, rel)[:, [1]])
+    pts, _, _ = sampler(s_ped["points"].numpy(), s_ped["boxes_3d"].numpy(), s_ped["labels"].numpy(),
+                        paint=ped.paint_object, rng=np.random.default_rng(0))
+    assert pts.shape[1] == 5
+    # config: the column count follows the channels; a bare class name is a one-class list
+    cfg = {"dataset": {"classes": list(CLASSES)}, "model": {"num_point_features": 7},
+           "painting": {"enabled": True, "train_cache": str(cache_path), "channels": "Pedestrian"}}
+    with pytest.raises(ValueError, match="num_point_features must be 5"):
+        check_point_features(cfg)
+    cfg["model"]["num_point_features"] = 5
+    assert check_point_features(cfg) == 1 and build_painter(cfg, FIXTURE, "train").channel_names == ("Pedestrian",)
+    for bad in (["Truck"], []):
+        with pytest.raises(ValueError, match="painting.channels"):
+            Painter(c, CLASSES, channels=bad)
+
+
 def test_pasted_objects_carry_the_paint_of_their_source_frame(cache_path, tmp_path):
     ds = KITTIDataset(FIXTURE, load_image=False, fov_only=False)
     build_gt_database(ds, tmp_path / "db", tmp_path / "dbinfos.pkl", log_every=0)
@@ -194,9 +231,12 @@ def test_cache_script_refuses_a_camera_that_trained_on_the_frames(tmp_path):
     assert [c["trained_on"] for c in cams] == [str(f0), str(f1)]
 
 
-def test_one_training_step_and_an_evaluation_on_painted_points(cache_path, tmp_path, capsys):
+@pytest.mark.parametrize("channels", [None, "Pedestrian"])       # A8's three columns, A10's one
+def test_one_training_step_and_an_evaluation_on_painted_points(cache_path, tmp_path, capsys, channels):
     sets = ["painting.enabled=true", f"painting.train_cache={cache_path}", f"painting.eval_cache={cache_path}",
-            "model.num_point_features=7"]
+            f"model.num_point_features={7 if channels is None else 5}"]
+    if channels is not None:
+        sets.append(f"painting.channels={channels}")
     _script("train_lidar").main(["--smoke", "--device", "cpu", "--set", *sets])
     assert "[smoke] OK" in capsys.readouterr().out
     out = tmp_path / "eval.json"

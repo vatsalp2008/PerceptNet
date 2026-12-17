@@ -132,14 +132,15 @@ def main(argv=None):
     model = build_perceptnet(lcfg, fcfg if needs_fusion else None, args.lidar_checkpoint, args.fusion_checkpoint,
                              use_camera=needs_camera, camera_weights=args.camera_weights, device=device,
                              lidar_overrides=overrides)
-    painted = check_point_features(lcfg) > 0
+    paint_channels = check_point_features(lcfg)
+    painted = paint_channels > 0
     painter = build_painter(lcfg, root, "eval", args.paint_cache) if painted and not args.no_paint else None
     if painted:
         print("box painting: " + ("off (camera off)" if args.no_paint else
                                   f"{len(painter.cache)} frames cached ({painter.cache.meta.get('split')})"))
     dataset = KITTIDataset(root, "training", classes=classes, frame_ids=ids,
                            fov_only=lcfg["dataset"].get("fov_only", True), load_image=needs_camera,
-                           painter=painter, paint_off=painted and args.no_paint)
+                           painter=painter, paint_off=painted and args.no_paint, paint_channels=paint_channels or None)
     interpolation = args.interpolation or ("exact" if len(dataset) < 100 else "official")
     print(f"evaluating {modalities} on {len(dataset)} frames ({interpolation} interpolation)")
 
