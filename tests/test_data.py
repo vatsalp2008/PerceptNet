@@ -157,3 +157,32 @@ def test_scale_scene():
     p, b = scale_scene(pts, boxes, 2.0)
     assert np.allclose(p[:, :3], 2.0) and np.allclose(p[:, 3], 1.0)   # intensity kept
     assert np.allclose(b[:, :6], 2.0) and np.allclose(b[:, 6], 1.0)   # heading kept
+
+
+def test_velocity_moves_with_the_boxes_under_every_augmentation():
+    """nuScenes boxes carry (vx, vy) in columns 7-8: after any transform, where the box will be in
+    dt seconds (center + v * dt) is still where that point of the scene went."""
+    from perceptnet.data.augmentation import flip_along_x, flip_along_y, rotate_about_z, scale_scene
+
+    boxes = np.array([[10.0, -3.0, -1.0, 4.0, 1.8, 1.6, 0.3, 5.0, -2.0],
+                      [-20.0, 7.0, -0.5, 0.7, 0.6, 1.7, -2.0, 0.0, 1.2]])
+    dt = 0.5
+    future = np.c_[boxes[:, :2] + dt * boxes[:, 7:9], boxes[:, 2]]
+    for fn in (flip_along_x, flip_along_y, lambda p, b: rotate_about_z(p, b, 0.7),
+               lambda p, b: scale_scene(p, b, 1.04)):
+        moved, out = fn(future, boxes)
+        np.testing.assert_allclose(out[:, :2] + dt * out[:, 7:9], moved[:, :2], atol=1e-9)
+        # the heading still points the way the box's front corner went
+        front = np.c_[boxes[:, 0] + np.cos(boxes[:, 6]), boxes[:, 1] + np.sin(boxes[:, 6]), boxes[:, 2]]
+        f2, _ = fn(front, boxes)
+        d = f2[:, :2] - out[:, :2]
+        np.testing.assert_allclose(np.arctan2(d[:, 1], d[:, 0]),
+                                   np.arctan2(np.sin(out[:, 6]), np.cos(out[:, 6])), atol=1e-9)
+    # seven-column boxes are unchanged by the new code, and flip_y off draws no random numbers
+    from perceptnet.data.augmentation import AugmentationPipeline
+
+    pts = np.random.default_rng(0).normal(size=(50, 4))
+    a = AugmentationPipeline(seed=0)(pts, boxes[:, :7], rng=np.random.default_rng(3))
+    b = AugmentationPipeline(seed=0, flip_y_prob=0.0)(pts, boxes[:, :7], rng=np.random.default_rng(3))
+    np.testing.assert_array_equal(a[0], b[0]) and np.testing.assert_array_equal(a[1], b[1])
+    assert a[1].shape == (2, 7)

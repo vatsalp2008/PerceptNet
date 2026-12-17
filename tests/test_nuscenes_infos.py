@@ -173,3 +173,62 @@ def test_official_splits_are_disjoint_and_complete():
 
     train, val = read_scene_split("nuscenes_train"), read_scene_split("nuscenes_val")
     assert len(train) == 700 and len(val) == 150 and not set(train) & set(val)
+
+
+def write_clouds(root):
+    """Each LiDAR file sees one world point (a pole at the roadside) and one point on the car's own
+    body, 0.3 m from the sensor."""
+    world = np.array([120.0, 210.0, 1.0, 1.0])
+    for k in POSES:
+        T_global_lidar = make_transform(POSES[k][1], POSES[k][0]) @ make_transform(LIDAR_Q, LIDAR_T)
+        p = (np.linalg.inv(T_global_lidar) @ world)[:3]
+        cloud = np.array([[*p, 255.0, 0.0], [0.3, 0.2, 0.0, 51.0, 0.0]], dtype=np.float32)
+        folder = root / ("samples" if k.startswith("k") else "sweeps") / "LIDAR_TOP"
+        folder.mkdir(parents=True, exist_ok=True)
+        cloud.tofile(folder / f"{k}.pcd.bin")
+    return (np.linalg.inv(make_transform(POSES["k0"][1], POSES["k0"][0])) @ world)[:3]
+
+
+def test_native_samples_points_labels_and_velocity(nusc):
+    from perceptnet.data.nuscenes_native import NuScenesNativeDataset
+
+    pole = write_clouds(nusc)
+    ds = NuScenesNativeDataset(nusc, records(nusc))
+    s = ds[0]
+    pts = s["points"].numpy()
+    assert pts.shape == (2 + 3, 5)                       # keyframe: pole + body; sweeps: the pole only
+    np.testing.assert_allclose(pts[[0, 2, 3, 4], :3], np.tile(pole, (4, 1)), atol=1e-3)
+    np.testing.assert_allclose(pts[:, 4], [0, 0, 0.05, 0.10, 0.15], atol=1e-6)
+    np.testing.assert_allclose(pts[:, 3], [1.0, 0.2, 1.0, 1.0, 1.0], atol=1e-6)
+    assert ds.classes == DETECTION_CLASSES
+    assert [ds.classes[i] for i in s["labels"]] == ["car", "pedestrian"]
+    assert s["velocity_valid"].tolist() == [True, False] and s["velocity"][1].abs().sum() == 0
+    assert s["boxes_3d"].shape == (2, 7) and s["calib"] is None
+    # k1: the cone has no LiDAR point, so it is not a training target, but the metric keeps it
+    assert [ds.classes[i] for i in ds[1]["labels"]] == ["car"]
+    assert list(ds.get_annotation(1)["name"]) == ["car", "traffic_cone"]
+    assert len(NuScenesNativeDataset(nusc, records(nusc), max_sweeps=2)[0]["points"]) == 3
+    assert len(NuScenesNativeDataset(nusc, records(nusc), scenes=["scene-x"])) == 0
+
+
+def test_native_augmentation_is_seeded_and_keeps_velocity_with_the_box(nusc):
+    from perceptnet.data.nuscenes_native import NuScenesNativeDataset
+
+    write_clouds(nusc)
+    cfg = {"flip_prob": 0.5, "flip_y_prob": 0.5, "rot_range": (-0.8, 0.8), "scale_range": (0.95, 1.05)}
+    ds = NuScenesNativeDataset(nusc, records(nusc), augment=True, augment_cfg=cfg, seed=4)
+    a, b = ds[(2, 0)], ds[(2, 0)]
+    assert torch_equal(a["points"], b["points"]) and torch_equal(a["velocity"], b["velocity"])
+    plain = NuScenesNativeDataset(nusc, records(nusc))[0]
+    assert np.linalg.norm(a["velocity"][0].numpy()) == pytest.approx(np.linalg.norm(plain["velocity"][0].numpy())
+                                                                       * np.linalg.norm(a["boxes_3d"][0, 3:6].numpy())
+                                                                       / np.linalg.norm(plain["boxes_3d"][0, 3:6].numpy()),
+                                                                       rel=1e-5)   # speed scales with the scene
+    near = NuScenesNativeDataset(nusc, records(nusc), pc_range=[-5, -5, -3, 5, 5, 5])[0]
+    assert len(near["labels"]) == 0 and len(near["velocity"]) == 0 and len(near["velocity_valid"]) == 0
+
+
+def torch_equal(a, b):
+    import torch
+
+    return bool(torch.equal(a, b))
