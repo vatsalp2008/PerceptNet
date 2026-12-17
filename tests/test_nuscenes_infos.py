@@ -1,0 +1,175 @@
+"""Native nuScenes records (ADR-013 step 1): frames, sweeps, boxes, velocities, classes (synthetic tables)."""
+
+import importlib.util
+import json
+import math
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from perceptnet.data.nuscenes_dataset import make_transform, quaternion_to_matrix
+from perceptnet.data.nuscenes_infos import (CATEGORY_TO_DETECTION, DETECTION_CLASSES, NuScenesTables, build_records,
+                                            summarize)
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def yaw_quat(yaw):
+    return [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
+
+
+def quat_mul(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return [w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2, w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2, w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2]
+
+
+LIDAR_T, LIDAR_Q = [0.94, 0.0, 1.84], yaw_quat(-math.pi / 2)        # sensor x to the right, as on the car
+# ego poses (global): two keyframes 0.5 s apart, with three 20 Hz sweeps before the first
+POSES = {"k0": ([100.0, 200.0, 0.0], yaw_quat(math.radians(30)), 1_000_000),
+         "k1": ([104.0, 202.0, 0.0], yaw_quat(math.radians(32)), 1_500_000),
+         "s1": ([99.0, 199.5, 0.0], yaw_quat(math.radians(29)), 950_000),
+         "s2": ([98.0, 199.0, 0.0], yaw_quat(math.radians(28)), 900_000),
+         "s3": ([97.0, 198.5, 0.0], yaw_quat(math.radians(27)), 850_000)}
+
+
+def to_global(p_vehicle, pose):
+    t, q, _ = POSES[pose]
+    return quaternion_to_matrix(q) @ np.asarray(p_vehicle, dtype=np.float64) + np.asarray(t)
+
+
+@pytest.fixture()
+def nusc(tmp_path):
+    v = tmp_path / "v1.0-test"
+    v.mkdir()
+    tables = {
+        "sensor": [{"token": "s_lidar", "channel": "LIDAR_TOP", "modality": "lidar"}],
+        "calibrated_sensor": [{"token": "cs", "sensor_token": "s_lidar", "translation": LIDAR_T,
+                               "rotation": LIDAR_Q, "camera_intrinsic": []}],
+        "ego_pose": [{"token": f"ep_{k}", "timestamp": ts, "translation": t, "rotation": q}
+                     for k, (t, q, ts) in POSES.items()],
+        "log": [{"token": "log0", "location": "singapore-onenorth"}],
+        "scene": [{"token": "sc", "name": "scene-0001", "log_token": "log0", "description": "Night, rain, turn",
+                   "first_sample_token": "k0", "last_sample_token": "k1"}],
+        "sample": [{"token": "k0", "timestamp": 1_000_000, "prev": "", "next": "k1", "scene_token": "sc"},
+                   {"token": "k1", "timestamp": 1_500_000, "prev": "k0", "next": "", "scene_token": "sc"}],
+        "category": [{"token": "c_car", "name": "vehicle.car"}, {"token": "c_ped", "name": "human.pedestrian.adult"},
+                     {"token": "c_dog", "name": "animal"}, {"token": "c_cone", "name": "movable_object.trafficcone"}],
+        "attribute": [{"token": "a_moving", "name": "vehicle.moving"}],
+        "instance": [{"token": "i_car", "category_token": "c_car"}, {"token": "i_ped", "category_token": "c_ped"},
+                     {"token": "i_dog", "category_token": "c_dog"}, {"token": "i_cone", "category_token": "c_cone"}],
+    }
+    order = ["s3", "s2", "s1", "k0", "k1"]           # the LiDAR's sample_data chain, oldest first
+    tables["sample_data"] = [
+        {"token": f"sd_{k}", "sample_token": k if k.startswith("k") else "k0", "ego_pose_token": f"ep_{k}",
+         "calibrated_sensor_token": "cs", "timestamp": POSES[k][2], "is_key_frame": k.startswith("k"),
+         "filename": f"{'samples' if k.startswith('k') else 'sweeps'}/LIDAR_TOP/{k}.pcd.bin",
+         "prev": f"sd_{order[i - 1]}" if i else "", "next": f"sd_{order[i + 1]}" if i + 1 < len(order) else ""}
+        for i, k in enumerate(order)]
+    # the car drives at 8 m/s along the global x axis; the pedestrian appears only in k0
+    car0 = [112.0, 201.0, 0.9]
+    car1 = [116.0, 201.0, 0.9]
+    tables["sample_annotation"] = [
+        {"token": "a_car0", "sample_token": "k0", "instance_token": "i_car", "visibility_token": "4",
+         "attribute_tokens": ["a_moving"], "translation": car0, "size": [1.9, 4.6, 1.7], "rotation": yaw_quat(0.0),
+         "num_lidar_pts": 120, "num_radar_pts": 3, "prev": "", "next": "a_car1"},
+        {"token": "a_car1", "sample_token": "k1", "instance_token": "i_car", "visibility_token": "4",
+         "attribute_tokens": ["a_moving"], "translation": car1, "size": [1.9, 4.6, 1.7], "rotation": yaw_quat(0.0),
+         "num_lidar_pts": 110, "num_radar_pts": 2, "prev": "a_car0", "next": ""},
+        {"token": "a_ped", "sample_token": "k0", "instance_token": "i_ped", "visibility_token": "2",
+         "attribute_tokens": [], "translation": list(to_global([6.0, -2.0, 0.9], "k0")), "size": [0.6, 0.7, 1.8],
+         "rotation": quat_mul(POSES["k0"][1], yaw_quat(0.5)), "num_lidar_pts": 9, "num_radar_pts": 0,
+         "prev": "", "next": ""},
+        {"token": "a_dog", "sample_token": "k0", "instance_token": "i_dog", "visibility_token": "4",
+         "attribute_tokens": [], "translation": car0, "size": [0.3, 0.8, 0.5], "rotation": yaw_quat(0.0),
+         "num_lidar_pts": 4, "num_radar_pts": 0, "prev": "", "next": ""},
+        {"token": "a_cone", "sample_token": "k1", "instance_token": "i_cone", "visibility_token": "4",
+         "attribute_tokens": [], "translation": [110.0, 205.0, 0.4], "size": [0.4, 0.4, 0.8],
+         "rotation": yaw_quat(0.0), "num_lidar_pts": 0, "num_radar_pts": 0, "prev": "", "next": ""},
+    ]
+    for name, rows in tables.items():
+        (v / f"{name}.json").write_text(json.dumps(rows))
+    return tmp_path
+
+
+def records(nusc, max_sweeps=10):
+    return build_records(nusc, "v1.0-test", ["scene-0001"], max_sweeps=max_sweeps)
+
+
+def test_keyframes_scenes_and_classes(nusc):
+    r0, r1 = records(nusc)
+    assert [r["token"] for r in (r0, r1)] == ["k0", "k1"]
+    assert (r0["scene"], r0["location"], r0["description"]) == ("scene-0001", "singapore-onenorth", "Night, rain, turn")
+    assert list(r0["gt_names"]) == ["car", "pedestrian"]           # the dog is not a detection class
+    assert list(r1["gt_names"]) == ["car", "traffic_cone"]
+    assert list(r0["num_lidar_pts"]) == [120, 9] and list(r0["num_radar_pts"]) == [3, 0]
+    assert list(r0["attributes"]) == ["vehicle.moving", ""] and list(r0["visibility"]) == [4, 2]
+    assert set(CATEGORY_TO_DETECTION.values()) == set(DETECTION_CLASSES) and len(DETECTION_CLASSES) == 10
+
+
+def test_boxes_in_the_keyframes_vehicle_frame(nusc):
+    r0 = records(nusc)[0]
+    ped = r0["gt_boxes"][1]
+    np.testing.assert_allclose(ped[:3], [6.0, -2.0, 0.9], atol=1e-4)
+    np.testing.assert_allclose(ped[3:6], [0.7, 0.6, 1.8], atol=1e-6)    # nuScenes (w, l, h) -> (l, w, h)
+    assert ped[6] == pytest.approx(0.5, abs=1e-5)
+    car = r0["gt_boxes"][0]                                             # a global-x heading, seen from a 30-deg car
+    assert car[6] == pytest.approx(math.radians(-30), abs=1e-5)
+
+
+def test_velocity_from_the_neighbouring_annotations(nusc):
+    r0, r1 = records(nusc)
+    # 4 m in 0.5 s along global x = 8 m/s, rotated into each keyframe's frame
+    for r, yaw in ((r0, 30), (r1, 32)):
+        want = 8.0 * np.array([math.cos(math.radians(-yaw)), math.sin(math.radians(-yaw))])
+        np.testing.assert_allclose(r["gt_velocity"][0], want, atol=1e-4)
+    assert np.isnan(r0["gt_velocity"][1]).all()                         # a single annotation: no velocity
+    tables = NuScenesTables(nusc, "v1.0-test")
+    far = dict(tables.annotation["a_car1"])
+    tables.sample["k1"] = dict(tables.sample["k1"], timestamp=1_000_000 + 2_000_000)   # 2 s apart, one-sided
+    assert np.isnan(tables.box_velocity(dict(tables.annotation["a_car0"]))).all()
+    assert np.isfinite(tables.box_velocity(far, max_time_diff=5.0)).all()
+
+
+def test_sweeps_move_into_the_keyframes_frame(nusc):
+    r0 = records(nusc)[0]
+    assert [s["path"] for s in r0["sweeps"]] == [f"sweeps/LIDAR_TOP/{k}.pcd.bin" for k in ("s1", "s2", "s3")]
+    np.testing.assert_allclose([s["time_lag"] for s in r0["sweeps"]], [0.05, 0.10, 0.15], atol=1e-9)
+    # one world point, seen from sweep s2's LiDAR, lands where the keyframe sees it
+    world = np.array([120.0, 210.0, 1.0, 1.0])
+    T_global_lidar_s2 = make_transform(POSES["s2"][1], POSES["s2"][0]) @ make_transform(LIDAR_Q, LIDAR_T)
+    in_s2 = np.linalg.inv(T_global_lidar_s2) @ world
+    want = np.linalg.inv(make_transform(POSES["k0"][1], POSES["k0"][0])) @ world
+    np.testing.assert_allclose(r0["sweeps"][1]["T"] @ in_s2, want, atol=1e-3)
+    # the keyframe's own LiDAR transform (sensor -> vehicle)
+    np.testing.assert_allclose(r0["T_lidar"], make_transform(LIDAR_Q, LIDAR_T), atol=1e-6)
+    assert len(records(nusc, max_sweeps=3)[0]["sweeps"]) == 2
+    assert len(records(nusc)[1]["sweeps"]) == 4                         # k1's chain: k0, s1, s2, s3
+
+
+def test_summary_and_the_script(nusc, tmp_path):
+    s = summarize(records(nusc))
+    assert s["keyframes"] == 2 and s["scenes"] == 1 and s["objects"]["car"] == 2 and s["with_velocity"] == 2
+    split = tmp_path / "mine.txt"
+    split.write_text("scene-0001\n")
+    spec = importlib.util.spec_from_file_location("create_nuscenes_infos", REPO / "scripts/create_nuscenes_infos.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "out"
+    mod.main(["--root", str(nusc), "--version", "v1.0-test", "--splits", str(split), "--out-dir", str(out)])
+    with open(out / "nuscenes_infos_mine.pkl", "rb") as f:
+        assert [r["token"] for r in pickle.load(f)] == ["k0", "k1"]
+    info = json.loads((out / "nuscenes_infos_mine.json").read_text())
+    assert info["keyframes"] == 2 and set(info["tables_sha256"]) == {"scene", "sample", "sample_annotation"}
+    with pytest.raises(KeyError, match="scene-9999"):
+        build_records(nusc, "v1.0-test", ["scene-9999"])
+
+
+def test_official_splits_are_disjoint_and_complete():
+    from perceptnet.data.nuscenes_infos import read_scene_split
+
+    train, val = read_scene_split("nuscenes_train"), read_scene_split("nuscenes_val")
+    assert len(train) == 700 and len(val) == 150 and not set(train) & set(val)

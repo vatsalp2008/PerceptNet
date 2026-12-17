@@ -37,9 +37,9 @@ stays the benchmark model. The new family is built in steps, each tested before 
 **1. Data, read from the tables directly** (no devkit dependency, like the existing loader):
 - `scripts/create_nuscenes_infos.py` writes one record per keyframe:
   - the LiDAR file and up to nine earlier sweeps, each with its 4 × 4 transform into the
-    keyframe's LiDAR frame (through the ego poses) and its time lag;
-  - each box in the keyframe's LiDAR frame as (x, y, z center, l, w, h, yaw), the format the rest
-    of the code uses;
+    keyframe's frame (through the ego poses) and its time lag;
+  - each box in the keyframe's frame as (x, y, z center, l, w, h, yaw), the format the rest of
+    the code uses;
   - each box's velocity (vx, vy) in that frame. It is computed as the devkit's `box_velocity`
     does: the center difference of the previous and next annotations of the same object, NaN
     when they are more than 1.5 s apart;
@@ -52,11 +52,15 @@ stays the benchmark model. The new family is built in steps, each tested before 
   logged. Dev is 70 train scenes (10%), drawn by a script with a fixed seed and balanced on
   location, night and rain, and each class's object count. train_core is the other 630.
 
-**2. Input.** The keyframe plus nine earlier sweeps (0.5 s), moved into the keyframe's frame. Each
-point is x, y, z, intensity (0–255 rescaled to 0–1, as KITTI's) and its time lag in seconds: five
-features. Training uses the full 360°, range [−51.2, 51.2] m in x and y and [−5, 3] m in z,
-0.2 m pillars (a 512 × 512 grid), at most 30,000 pillars and 20 points per pillar
-(OpenPCDet's nuScenes PointPillars).
+**2. Input.** The frame is the keyframe's vehicle frame: x forward, y left, z up, origin on the
+ground under the rear axle. nuScenes' evaluation measures each object's range from that origin,
+so the class ranges below apply exactly. The keyframe plus nine earlier sweeps (0.5 s) are moved
+into it. Each point is x, y, z, intensity (0–255 rescaled to 0–1, as KITTI's) and its time lag in
+seconds: five features. Training uses the full 360°:
+- range [−51.2, 51.2] m in x and y and [−3, 5] m in z (OpenPCDet's [−5, 3] in the LiDAR frame,
+  whose origin is 1.84 m up);
+- 0.2 m pillars (a 512 × 512 grid);
+- at most 30,000 pillars and 20 points per pillar (OpenPCDet's nuScenes PointPillars).
 
 **3. Model.** The same PointPillars: pillar feature net, backbone and one anchor head, with these
 changes:
