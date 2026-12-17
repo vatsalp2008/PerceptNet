@@ -72,13 +72,19 @@ changes:
 - **one head for all classes**, like the single-head reference below. OpenPCDet's multi-head
   version (one head per group of similar classes) is a later experiment, not the first model.
 
-**4. Training.**
-- P3's recipe where it carries over: one-cycle AdamW, GT sampling, flips, rotation and scaling.
-  Velocities are flipped and rotated with their boxes.
+**4. Training** (`configs/nuscenes_pointpillars.yaml`).
+- One-cycle AdamW at a peak of 0.001, batch 4 (OpenPCDet's nuScenes values).
+- Flips across both axes, rotation within ±0.3925 rad and scaling by 0.95–1.05 (OpenPCDet's
+  nuScenes augmentations). Velocities are flipped, rotated and scaled with their boxes.
 - 24 epochs, the "2x" schedule of the reference below.
-- No class-balanced resampling (CBGS) in the first model. The reference has none.
-- GT sampling draws from a nuScenes database of train_core (dev runs) or train (the final model)
-  objects, with OpenPCDet's per-class draw counts.
+- mmdetection3d's single-head loss weights: classification 1, box 1, direction 0.2, with the
+  velocity numbers weighted 0.2.
+- **No GT sampling and no class-balanced resampling (CBGS) in the first model.** The reference has
+  neither. Both are later experiments.
+- Anchors: each class's mean box size and center height over train_core's boxes with a LiDAR
+  point (within 0.7 m of OpenPCDet's), with OpenPCDet's per-class matching thresholds.
+- Output: per-class rotated NMS at IoU 0.2, at most 500 boxes per keyframe (the benchmark's
+  limit).
 
 **5. Evaluation.** `perceptnet/evaluation/nuscenes_metrics.py` grows from KITTI's three classes to
 nuScenes' official detection benchmark:
