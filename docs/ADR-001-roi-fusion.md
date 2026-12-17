@@ -156,3 +156,18 @@ passes cars and cyclists through, on two fresh head seeds.
 - Shipping stays as in v1.2: every class passes through. The roadmap's next attempt at a camera
   that helps is point painting: camera scores attached to the LiDAR points before the detector
   runs, instead of a second stage after it.
+
+## Update: box painting, early fusion (plan A8, December 2026)
+A8 tried the camera before the detector instead of after it. Each LiDAR point carries the
+camera's per-class 2D box score at its pixel (three extra point columns), so PointPillars itself
+sees the camera's evidence. Training frames are painted by cross-fitted cameras
+(`scripts/cache_detections_2d.py`, `perceptnet/data/painting.py`).
+
+- **Not adopted** (`experiments/hypotheses.md`, A8). On dev, pedestrians gained +3.24 AP over
+  LiDAR-only P3, with a 95% interval of [+1.88, +4.20]: the first camera gain in detection that
+  clears zero. But cyclists fell 5.38 AP and mAP 0.70, and with the paint zeroed (camera off)
+  every class was more than 1.0 AP below P3, pedestrians by 7.06.
+- Shipping stays as in v1.2: LiDAR-only detection, every class passed through by the head.
+- The painting code stays, switched off in `configs/kitti_pointpillars.yaml` (`painting.enabled:
+  false`). Dev raised a variant with more paint dropout or a pedestrian channel only. It is not
+  tested.

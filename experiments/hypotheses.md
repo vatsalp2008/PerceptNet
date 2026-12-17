@@ -806,3 +806,47 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     has the same gap.
   - With 24 dev drives an effect needs to be about 3 AP for its interval to clear zero (A7), so
     a real gain of 1.5 to 3 AP can fail rule 1.
+- **Outcome (2026-12-16): not adopted.** Rule 1 and the 50% dropout check hold. Rule 2, rule 3
+  and the camera-off check fail. Nothing ships.
+  - The rule (`outputs/eval/compare_A8-pp-paint-core.json`; Moderate 3D AP R40, two-seed means,
+    740 dev frames, 24 drives):
+
+    | | P3 | Painted | Painted − P3 | 95% interval | Most a class may drop |
+    |---|---|---|---|---|---|
+    | Car | 72.66 | 72.69 | +0.03 | [−0.57, +1.97] | 1.0 |
+    | Pedestrian | 52.94 | 56.18 | +3.24 | [+1.88, +4.20] | 1.0 |
+    | Cyclist | 74.72 | 69.34 | −5.38 | [−6.97, +1.84] | 1.0 |
+    | mAP | 66.77 | 66.07 | −0.70 | [−1.40, +2.02] | — |
+
+    1. Pedestrian +3.24 ≥ +1.5, with its interval above zero: holds.
+    2. mAP −0.70 < 0: fails.
+    3. Cyclist −5.38 < −1.0: fails.
+    4. 50% point dropout costs 5% and 6% of mAP (< 8%): holds. Camera off
+       (`compare_A8-pp-paint-core_camoff.json`, painted model with all paint zeroed − P3): Car
+       −1.40 [−2.13, +0.07], Pedestrian −7.06 [−8.26, −6.21], Cyclist −2.03 [−5.12, +4.09],
+       mAP −3.50 [−4.76, −1.13]. Every class is more than 1.0 below P3: fails.
+  - Per seed (Car / Pedestrian / Cyclist / mAP):
+
+    | Seed | P3 | Painted | Painted, camera off | Painted, 50% of points dropped |
+    |---|---|---|---|---|
+    | 0 | 72.69 / 50.46 / 73.31 / 65.49 | 72.31 / 55.66 / 64.87 / 64.28 | 70.71 / 48.87 / 68.48 / 62.69 | 68.25 / 49.96 / 64.95 / 61.05 (−5%) |
+    | 1 | 72.62 / 55.62 / 76.10 / 68.11 | 73.07 / 56.70 / 73.81 / 67.86 | 71.81 / 42.90 / 76.90 / 63.87 | 67.68 / 53.42 / 70.08 / 63.73 (−6%) |
+
+    The runs' own last evaluation while training differs from the scoring job's by up to 0.26 AP
+    (seed 0's pedestrians, 55.92). The rule uses the scoring job's numbers.
+  - **Reading.**
+    - Painting helps pedestrians, in both seeds (+5.20 and +1.08). It is the first camera result
+      on dev whose detection gain over LiDAR-only clears zero. A3, A6 and A7 found only gains
+      within the drive-to-drive spread.
+    - It cost cyclists: −8.44 in seed 0 and −2.29 in seed 1. The interval spans zero, so part of
+      the drop may be seed noise on about 110 cyclists. The rule used the point estimate, as
+      written.
+    - The painted model relies on the paint for pedestrians. With the paint zeroed, pedestrians
+      fall 7.06 below P3 (−1.59 and −12.72 by seed). Leaving 20% of training frames unpainted
+      did not teach it to do without the camera. The node runs one LiDAR model, so a camera
+      outage would cost more than running today's LiDAR-only model.
+  - **Raised by dev, not tested.** More paint dropout (for example half the frames), or a
+    pedestrian channel only, might keep the pedestrian gain and cost less on cyclists and with
+    the camera off. Such a variant needs its own pre-registration. Fresh seeds for both arms would
+    mean training two more P3 models, because these two seeds suggested the variant.
+  - Phase 3 moves on to IoU-aware re-scoring, as planned.
