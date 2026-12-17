@@ -202,6 +202,46 @@ class CameraBranch:
         feats = sorted(self._features, key=lambda f: f.shape[-1], reverse=True)
         return {name: f.float() for name, f in zip(("p3", "p4", "p5"), feats)}
 
+    def detections_from_tensor(self, image, conf: float = 0.05, iou: float = 0.45,
+                               max_det: int = 300) -> Dict[str, np.ndarray]:
+        """2D detections from the network's own pass on the padded image, the pass that gives
+        :meth:`features_from_tensor` its maps (box painting, plan A8): ``{boxes (N, 4) xyxy in the
+        original image's pixels, scores (N,), labels (N,)}``, per-class NMS at ``iou``.
+
+        Unlike :meth:`detect` (Ultralytics' predictor, which letterboxes) nothing is resized: the
+        image is only padded at the bottom and right, so boxes are already in its pixels, and the
+        FPN maps of the same pass stay in ``self._features`` for the fusion head. Boxes differ
+        from :meth:`detect`'s by a pixel or two, from the resizing.
+        """
+        import torch
+
+        try:                                          # Ultralytics moved it after 8.2
+            from ultralytics.utils.nms import non_max_suppression
+        except ImportError:  # pragma: no cover - depends on the installed Ultralytics
+            from ultralytics.utils.ops import non_max_suppression
+
+        if self._hook_handle is None:
+            raise RuntimeError("CameraBranch was built with capture_features=False")
+        net = self.yolo.model
+        dtype = torch.float16 if self.half else torch.float32
+        if not getattr(self, "_net_ready", False) or next(net.parameters()).dtype != dtype:
+            net.to(self.device, dtype).eval()
+            for p in net.parameters():
+                p.requires_grad_(False)
+            self._net_ready = True
+        h, w = image_hw(image)
+        x = network_input(image, dtype, self.device)
+        self._features = None
+        with torch.no_grad():
+            out = net(x)
+            preds = out[0] if isinstance(out, (list, tuple)) else out
+            det = non_max_suppression(preds.float(), conf_thres=conf, iou_thres=iou, max_det=max_det)[0]
+        det = det.cpu().numpy()
+        boxes = det[:, :4].astype(np.float64)
+        boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, w)       # padding lies outside the image
+        boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, h)
+        return {"boxes": boxes, "scores": det[:, 4].astype(np.float64), "labels": det[:, 5].astype(int)}
+
     def __call__(self, image, conf: float = 0.25) -> Tuple[Dict, Dict]:
         """Return ``(detections, fpn_features)`` from a single forward pass."""
         self._features = None

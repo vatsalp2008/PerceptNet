@@ -25,6 +25,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.data.painting import build_painter, check_point_features  # noqa: E402
 from perceptnet.evaluation.kitti_eval import DIFFICULTIES, format_kitti_results  # noqa: E402
 from perceptnet.evaluation.protocol import check_val_use  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
@@ -81,6 +82,11 @@ def main(argv=None):
     p.add_argument("--iou-thresholds", nargs="+", default=None, metavar="CLASS=IOU",
                    help="override the matching IoU per class, e.g. Car=0.5 Pedestrian=0.25 Cyclist=0.25 "
                         "(the loose thresholds monocular papers also report)")
+    p.add_argument("--paint-cache", default=None,
+                   help="box painting (plan A8): the 2D detection cache of the frames scored (default: the "
+                        "config's painting.eval_cache)")
+    p.add_argument("--no-paint", action="store_true",
+                   help="a painted model with every paint column zero: the camera off (plan A8)")
     p.add_argument("--smoke", action="store_true", help="fixture frames (untrained unless checkpoints given)")
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
@@ -118,15 +124,22 @@ def main(argv=None):
         check_val_use(ids, args.final, args.reason, "evaluate", REPO,
                       {"split": args.split or lcfg["dataset"]["val_split"], "modalities": modalities,
                        "lidar_checkpoint": args.lidar_checkpoint, "fusion_checkpoint": args.fusion_checkpoint,
-                       "camera_weights": args.camera_weights, "overrides": args.set + args.set_fusion})
+                       "camera_weights": args.camera_weights, "overrides": args.set + args.set_fusion,
+                       "paint": "off" if args.no_paint else args.paint_cache})
     if args.lidar_checkpoint is None:
         print("[warn] no LiDAR checkpoint - untrained model, AP will be ~0 (harness check only)")
 
     model = build_perceptnet(lcfg, fcfg if needs_fusion else None, args.lidar_checkpoint, args.fusion_checkpoint,
                              use_camera=needs_camera, camera_weights=args.camera_weights, device=device,
                              lidar_overrides=overrides)
+    painted = check_point_features(lcfg) > 0
+    painter = build_painter(lcfg, root, "eval", args.paint_cache) if painted and not args.no_paint else None
+    if painted:
+        print("box painting: " + ("off (camera off)" if args.no_paint else
+                                  f"{len(painter.cache)} frames cached ({painter.cache.meta.get('split')})"))
     dataset = KITTIDataset(root, "training", classes=classes, frame_ids=ids,
-                           fov_only=lcfg["dataset"].get("fov_only", True), load_image=needs_camera)
+                           fov_only=lcfg["dataset"].get("fov_only", True), load_image=needs_camera,
+                           painter=painter, paint_off=painted and args.no_paint)
     interpolation = args.interpolation or ("exact" if len(dataset) < 100 else "official")
     print(f"evaluating {modalities} on {len(dataset)} frames ({interpolation} interpolation)")
 
@@ -153,7 +166,10 @@ def main(argv=None):
                                "summary": summary, "results": all_results,
                                "checkpoints": {"lidar": args.lidar_checkpoint, "fusion": args.fusion_checkpoint},
                                "split": "fixture" if args.smoke else (args.split or lcfg["dataset"]["val_split"]),
-                               "overrides": {"lidar": args.set, "fusion": args.set_fusion}},
+                               "overrides": {"lidar": args.set, "fusion": args.set_fusion},
+                               "paint": None if not painted else ("off" if args.no_paint else {
+                                   "split": painter.cache.meta.get("split"),
+                                   "cameras": [c.get("weights") for c in painter.cache.meta.get("cameras", [])]})},
                               indent=2))
     print(f"\nwrote {out}")
     if args.save_annos:

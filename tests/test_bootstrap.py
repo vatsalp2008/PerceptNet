@@ -112,3 +112,28 @@ def test_compare_arms_rule_for_a_named_class():
     assert not mod.decide(res(3.0, 0.4), classes, {"mAP": 1.5})[0]   # B1-style mAP rule: +1.0 mAP is short
     with pytest.raises(SystemExit):
         mod.decide(res(3.0, 0.4), classes, {"mAP": 0.0, "Truck": 1.0})
+
+
+def test_compare_arms_rule_with_a8s_thresholds():
+    """A8: pedestrians +1.5 with the interval above zero, mAP only not lower (no interval), and
+    every class may fall at most 1.0."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("compare_arms", Path(__file__).resolve().parent.parent / "scripts" / "compare_arms.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    classes = ("Car", "Pedestrian", "Cyclist")
+
+    def res(car, ped, ped_low, cyc, map_low):
+        return {"Car": {"diff": car, "ci_low": car - 1}, "Pedestrian": {"diff": ped, "ci_low": ped_low},
+                "Cyclist": {"diff": cyc, "ci_low": cyc - 1}, "mAP": {"diff": (car + ped + cyc) / 3, "ci_low": map_low}}
+
+    gain, drop = {"mAP": 0.0, "Pedestrian": 1.5}, {"Car": 1.0, "Pedestrian": 1.0, "Cyclist": 1.0}
+    a8 = dict(thresholds=drop, map_interval=False)
+    assert mod.decide(res(-0.8, 3.0, 0.5, 0.0, -0.4), classes, gain, **a8)[0]       # mAP interval may reach zero
+    assert not mod.decide(res(-0.8, 3.0, 0.5, 0.0, -0.4), classes, gain)[0]         # ADR-009's: Car past 0.5, interval
+    assert not mod.decide(res(0.0, 3.0, 0.5, -1.2, -0.4), classes, gain, **a8)[0]   # Cyclist past 1.0
+    assert mod.decide(res(0.0, 3.0, 0.5, -0.9, -0.4), classes, gain, **a8)[0]       # (ADR-009 would allow 1.5)
+    assert not mod.decide(res(0.0, 1.4, 0.5, 0.0, 0.1), classes, gain, **a8)[0]     # pedestrians short of 1.5
+    assert not mod.decide(res(-1.0, 1.6, 0.2, -1.0, -0.4), classes, gain, **a8)[0]  # mAP falls (-0.13)

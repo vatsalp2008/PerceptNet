@@ -84,7 +84,8 @@ def test_devtools_client_frames_requests_and_reads_large_replies():
 
 
 @pytest.mark.parametrize("name", ["capture_viewer", "explain_frame", "whatif_detections", "export_web_scene",
-                                  "speed_check", "published_mota", "soak", "soak_report"])
+                                  "speed_check", "published_mota", "soak", "soak_report",
+                                  "cache_detections_2d"])
 def test_command_lines_parse(name, capsys):
     mod = load_script(name)
     with pytest.raises(SystemExit) as e:

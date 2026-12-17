@@ -77,9 +77,16 @@ def lidar_drop(ratio: float, seed: int = 0) -> Callable[[dict], dict]:
 
 
 def camera_dropout(sample):
-    """Remove the image: the fusion model then zero-fills image features (ADR-006)."""
+    """Remove the image: the fusion model then zero-fills image features (ADR-006), and a painted
+    scan (plan A8) loses its paint, the columns after intensity."""
     out = dict(sample)
     out["image"] = None
+    k = int(sample.get("paint_channels") or 0)
+    if k:
+        pts = sample["points"]
+        arr = (pts.numpy() if hasattr(pts, "numpy") else np.asarray(pts)).copy()
+        arr[:, 4:4 + k] = 0.0
+        out["points"] = torch.from_numpy(arr) if hasattr(pts, "numpy") else arr
     return out
 
 

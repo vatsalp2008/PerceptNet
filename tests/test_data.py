@@ -62,7 +62,8 @@ def test_sample_shapes_and_keys():
     ds = make_dataset()
     s = ds[0]
     assert set(s) == {"frame_id", "image", "image_shape", "points", "boxes_3d", "labels", "calib",
-                      "ignore_boxes", "ignore_labels"}
+                      "ignore_boxes", "ignore_labels", "paint_channels"}
+    assert s["paint_channels"] == 0                 # no box painting unless asked for (plan A8)
     assert s["ignore_boxes"].shape == (0, 7) and len(s["ignore_labels"]) == 0   # only from PD-safe dropout
     assert s["image"].shape == (3, 375, 1242)
     assert s["image_shape"] == (375, 1242)

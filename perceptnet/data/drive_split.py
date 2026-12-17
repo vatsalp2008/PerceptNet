@@ -158,3 +158,18 @@ def shares(stats: Mapping[str, Counter], chosen: Iterable[str], keys: Sequence[s
         total = sum(c[k] for c in stats.values())
         out[k] = sum(stats[d][k] for d in chosen) / total if total else 0.0
     return out
+
+
+def cross_fit(fold_ids: Sequence[Sequence[str]], models: Sequence, frame_ids: Iterable[str]) -> Dict[str, object]:
+    """Cross-fitting (A6, A8): per frame id, the model of the *other* fold. ``fold_ids[k]`` holds the
+    frames ``models[k]`` was fine-tuned on; every frame in ``frame_ids`` must lie in exactly one
+    fold, so no frame meets the model that memorized it."""
+    if len(fold_ids) != 2 or len(models) != 2:
+        raise ValueError("cross-fitting takes two folds and two models")
+    a, b = set(fold_ids[0]), set(fold_ids[1])
+    if a & b:
+        raise ValueError(f"{len(a & b)} frames lie in both folds")
+    missing = set(frame_ids) - a - b
+    if missing:
+        raise ValueError(f"{len(missing)} training frames lie in neither fold, e.g. {sorted(missing)[:3]}")
+    return {**{f: models[1] for f in a}, **{f: models[0] for f in b}}

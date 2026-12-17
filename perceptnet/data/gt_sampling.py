@@ -203,10 +203,15 @@ class GTSampler:
 
     def __call__(self, points: np.ndarray, boxes: np.ndarray, labels: np.ndarray,
                  avoid: Optional[np.ndarray] = None, rng: Optional[np.random.Generator] = None,
-                 plane: Optional[np.ndarray] = None):
+                 plane: Optional[np.ndarray] = None, paint=None):
         """Paste objects into the scene. ``avoid``: boxes of objects that are not
         training targets (Van, Truck, ...) but must not be pasted over either. Candidates are
-        drawn from ``rng`` (a per-sample generator, ADR-009), else from the sampler's own stream."""
+        drawn from ``rng`` (a per-sample generator, ADR-009), else from the sampler's own stream.
+        ``paint``: ``(info, points relative to the box) -> (n, C)``, the paint columns pasted points
+        carry (box painting, :meth:`perceptnet.data.painting.Painter.paint_object`: the paint of the
+        object's own source frame); the scene's points must carry them too."""
+        if paint is not None and self.rings:
+            raise ValueError("pasted points carry either laser rings or paint, not both")
         rng = self.rng if rng is None else rng
         boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 7)
         labels = np.asarray(labels, dtype=np.int64).reshape(-1)
@@ -248,6 +253,8 @@ class GTSampler:
                 pts = np.fromfile(self.db_dir / c["path"], dtype=np.float32).reshape(-1, 4).copy()
                 if self.rings:
                     pts = np.c_[pts, np.fromfile(self.db_dir / c["ring_path"], dtype=np.uint8).astype(np.float32)]
+                if paint is not None:                       # painted in its source frame, before moving
+                    pts = np.c_[pts, np.asarray(paint(c, pts[:, :3]), dtype=np.float32)]
                 pts[:, :3] += b[:3]
                 new_points.append(pts)
                 new_boxes.append(b)

@@ -39,12 +39,20 @@
 #       run F2-fh-x1-train-s<seed>
 #   x7  A7: x1's recipe with a fresh head seed on the P3 model of seed <seed> % 2 (only seeds 0 and 1
 #       exist); run A7-fh-x1p3-core-s<seed>
+#   paint <core|train|val>  A8: 2D detection caches for box painting ($DATA_ROOT/detections_2d/), one GPU
+#       job: core = train_core cross-fitted with A6's fold cameras + dev by the train_core camera; train =
+#       train cross-fitted with the train-fold cameras; val = val by v1.2.0's camera (only once A8 is
+#       adopted on dev)
+#   a8  A8: p3 with box painting (the camera's per-class 2D box scores on the points, 20% paint dropout);
+#       run A8-pp-paint-core-s<seed>
+#   f8  A8's final model: f3 with box painting, train cross-fitted, val by v1.2.0's camera;
+#       run F2-pp-paint-train-s<seed>
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise), A3 for the fusion heads (model fh), F1 for
 # the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, cam_f, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, f3, fh or fx}; shift
+ARM=${1:?arm: prep, rings, cam_f, paint, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, a8, f3, f8, fh or fx}; shift
 
 if [ "$ARM" = cam_f ]; then
   WHICH=${1:?cam_f needs core or train}; shift
@@ -55,6 +63,31 @@ if [ "$ARM" = cam_f ]; then
     TRAIN_SPLIT=${SPLIT}_fold$k VAL_SPLIT=dev NAME=kitti_yolov8m${TAG}_f$k \
         sbatch -J "pn_cam${TAG}_f$k" --gres=gpu:v100-sxm2:1 "$@" cluster/explorer/train_camera.sbatch
   done
+  exit 0
+fi
+
+if [ "$ARM" = paint ]; then
+  WHICH=${1:?paint needs core, train or val}; shift
+  R=${RUNS:-/scratch/$USER/perceptnet_runs}
+  C=$R/camera
+  case $WHICH in
+    core) CMDS="python scripts/cache_detections_2d.py --data-root \$DATA_ROOT --split train_core \
+            --camera-folds $C/kitti_yolov8m_core_f0/weights/last.pt $C/kitti_yolov8m_core_f1/weights/last.pt \
+            --fold-splits train_core_fold0 train_core_fold1 --out \$DATA_ROOT/detections_2d/train_core_xfit.npz
+          python scripts/cache_detections_2d.py --data-root \$DATA_ROOT --split dev \
+            --camera $C/kitti_yolov8m_core/weights/last.pt --camera-split train_core \
+            --out \$DATA_ROOT/detections_2d/dev_core.npz" ;;
+    train) CMDS="python scripts/cache_detections_2d.py --data-root \$DATA_ROOT --split train \
+            --camera-folds $C/kitti_yolov8m_f0/weights/last.pt $C/kitti_yolov8m_f1/weights/last.pt \
+            --fold-splits train_fold0 train_fold1 --out \$DATA_ROOT/detections_2d/train_xfit.npz" ;;
+    val) CMDS="python scripts/cache_detections_2d.py --data-root \$DATA_ROOT --split val \
+            --camera $C/kitti_yolov8m/weights/last.pt --camera-split train \
+            --out \$DATA_ROOT/detections_2d/val_v12.npz" ;;
+    *) echo "paint: core, train or val" >&2; exit 2 ;;
+  esac
+  sbatch -p courses-gpu --gres=gpu:1 -c 6 --mem=24G -t 01:30:00 -J "pn_paint_$WHICH" -o "logs/pn_paint_${WHICH}_%j.out" "$@" \
+    --wrap "source cluster/explorer/common.sh
+          $CMDS"
   exit 0
 fi
 
@@ -123,6 +156,9 @@ BUNDLE=(augmentation.gt_sampling.limit_whole_scene=false augmentation.gt_samplin
         model.pfn_batch_norm=batch loss.normalize=frame)
 PDSAFE=(augmentation.point_dropout_prob=0.5 augmentation.point_dropout_max=0.6 augmentation.point_dropout_safe=true)
 BEAMS=(augmentation.beam_sim.prob=0.25)
+# box painting (A8): + adds the section to v1.0.0's recipe, which predates it
+paint() { echo "+painting.enabled=true +painting.train_cache=detections_2d/$1.npz +painting.eval_cache=detections_2d/$2.npz
+                +painting.min_score=0.1 +painting.dropout=0.2 model.num_point_features=7"; }
 CONFIG=configs/archive/kitti_pointpillars_v1.yaml   # the arms' overrides apply to v1.0.0's recipe
 case $ARM in
   p0) SPLIT=core; SETS=("${CORE[@]}" "${P0[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core.pkl) ;;
@@ -133,17 +169,23 @@ case $ARM in
       # p1's data recipe (its loss and PFN settings belong to the anchor model or are in the config)
       SETS=("${CORE[@]}" "${P0[@]}" "${BUNDLE[@]:0:4}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl)
       [ "$ARM" = c1s ] && SETS+=(train.epochs=20) ;;
+  a8) SPLIT=core; SETS=("${CORE[@]}" "${BUNDLE[@]}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl
+                         $(paint train_core_xfit dev_core)) ;;
   f3) SPLIT=train; SETS=(dataset.train_split=train dataset.val_split=dev "${BUNDLE[@]}" "${PDSAFE[@]}"
                          augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
+  # in-training validation on dev, which it trains on (progress only), painted cross-fitted like the rest of train
+  f8) SPLIT=train; SETS=(dataset.train_split=train dataset.val_split=dev "${BUNDLE[@]}" "${PDSAFE[@]}"
+                         augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl $(paint train_xfit train_xfit)) ;;
   c3) SPLIT=core; CONFIG=configs/kitti_centerpillar.yaml
       SETS=("${CORE[@]}" "${BUNDLE[@]:0:4}" "${PDSAFE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_core_v2.pkl) ;;
   b2) SPLIT=train; CONFIG=configs/diagnostics/openpcdet_geometry.yaml
       SETS=("${BUNDLE[@]}" augmentation.gt_sampling.db_info=kitti_dbinfos_train_v2.pkl) ;;
   *) echo "unknown arm $ARM" >&2; exit 2 ;;
 esac
-PHASE=B1; MODEL=pp
-case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; f3) PHASE=F1 ;; esac   # b2 kept the B1 prefix of its first submission
-RUN=$PHASE-$MODEL-$ARM-$SPLIT-s$SEED
+PHASE=B1; MODEL=pp; RECIPE=$ARM
+case $ARM in p3|p4) PHASE=B3 ;; c1|c1s|c3) PHASE=A2; MODEL=cp ;; f3) PHASE=F1 ;;
+             a8) PHASE=A8; RECIPE=paint ;; f8) PHASE=F2; RECIPE=paint ;; esac   # b2 kept the B1 prefix of its first submission
+RUN=$PHASE-$MODEL-$RECIPE-$SPLIT-s$SEED
 export RUN EXTRA="--seed $SEED --config $CONFIG --set ${SETS[*]}"
 echo "$RUN: $EXTRA"
 bash cluster/explorer/launch.sh cluster/explorer/train_lidar.sbatch -J "pn_${ARM}s${SEED}" "$@"

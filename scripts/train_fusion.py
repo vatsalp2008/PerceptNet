@@ -63,21 +63,11 @@ from perceptnet.training import (  # noqa: E402
     load_checkpoint,
     save_checkpoint,
 )
+from perceptnet.data.drive_split import cross_fit  # noqa: E402
 from perceptnet.utils import apply_overrides, get_device, sample_rng, seed_everything  # noqa: E402
 
-def fold_cameras(fold_ids, cameras, train_ids) -> dict:
-    """Cross-fitting (A6): per training frame id, the camera of the *other* fold. ``fold_ids[k]``
-    holds the frames camera ``cameras[k]`` was fine-tuned on; every training frame must lie in
-    exactly one fold, so no frame meets the camera that memorized it."""
-    if len(fold_ids) != 2 or len(cameras) != 2:
-        raise ValueError("cross-fitting takes two folds and two cameras")
-    a, b = set(fold_ids[0]), set(fold_ids[1])
-    if a & b:
-        raise ValueError(f"{len(a & b)} frames lie in both folds")
-    missing = set(train_ids) - a - b
-    if missing:
-        raise ValueError(f"{len(missing)} training frames lie in neither fold, e.g. {sorted(missing)[:3]}")
-    return {**{f: cameras[1] for f in a}, **{f: cameras[0] for f in b}}
+# cross-fitting (A6): per training frame id, the camera of the other fold
+fold_cameras = cross_fit
 
 
 FIXTURE = REPO / "tests" / "fixtures" / "mini_kitti"

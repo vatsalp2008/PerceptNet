@@ -74,6 +74,17 @@ augmentation:
     use_road_plane: true                 # stand pasted objects on the frame's road plane
     road_planes: road_planes_lidar.npz   # scripts/estimate_road_planes.py, relative to dataset.root
 
+# Box painting (plan A8, perceptnet/data/painting.py): each point gets the camera's per-class 2D box score
+# at its pixel before PointPillars (x, y, z, intensity + one column per class: num_point_features 7).
+# Caches come from scripts/cache_detections_2d.py, relative to dataset.root; training frames are painted
+# cross-fitted (by the fold camera that never saw them). Off in v1.2's model.
+painting:
+  enabled: false
+  train_cache: null           # the training frames' 2D detections (cross-fitted)
+  eval_cache: null            # the scored split's (evaluate.py --paint-cache overrides it)
+  min_score: 0.1              # boxes below this paint nothing
+  dropout: 0.2                # share of training frames with all paint zero (ADR-006's camera dropout)
+
 postprocess:
   score_threshold: 0.1
   nms_pre: 1000

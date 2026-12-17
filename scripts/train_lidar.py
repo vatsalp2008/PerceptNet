@@ -36,6 +36,7 @@ sys.path.insert(0, str(REPO))
 
 from perceptnet.data.gt_sampling import GTSampler  # noqa: E402
 from perceptnet.data.kitti_dataset import EpochSampler, KITTIDataset, read_split, worker_init_fn  # noqa: E402
+from perceptnet.data.painting import build_painter, painting_config  # noqa: E402
 from perceptnet.data.road_plane import load_road_planes  # noqa: E402
 from perceptnet.evaluation.kitti_eval import format_kitti_results  # noqa: E402
 from perceptnet.evaluation.runner import evaluate_model, moderate_map  # noqa: E402
@@ -148,15 +149,35 @@ def build_datasets(args, cfg_dict, pp_cfg):
             road_planes = load_road_planes(planes_path)
             print(f"road planes: {len(road_planes)} frames")
         print(f"GT sampling: {len(sampler)} database objects, targets {gts_cfg['sample_groups']}")
+    # box painting (plan A8): training frames painted cross-fitted, validation by the test camera
+    paint = painting_config(cfg_dict)
+    train_painter = build_painter(cfg_dict, root, "train")
+    val_painter = build_painter(cfg_dict, root, "eval")
+    if paint is not None:
+        print(f"box painting: train {paint.get('train_cache')}, validation {paint.get('eval_cache')}, "
+              f"boxes from {paint.get('min_score', 0.1)}, paint dropout {paint.get('dropout', 0.0)}")
     train_set = KITTIDataset(root, "training", classes=classes, augment=augment, frame_ids=train_ids,
                              fov_only=fov, pc_range=pp_cfg.pc_range, load_image=False,
                              gt_sampler=sampler, augment_cfg=aug_cfg, seed=args.seed, road_planes=road_planes,
-                             ignore_thinned=ignore_thinned, beam_sim=beam_sim)
+                             ignore_thinned=ignore_thinned, beam_sim=beam_sim, painter=train_painter,
+                             paint_dropout=float((paint or {}).get("dropout", 0.0)))
     val_n = args.val_frames if args.val_frames is not None else cfg_dict["train"].get("val_frames", 0)
     val_set = KITTIDataset(root, "training", classes=classes, augment=False,
                            frame_ids=evenly_spaced(val_ids, val_n) if val_ids else None,
-                           fov_only=fov, load_image=False)
+                           fov_only=fov, load_image=False, painter=val_painter)
     return train_set, val_set
+
+
+def paint_caches(*datasets) -> dict:
+    """Name and SHA-256 of each dataset's 2D detection cache (box painting), for the run manifest."""
+    out = {}
+    for name, ds in zip(("train", "val"), datasets):
+        painter = getattr(ds, "painter", None)
+        if painter is not None:
+            out[name] = {"split": painter.cache.meta.get("split"), "frames": len(painter.cache),
+                         "cameras": [{k: c.get(k) for k in ("weights", "sha256", "trained_on")}
+                                     for c in painter.cache.meta.get("cameras", [])]}
+    return out
 
 
 def run_validation(model, val_set, cfg_dict, device, num_workers: int = 0):
@@ -267,7 +288,8 @@ def main(argv=None):
     manifest = run_manifest(REPO, cfg_dict, args.seed,
                             {"train": cfg_dict["dataset"]["train_split"], "val": cfg_dict["dataset"]["val_split"]},
                             extra={"gt_database_sha256": file_sha256(db_info) if db_info else None,
-                                   "train_frames": len(train_set), "val_frames": len(val_set)})
+                                   "train_frames": len(train_set), "val_frames": len(val_set),
+                                   "paint_caches": paint_caches(train_set, val_set)})
     (ckpt_dir / "run.json").write_text(json.dumps(manifest, indent=2) + "\n")
     metrics_path = ckpt_dir / "metrics.jsonl"
 

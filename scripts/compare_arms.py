@@ -18,6 +18,10 @@ than its threshold (Car 0.5, Pedestrian 1.0, Cyclist 1.5). A class named in ``--
 (e.g. ``Pedestrian=1.0``, A7's rule) must also gain at least that much, with the interval of its
 difference above zero.
 
+``--max-drop`` replaces a class's threshold (A8: 1.0 for every class), and ``--no-map-interval`` drops
+the condition on the mAP difference's interval, for rules that only ask the mean not to fall (A8:
+mAP gain >= 0).
+
 ``--modality-a`` / ``--modality-b`` compare two modalities, e.g. LiDAR-only against fusion of the
 same runs (``--a`` and ``--b`` then name the same files): how firm a fusion gain is.
 """
@@ -49,21 +53,25 @@ def load(paths, modality):
     return runs
 
 
-def decide(res: dict, classes, gain: dict) -> tuple:
+def decide(res: dict, classes, gain: dict, thresholds: dict = None, map_interval: bool = True) -> tuple:
     """ADR-009's rule on :func:`paired_bootstrap_classes` results: whether B is adopted, and each
     condition with its outcome. ``gain`` maps ``mAP`` and any class to its minimum gain; a named
-    class also needs the interval of its difference above zero."""
+    class also needs the interval of its difference above zero. ``thresholds``: how far each class
+    may fall (default ADR-009's); ``map_interval``: also require the mAP difference's interval
+    above zero."""
+    thresholds = THRESHOLDS if thresholds is None else thresholds
     unknown = set(gain) - set(classes) - {"mAP"}
     if unknown:
         raise SystemExit(f"--min-gain names {sorted(unknown)}, not one of {list(classes)} or mAP")
     m = res["mAP"]
-    checks = {f"mAP gain >= {gain['mAP']} ({m['diff']:+.2f})": m["diff"] >= gain["mAP"],
-              f"interval above zero ({m['ci_low']:+.2f})": m["ci_low"] > 0}
+    checks = {f"mAP gain >= {gain['mAP']} ({m['diff']:+.2f})": m["diff"] >= gain["mAP"]}
+    if map_interval:
+        checks[f"interval above zero ({m['ci_low']:+.2f})"] = m["ci_low"] > 0
     for c in (c for c in classes if c in gain):
         r = res[c]
         checks[f"{c} gain >= {gain[c]} ({r['diff']:+.2f}), its interval above zero ({r['ci_low']:+.2f})"] = (
             r["diff"] >= gain[c] and r["ci_low"] > 0)
-    checks["no class worse than its threshold"] = all(res[c]["diff"] >= -THRESHOLDS.get(c, 0.5) for c in classes)
+    checks["no class worse than its threshold"] = all(res[c]["diff"] >= -thresholds.get(c, 0.5) for c in classes)
     return all(checks.values()), checks
 
 
@@ -76,6 +84,11 @@ def main(argv=None):
     p.add_argument("--modality-a", default=None, help="arm A's modality (default --modality)")
     p.add_argument("--modality-b", default=None, help="arm B's modality (default --modality)")
     p.add_argument("--min-gain", nargs="*", default=[], metavar="CLASS=AP", help="e.g. mAP=1.0 (B1's rule)")
+    p.add_argument("--max-drop", nargs="*", default=[], metavar="CLASS=AP",
+                   help="how far a class may fall, replacing ADR-009's threshold (A8: Car=1.0 Pedestrian=1.0 "
+                        "Cyclist=1.0)")
+    p.add_argument("--no-map-interval", action="store_true",
+                   help="do not require the mAP difference's interval above zero (A8: only mAP gain >= 0)")
     p.add_argument("--resamples", type=int, default=1000)
     p.add_argument("--out", default=None)
     args = p.parse_args(argv)
@@ -92,14 +105,19 @@ def main(argv=None):
 
     res = paired_bootstrap_classes(stats(a), stats(b), groups, n=args.resamples)
     gain = {**{"mAP": THRESHOLDS["mAP"]}, **{k: float(v) for k, v in (s.split("=", 1) for s in args.min_gain)}}
+    max_drop = {k: float(v) for k, v in (s.split("=", 1) for s in args.max_drop)}
+    thresholds = {**THRESHOLDS, **max_drop}
+    unknown = set(max_drop) - set(classes)
+    if unknown:
+        raise SystemExit(f"--max-drop names {sorted(unknown)}, not one of {list(classes)}")
     print(f"{len(frames)} frames, {len(set(groups))} drives, {args.resamples} paired resamples; "
           f"A: {len(a)} run(s), B: {len(b)} run(s)\n")
     print("| | A | B | B - A | 95% interval | threshold |")
     print("|---|---|---|---|---|---|")
     for c, r in res.items():
         print(f"| {c} | {r['ap_a']:.2f} | {r['ap_b']:.2f} | {r['diff']:+.2f} | [{r['ci_low']:+.2f}, {r['ci_high']:+.2f}] "
-              f"| {THRESHOLDS.get(c, 0.5)} |")
-    adopt, checks = decide(res, classes, gain)
+              f"| {thresholds.get(c, 0.5)} |")
+    adopt, checks = decide(res, classes, gain, thresholds, map_interval=not args.no_map_interval)
     print("\nrule: " + ", ".join(f"{k} ({v})" for k, v in checks.items()) + f" -> {'ADOPT B' if adopt else 'keep A'}")
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -107,7 +125,8 @@ def main(argv=None):
                                               "modality_a": args.modality_a or args.modality,
                                               "modality_b": args.modality_b or args.modality,
                                               "frames": len(frames), "drives": len(set(groups)), "results": res,
-                                              "rule": {"min_gain": gain, "thresholds": THRESHOLDS, "checks": checks},
+                                              "rule": {"min_gain": gain, "thresholds": thresholds,
+                                                       "map_interval": not args.no_map_interval, "checks": checks},
                                               "adopt": adopt},
                                              indent=2) + "\n")
 

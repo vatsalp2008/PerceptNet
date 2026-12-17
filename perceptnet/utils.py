@@ -52,7 +52,7 @@ def apply_overrides(cfg: dict, assignments) -> dict:
 # Independent random streams for per-sample randomness (ADR-009). Never renumber: a stream's
 # number is part of every seed derived from it.
 RNG_STREAMS = {"shuffle": 0, "augment": 1, "gt_sampling": 2, "degrade": 3, "fusion": 4, "jitter": 5,
-               "road_plane": 6, "beam_sim": 7}
+               "road_plane": 6, "beam_sim": 7, "paint_dropout": 8}
 
 
 def sample_rng(seed: int, epoch: int, index: int, stream: str):

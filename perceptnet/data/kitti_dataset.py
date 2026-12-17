@@ -148,6 +148,12 @@ class KITTIDataset(_TorchDataset):
         ignore_thinned: class name -> minimum points. Objects that point dropout thins below
             their class's minimum stop being training targets and become ``ignore_boxes``, so
             the detector is not taught to find a pedestrian from one or two points (ADR-006).
+        painter: box painting (plan A8, :class:`perceptnet.data.painting.Painter`): every point gets
+            one column per class after intensity, the camera's score at its pixel; pasted objects
+            get their source frame's.
+        paint_off: paint columns of zeros, as when the camera is off (needs no painter).
+        paint_dropout: share of training frames whose paint is all set to zero (ADR-006), drawn
+            from the sample's own stream.
     """
 
     def __init__(
@@ -166,6 +172,9 @@ class KITTIDataset(_TorchDataset):
         road_planes: Optional[Dict[str, np.ndarray]] = None,
         ignore_thinned: Optional[Dict[str, int]] = None,
         beam_sim: Optional[dict] = None,
+        painter=None,
+        paint_off: bool = False,
+        paint_dropout: float = 0.0,
     ):
         if not _HAS_TORCH:
             raise ImportError("KITTIDataset requires torch; install requirements.txt")
@@ -195,6 +204,12 @@ class KITTIDataset(_TorchDataset):
         self.beam_sim = beam_sim if augment and beam_sim and float(beam_sim.get("prob", 0)) > 0 else None
         if self.beam_sim is not None and gt_sampler is not None and not getattr(gt_sampler, "rings", False):
             raise ValueError("beam simulation needs a GT sampler with rings (GTSampler(rings=True))")
+        self.painter = painter
+        self.paint_off = bool(paint_off)
+        self.paint_channels = len(self.classes) if (painter is not None or self.paint_off) else 0
+        self.paint_dropout = float(paint_dropout) if augment else 0.0
+        if self.paint_channels and self.beam_sim is not None:
+            raise ValueError("box painting and beam simulation cannot be combined (both add point columns)")
         self._augmenter = None
         if augment:
             from perceptnet.data.augmentation import AugmentationPipeline
@@ -324,6 +339,8 @@ class KITTIDataset(_TorchDataset):
             points = self.get_points_with_rings(frame_id, calib, image_shape)
         else:
             points = self.get_points(frame_id, calib, image_shape)
+        if self.paint_channels:
+            points = np.c_[points, self.paint(frame_id, points, calib, image_shape)].astype(np.float32)
         boxes_lidar, labels, _ = self.get_labels_lidar(frame_id, calib)
 
         ignore_boxes, ignore_labels = np.zeros((0, 7)), np.zeros((0,), dtype=np.int64)
@@ -339,7 +356,14 @@ class KITTIDataset(_TorchDataset):
                     kwargs["rng"] = rng_gt
                 if self.road_planes is not None:
                     kwargs["plane"] = self.road_planes.get(frame_id)
+                if self.paint_channels:
+                    kwargs["paint"] = self._paint_object
                 points, boxes_lidar, labels = self.gt_sampler(points, boxes_lidar, labels, **kwargs)
+            if self.paint_dropout > 0:                # the camera lost for the whole frame (ADR-006)
+                rng_pd = sample_rng(self.seed, 0 if epoch is None else epoch, frame_number(frame_id), "paint_dropout")
+                if rng_pd.random() < self.paint_dropout:
+                    points = points.copy()
+                    points[:, 4:4 + self.paint_channels] = 0.0
             need = before = None
             if self.ignore_thinned and len(boxes_lidar):
                 need = np.array([self.ignore_thinned.get(self.classes[int(c)], 0) for c in labels])
@@ -348,7 +372,9 @@ class KITTIDataset(_TorchDataset):
                 rng_bs = sample_rng(self.seed, 0 if epoch is None else epoch, frame_number(frame_id), "beam_sim")
                 points = self._beam_sim(points, rng_bs)[:, :4]
             if self._augmenter is not None:
-                pts_aug, boxes_aug = self._augmenter(points[:, :4].astype(np.float64), boxes_lidar, rng=rng_aug)
+                # every column goes through (paint included): only x, y, z move; beam simulation's
+                # rings were dropped above
+                pts_aug, boxes_aug = self._augmenter(points.astype(np.float64), boxes_lidar, rng=rng_aug)
                 points = pts_aug.astype(np.float32)
                 boxes_lidar = boxes_aug
             if need is not None:                # beam simulation and dropout thin; the rest is rigid
@@ -370,8 +396,20 @@ class KITTIDataset(_TorchDataset):
             "ignore_boxes": torch.from_numpy(np.asarray(ignore_boxes, dtype=np.float32).reshape(-1, 7)),
             "ignore_labels": torch.from_numpy(np.asarray(ignore_labels, dtype=np.int64).reshape(-1)),
             "calib": calib,
+            "paint_channels": self.paint_channels,
         }
         return sample
+
+    def paint(self, frame_id: str, points: np.ndarray, calib: Calibration, image_shape) -> np.ndarray:
+        """``(N, C)`` paint columns for a frame's points (zeros with ``paint_off``)."""
+        if self.painter is None:
+            return np.zeros((len(points), self.paint_channels), dtype=np.float32)
+        return self.painter.paint(frame_id, points, calib, image_shape)
+
+    def _paint_object(self, info: dict, rel_points: np.ndarray) -> np.ndarray:
+        if self.painter is None:
+            return np.zeros((len(rel_points), self.paint_channels), dtype=np.float32)
+        return self.painter.paint_object(info, rel_points)
 
 
 def filter_to_range(points: np.ndarray, boxes: np.ndarray, labels: np.ndarray, pc_range):

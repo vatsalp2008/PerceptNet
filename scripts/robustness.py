@@ -26,6 +26,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from perceptnet.data.kitti_dataset import KITTIDataset, read_split  # noqa: E402
+from perceptnet.data.painting import build_painter  # noqa: E402
 from perceptnet.evaluation.robustness_study import default_scenarios, format_robustness_table, run_robustness_study  # noqa: E402
 from perceptnet.models.builder import build_perceptnet  # noqa: E402
 from perceptnet.evaluation.protocol import check_val_use  # noqa: E402
@@ -45,6 +46,9 @@ def main(argv=None):
     p.add_argument("--data-root", default=None)
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--scenarios", nargs="+", default=None)
+    p.add_argument("--paint-cache", default=None,
+                   help="box painting (plan A8): the 2D detection cache of the frames scored (default: the "
+                        "config's painting.eval_cache); camera-dropout scenarios zero the paint")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--device", default="auto")
     p.add_argument("--workers", type=int, default=4, help="DataLoader workers that load frames (0: in-process)")
@@ -74,7 +78,8 @@ def main(argv=None):
             ids = [ids[i] for i in np.linspace(0, len(ids) - 1, args.max_frames).round().astype(int)]
         check_val_use(ids, args.final, args.reason, "robustness", REPO,
                       {"split": split, "lidar_checkpoint": args.lidar_checkpoint,
-                       "fusion_checkpoint": args.fusion_checkpoint, "overrides": args.set + args.set_fusion})
+                       "fusion_checkpoint": args.fusion_checkpoint, "overrides": args.set + args.set_fusion,
+                       "paint_cache": args.paint_cache})
     if args.lidar_checkpoint is None:
         print("[warn] no LiDAR checkpoint - untrained model, numbers are ~0 (harness check only)")
 
@@ -83,7 +88,8 @@ def main(argv=None):
                              use_camera=fusion, camera_weights=args.camera_weights, device=device,
                              lidar_overrides=overrides)
     dataset = KITTIDataset(root, "training", classes=classes, frame_ids=ids,
-                           fov_only=lcfg["dataset"].get("fov_only", True), load_image=fusion)
+                           fov_only=lcfg["dataset"].get("fov_only", True), load_image=fusion,
+                           painter=build_painter(lcfg, root, "eval", args.paint_cache))
 
     fns = {"lidar_only": lambda s: model.predict(s["points"].to(device), modality="lidar_only")}
     if fusion:
