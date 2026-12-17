@@ -23,3 +23,5 @@ F1-fh-h1-train-s0,F1,fh,h1,train,val,0,done,,,,,val fusion 78.76 / 48.34 / 56.66
 A2-cp-c3-core-s0,A2,cp,c3,train_core,dev,0,done,71.38,52.31,66.73,63.47,gate C3 (P3 data recipe; 80 epochs): stop
 A8-pp-paint-core-s0,A8,pp,paint,train_core,dev,0,done,72.31,55.66,64.87,64.28,box painting (cross-fitted 2D boxes); paint zeroed 70.71 / 48.87 / 68.48; -5% at 50% dropout; not adopted
 A8-pp-paint-core-s1,A8,pp,paint,train_core,dev,1,done,73.07,56.70,73.81,67.86,box painting (cross-fitted 2D boxes); paint zeroed 71.81 / 42.90 / 76.90; -6% at 50% dropout; not adopted
+A9-fh-iou-core-s0,A9,fh,iou,train_core,dev,0,done,71.93,49.15,70.11,63.73,IoU score target on B3-pp-p3-core-s0; plain decode (H1p3 72.67 / 50.28 / 78.86); -5% at 50% dropout; not adopted
+A9-fh-iou-core-s1,A9,fh,iou,train_core,dev,1,done,72.08,52.86,68.03,64.33,IoU score target on B3-pp-p3-core-s1; plain decode (H1p3 70.60 / 53.46 / 82.65); -7% at 50% dropout; not adopted

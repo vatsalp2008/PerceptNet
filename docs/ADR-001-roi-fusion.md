@@ -171,3 +171,16 @@ sees the camera's evidence. Training frames are painted by cross-fitted cameras
 - The painting code stays, switched off in `configs/kitti_pointpillars.yaml` (`painting.enabled:
   false`). Dev raised a variant with more paint dropout or a pedestrian channel only. It is not
   tested.
+
+## Update: IoU-aware re-scoring (plan A9, December 2026)
+A9 trained the head's score to predict how well each box overlaps its object (a soft target rising
+from IoU 0.25 to 0.75, OpenPCDet's `roi_iou`) instead of object or not
+(`targets.score_target: iou`).
+
+- **Not adopted** (`experiments/hypotheses.md`, A9). On dev, against LiDAR-only, fusion with the
+  IoU head lost 2.03 AP on pedestrians, 5.64 on cyclists and 2.77 on mAP. Against the binary head
+  on the same LiDAR models it lost 0.86 on pedestrians and 11.69 on cyclists.
+- Shipping stays as in v1.2. The option stays in the code, set to `binary` in
+  `configs/fusion.yaml`.
+- The second stage has now re-scored the LiDAR's boxes four ways (A3, A6, A7, A9) with no dev gain
+  that clears the spread between drives.

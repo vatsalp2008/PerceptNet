@@ -914,3 +914,41 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     re-rank the LiDAR's boxes.
   - The camera features come from the train_core YOLO, which memorized its training frames (A6).
     The IoU target does not depend on them, but the head still sees them.
+- **Outcome (2026-12-16): not adopted.** Rules 1, 2 and 3 fail; rule 4 holds. Nothing ships.
+  - The rule (`outputs/eval/compare_A9-fh-iou-core.json`; Moderate 3D AP R40, two-seed means,
+    LiDAR-only against fusion of the same runs, 740 dev frames, 24 drives):
+
+    | | LiDAR-only | Fusion (IoU head) | Fusion − LiDAR-only | 95% interval | Most a class may drop |
+    |---|---|---|---|---|---|
+    | Car | 72.65 | 72.01 | −0.65 | [−2.86, +1.55] | 1.0 |
+    | Pedestrian | 53.04 | 51.01 | −2.03 | [−5.96, +5.11] | 1.0 |
+    | Cyclist | 74.71 | 69.07 | −5.64 | [−14.33, −3.86] | 1.0 |
+    | mAP | 66.80 | 64.03 | −2.77 | [−6.36, +0.14] | — |
+
+    1. Pedestrian −2.03, short of +1.5: fails.
+    2. mAP −2.77 < 0: fails.
+    3. Pedestrian −2.03 and Cyclist −5.64 below −1.0: fails.
+    4. At 50% point dropout fusion loses 5% and 7% of its mAP (< 8%): holds.
+  - Per seed (Car / Pedestrian / Cyclist / mAP; the plain decode for both heads):
+
+    | Seed | LiDAR-only | IoU head (A9) | Binary head (A3's H1) |
+    |---|---|---|---|
+    | 0 | 72.69 / 50.46 / 73.31 / 65.49 | 71.93 / 49.15 / 70.11 / 63.73 | 72.67 / 50.28 / 78.86 / 67.27 |
+    | 1 | 72.62 / 55.62 / 76.10 / 68.11 | 72.08 / 52.86 / 68.03 / 64.33 | 70.60 / 53.46 / 82.65 / 68.90 |
+
+  - Reported, not part of the rule: the IoU head against the binary head with the same decode
+    (`compare_A9-fh-iou-core_vs_A3-fh-h1p3-core.json`): Car +0.37 [−0.96, +4.23], Pedestrian
+    −0.86 [−1.91, −0.36], Cyclist −11.69 [−13.52, −9.27], mAP −4.06 [−5.15, −1.88]. The binary
+    head against LiDAR-only (`compare_A3-fh-h1p3-core_plain.json`): Car −1.02, Pedestrian −1.17,
+    Cyclist +6.05 [−1.85, +8.48], mAP +1.29, as in A3 (its cyclist gain reversed on val, F1).
+  - **Reading.**
+    - The overlap target made the head worse than the binary head it replaced: slightly for
+      pedestrians, whose interval is below zero, and by about 12 AP for cyclists, in both seeds.
+    - Untested explanation: the decode picks each box's class by the largest per-class score, so
+      scoring by overlap changes labels as well as ranking. Cyclists, the rarest class, get the
+      weakest positive targets.
+    - The second stage has now re-scored the LiDAR's boxes four ways (A3, A6, A7, A9) without a
+      dev gain clear of the drive-to-drive spread. The camera's only clear pedestrian gain came
+      from early fusion (A8), which failed on cyclists and with the camera off.
+  - The roadmap's last Phase 3 step, a stronger LiDAR model (pedestrians are 48.34 on val, below
+    55), changes the spec, so it is the owner's decision.
