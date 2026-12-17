@@ -952,3 +952,51 @@ sequences, so no number below is a score, and nothing here is chosen from it.
       from early fusion (A8), which failed on cyclists and with the camera off.
   - The roadmap's last Phase 3 step, a stronger LiDAR model (pedestrians are 48.34 on val, below
     55), changes the spec, so it is the owner's decision.
+
+## A10 — box painting, second try: pedestrian paint only, half the frames unpainted (written 2026-12-17, before any run)
+- **Where the idea came from.** A8 on dev: painting gave pedestrians +3.24 [+1.88, +4.20] over P3.
+  It failed because cyclists fell 5.38 and because the model leaned on the paint, so with the
+  camera off pedestrians fell 7.06 below P3. Dev suggested this variant, so it is tested on fresh
+  seeds for both arms.
+- **Hypothesis.** Two changes, each aimed at one of A8's failures:
+  - **pedestrian paint only.** Points become x, y, z, intensity, pedestrian
+    (`model.num_point_features: 5`). Car paint added nothing in A8 (+0.03), and cyclist paint
+    comes from the camera's weakest class. With no cyclist channel, the detector cannot learn to
+    trust it;
+  - **paint dropout 50%** (A8: 20%). Half the training frames have their paint set to zero, so the
+    detector must also learn to find pedestrians without the camera.
+
+  Expected: a smaller pedestrian gain than A8's, cyclists near P3, and with the camera off, every
+  class near P3.
+- **Fixed before the runs:** everything else is A8's:
+  - the same 2D detection caches: train_core cross-fitted by A6's fold cameras, dev by the
+    train_core camera;
+  - boxes from 0.1, a point's value the highest pedestrian box score at its pixel;
+  - pasted objects painted from their source frame;
+  - P3's recipe, 80 epochs.
+- **Arms.** Fresh seeds 2 and 3 for both arms. A: P3, `B3-pp-p3-core-s{2,3}` (`experiments.sh p3
+  <seed>`). B: `A10-pp-paintped-core-s{2,3}` (`experiments.sh a10 <seed>`).
+- **Dev rule.** A8's, unchanged: two-seed means, paired drive-level bootstrap (24 dev drives,
+  1000 resamples, `compare_arms.py --min-gain mAP=0 Pedestrian=1.5 --max-drop Car=1.0
+  Pedestrian=1.0 Cyclist=1.0 --no-map-interval`). Adopt B if all hold:
+  1. Pedestrian B − A ≥ +1.5 AP, with its 95% interval above zero;
+  2. mAP B − A ≥ 0;
+  3. no class below A by more than 1.0 AP;
+  4. robustness: at 50% point dropout (camera on), B loses less than 8% of its mAP; with the
+     camera off (paint zero, `evaluate.py --no-paint`), every class is within 1.0 AP of A.
+- **If adopted:** A8's plan, with one paint channel:
+  - the final model `F2-pp-paintped-train-s0` (train cross-fitted by the train-fold cameras, val
+    painted by v1.2.0's camera);
+  - the head retrained on it, every class passed through; pedestrians' tracker input re-chosen;
+  - val scored once, under A8's shipping rule (val mAP ≥ 63.31; camera off, every class within
+    1.0 of v1.2's LiDAR-only; < 8% lost at 50% point dropout);
+  - at run time the TensorRT pillar plugin reads five floats per point.
+- **If not adopted:** recorded here and in ADR-001; nothing ships. The owner may then consider a
+  stronger LiDAR model (a spec change, the owner's decision).
+- **Limitations, stated now:**
+  - The two changes are tested together. If B fails, the result cannot say which change hurt.
+  - The LiDAR seeds are fresh, but the dev drives are the ones that suggested the variant. Val is
+    the real confirmation.
+  - A8's limitations still hold: box paint covers the background inside a box; the camera that
+    paints dev saw twice the frames of the fold cameras; and with 24 drives, an effect needs
+    about 3 AP for its interval to clear zero.
