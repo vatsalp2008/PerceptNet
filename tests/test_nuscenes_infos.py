@@ -353,3 +353,28 @@ def test_one_nuscenes_training_epoch_and_validation(nusc, tmp_path):
 
     saved = yaml.safe_load((out / "config.yaml").read_text())
     assert saved["model"]["velocity"] is True and saved["dataset"]["type"] == "nuscenes"
+
+
+def test_devkit_check_writes_global_frame_submission(nusc, tmp_path):
+    import importlib.util
+
+    recs = records(nusc)
+    infos = tmp_path / "val.pkl"
+    with open(infos, "wb") as f:
+        pickle.dump(recs, f)
+    spec = importlib.util.spec_from_file_location("nuscenes_devkit_check", REPO / "scripts/nuscenes_devkit_check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "chk"
+    mod.main(["--root", str(nusc), "--infos", str(infos), "--version", "v1.0-test", "--out-dir", str(out)])
+    sub = json.loads((out / "submission.json").read_text())["results"]
+    assert set(sub) == {"k0", "k1"} and "NDS" in json.loads((out / "ours.json").read_text())["summary"]
+    # a box at the ego origin facing forward lands at the ego pose, with its heading
+    ego = {"translation": POSES["k0"][0], "rotation": POSES["k0"][1]}
+    det = {"boxes_lidar": np.array([[0.0, 0.0, 1.0, 4.0, 2.0, 1.5, 0.0]]), "name": np.array(["car"], dtype=object),
+           "score": np.array([0.9]), "velocity": np.array([[1.0, 0.0]]), "attribute": np.array(["vehicle.moving"])}
+    row = mod.to_submission("k0", det, ego)[0]
+    np.testing.assert_allclose(row["translation"], [100.0, 200.0, 1.0], atol=1e-9)
+    np.testing.assert_allclose(row["rotation"], POSES["k0"][1], atol=1e-9)
+    np.testing.assert_allclose(row["velocity"], [math.cos(math.radians(30)), math.sin(math.radians(30))], atol=1e-9)
+    assert row["size"] == [2.0, 4.0, 1.5]                               # (w, l, h), as nuScenes stores sizes

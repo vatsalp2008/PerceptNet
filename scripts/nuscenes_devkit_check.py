@@ -1,16 +1,17 @@
 #!/usr/bin/env python
-"""Check our nuScenes metrics against the official devkit (ADR-013, as ADR-008 does for KITTI).
+"""Check our nuScenes metrics against the official devkit (ADR-013, as ADR-008 does for KITTI). Step 1.
 
-    python scripts/nuscenes_devkit_check.py --root /path/to/nuscenes \\
+    python scripts/nuscenes_devkit_check.py --root /path/to/nuscenes \
         --infos /path/to/nuscenes/perceptnet/nuscenes_infos_nuscenes_val.pkl --out-dir /tmp/devkit_check
+    # then, in an environment with nuscenes-devkit (it needs nothing from this project):
+    python scripts/nuscenes_devkit_eval.py --root /path/to/nuscenes --out-dir /tmp/devkit_check
 
 Builds seeded synthetic detections for every val keyframe from its ground truth: most objects found
-with jittered position, size, heading and velocity, some missed, plus false positives near and far,
-with scores that favour the real ones. Scores them with ``perceptnet.evaluation.nuscenes_metrics``
-in the vehicle frame, writes them as a devkit submission in the global frame, and runs
-``nuscenes.eval.detection.evaluate.DetectionEval`` (``pip install nuscenes-devkit``) on it. Prints
-both side by side and exits non-zero if mAP or NDS differ by more than ``--tol`` points or a TP
-error by more than ``--tol-err``. ``--ours-only`` skips the devkit (no install needed).
+with jittered position, size, heading and velocity, some missed, plus false positives anywhere in
+range, with scores that favour the real ones. Scores them with ``perceptnet.evaluation.nuscenes_metrics``
+in the vehicle frame (``ours.json``) and writes them as a devkit submission in the global frame
+(``submission.json``; ego poses from the tables). ``nuscenes_devkit_eval.py`` runs the devkit on the
+submission and compares.
 """
 
 from __future__ import annotations
@@ -30,9 +31,6 @@ from perceptnet.data.nuscenes_dataset import quaternion_to_matrix  # noqa: E402
 from perceptnet.data.nuscenes_infos import DETECTION_CLASSES  # noqa: E402
 from perceptnet.data.nuscenes_native import NuScenesNativeDataset  # noqa: E402
 from perceptnet.evaluation.nuscenes_metrics import default_attribute, nuscenes_eval  # noqa: E402
-
-ERRORS = {"ATE": "trans_err", "ASE": "scale_err", "AOE": "orient_err", "AVE": "vel_err", "AAE": "attr_err"}
-
 
 def synthetic_detections(gt: dict, rng: np.random.Generator) -> dict:
     """Detections built from one keyframe's ground truth (see the module docstring)."""
@@ -60,7 +58,10 @@ def synthetic_detections(gt: dict, rng: np.random.Generator) -> dict:
     boxes = np.asarray(boxes, dtype=float).reshape(-1, 7)
     vel = np.asarray(vel, dtype=float).reshape(-1, 2)
     names = np.asarray(names, dtype=object)
-    return {"name": names, "boxes_lidar": boxes, "score": np.asarray(scores, dtype=float), "velocity": vel,
+    scores = np.asarray(scores, dtype=float)
+    keep = np.argsort(-scores, kind="stable")[:500]          # the benchmark's limit per keyframe
+    boxes, vel, names, scores = boxes[keep], vel[keep], names[keep], scores[keep]
+    return {"name": names, "boxes_lidar": boxes, "score": scores, "velocity": vel,
             "attribute": np.array([default_attribute(n, v) for n, v in zip(names, vel)], dtype=object)}
 
 
@@ -97,9 +98,6 @@ def main(argv=None):
     p.add_argument("--version", default="v1.0-trainval")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--tol", type=float, default=0.2, help="largest mAP / NDS difference allowed (points)")
-    p.add_argument("--tol-err", type=float, default=0.01, help="largest TP-error difference allowed")
-    p.add_argument("--ours-only", action="store_true")
     args = p.parse_args(argv)
 
     ds = NuScenesNativeDataset(args.root, args.infos)
@@ -111,46 +109,18 @@ def main(argv=None):
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "ours.json").write_text(json.dumps(ours, indent=2, default=float))
-    if args.ours_only:
-        return
+    from perceptnet.data.nuscenes_infos import NuScenesTables
 
-    from nuscenes import NuScenes
-    from nuscenes.eval.detection.config import config_factory
-    from nuscenes.eval.detection.evaluate import DetectionEval
-
-    nusc = NuScenes(version=args.version, dataroot=args.root, verbose=False)
+    tables = NuScenesTables(args.root, args.version)
     results = {}
     for g, d in zip(gts, dts):
         token = g["frame_id"]
-        sd = nusc.get("sample_data", nusc.get("sample", token)["data"]["LIDAR_TOP"])
-        results[token] = to_submission(token, d, nusc.get("ego_pose", sd["ego_pose_token"]))
-    sub = out / "submission.json"
-    sub.write_text(json.dumps({"meta": {"use_camera": False, "use_lidar": True, "use_radar": False, "use_map": False,
-                                        "use_external": False}, "results": results}))
-    ev = DetectionEval(nusc, config=config_factory("detection_cvpr_2019"), result_path=str(sub), eval_set="val",
-                       output_dir=str(out / "devkit"), verbose=False)
-    metrics, _ = ev.evaluate()
-    dk = metrics.serialize()
-    (out / "devkit.json").write_text(json.dumps(dk, indent=2, default=float))
-
-    bad = []
-    rows = [f"{'':22s} {'ours':>8s} {'devkit':>8s}"]
-
-    def compare(label, a, b, tol):
-        rows.append(f"{label:22s} {a:8.3f} {b:8.3f}")
-        if not (np.isnan(a) and np.isnan(b)) and not abs(a - b) <= tol:
-            bad.append(label)
-
-    compare("mAP", ours["summary"]["mAP"], 100 * dk["mean_ap"], args.tol)
-    compare("NDS", ours["summary"]["NDS"], 100 * dk["nd_score"], args.tol)
-    for name, key in ERRORS.items():
-        compare(f"m{name}", ours["summary"][f"m{name}"], dk["tp_errors"][key], args.tol_err)
-    for c in DETECTION_CLASSES:
-        compare(f"AP {c}", ours["classes"][c]["mAP"], 100 * dk["mean_dist_aps"][c], args.tol)
-    print("\n".join(rows))
-    if bad:
-        raise SystemExit(f"our metric differs from the devkit on: {', '.join(bad)}")
-    print("our nuScenes metric agrees with the devkit")
+        ego = tables.ego_pose[tables.lidar_key[token]["ego_pose_token"]]
+        results[token] = to_submission(token, d, ego)
+    (out / "submission.json").write_text(json.dumps({"meta": {"use_camera": False, "use_lidar": True,
+                                                              "use_radar": False, "use_map": False,
+                                                              "use_external": False}, "results": results}))
+    print(f"wrote {out / 'ours.json'} and {out / 'submission.json'}; now run scripts/nuscenes_devkit_eval.py")
 
 
 if __name__ == "__main__":
