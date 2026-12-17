@@ -97,9 +97,17 @@ nuScenes' official detection benchmark:
   (1 − min(1, error))) / 10;
 - AP for night scenes and for rain scenes (from the scene descriptions), the per-condition result
   the roadmap asks for;
-- **a check against the official devkit.** One model's detections are scored by both our code and
-  `nuscenes-devkit`, and must agree, as the KITTI metric is checked against KITTI's devkit
-  (ADR-008).
+- **a check against the official devkit,** as the KITTI metric is checked against KITTI's devkit
+  (ADR-008). `scripts/nuscenes_devkit_check.py` builds seeded synthetic detections for all 6,019
+  val keyframes; `scripts/nuscenes_devkit_eval.py` scores them with `nuscenes-devkit` and
+  compares. **Passed on 2026-12-17:** mAP 50.778 and NDS 53.04 both ways, and every TP error and
+  per-class AP equal to within 0.001. Getting there took four fixes, each now in the metric:
+  - the devkit scores barrier headings modulo pi;
+  - it measures ranges and center distances on the world's ground plane, not the vehicle's
+    tilted plane;
+  - its range limits are strict;
+  - its bicycle-rack test is 3D.
+- The final model's detections are also scored by the devkit, as N1 states.
 
 **6. Reference.** Published PointPillars results on nuScenes val, checked on 2026-12-17:
 
