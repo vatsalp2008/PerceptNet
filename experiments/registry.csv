@@ -25,3 +25,7 @@ A8-pp-paint-core-s0,A8,pp,paint,train_core,dev,0,done,72.31,55.66,64.87,64.28,bo
 A8-pp-paint-core-s1,A8,pp,paint,train_core,dev,1,done,73.07,56.70,73.81,67.86,box painting (cross-fitted 2D boxes); paint zeroed 71.81 / 42.90 / 76.90; -6% at 50% dropout; not adopted
 A9-fh-iou-core-s0,A9,fh,iou,train_core,dev,0,done,71.93,49.15,70.11,63.73,IoU score target on B3-pp-p3-core-s0; plain decode (H1p3 72.67 / 50.28 / 78.86); -5% at 50% dropout; not adopted
 A9-fh-iou-core-s1,A9,fh,iou,train_core,dev,1,done,72.08,52.86,68.03,64.33,IoU score target on B3-pp-p3-core-s1; plain decode (H1p3 70.60 / 53.46 / 82.65); -7% at 50% dropout; not adopted
+B3-pp-p3-core-s2,B3,pp,p3,train_core,dev,2,done,73.06,57.88,76.31,69.08,A10's baseline arm (fresh seed); LiDAR-only -6% at 50% dropout
+B3-pp-p3-core-s3,B3,pp,p3,train_core,dev,3,done,73.27,54.57,71.81,66.55,A10's baseline arm (fresh seed); LiDAR-only -10% at 50% dropout
+A10-pp-paintped-core-s2,A10,pp,paintped,train_core,dev,2,done,72.55,56.55,76.93,68.68,pedestrian-only box painting + 50% paint dropout; paint zeroed 72.56 / 52.32 / 76.81; -7% at 50% dropout; not adopted
+A10-pp-paintped-core-s3,A10,pp,paintped,train_core,dev,3,done,73.59,57.16,74.35,68.37,pedestrian-only box painting + 50% paint dropout; paint zeroed 73.76 / 51.39 / 74.90; -6% at 50% dropout; not adopted

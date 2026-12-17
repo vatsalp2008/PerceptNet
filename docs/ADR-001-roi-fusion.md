@@ -184,3 +184,15 @@ from IoU 0.25 to 0.75, OpenPCDet's `roi_iou`) instead of object or not
   `configs/fusion.yaml`.
 - The second stage has now re-scored the LiDAR's boxes four ways (A3, A6, A7, A9) with no dev gain
   that clears the spread between drives.
+
+## Update: box painting, pedestrians only (plan A10, December 2026)
+A10 repeated A8 with one paint column, pedestrians, and half the training frames unpainted
+(`painting.channels: Pedestrian`, `model.num_point_features: 5`), on fresh seeds for both arms.
+
+- **Not adopted** (`experiments/hypotheses.md`, A10). On dev the cyclist loss of A8 is gone
+  (+1.58 over P3), but the pedestrian gain shrank to +0.63 AP, with an interval of [−1.33, +2.30].
+  With the paint zeroed, pedestrians fall 4.37 below P3.
+- Shipping stays as in v1.2. The pedestrian-only option stays in the code
+  (`painting.channels`), with painting switched off.
+- Box painting has had two tries; neither passed both the gain rule and the camera-off check.
+

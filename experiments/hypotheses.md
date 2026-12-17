@@ -1001,6 +1001,47 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     paints dev saw twice the frames of the fold cameras; and with 24 drives, an effect needs
     about 3 AP for its interval to clear zero.
 
+- **Outcome (2026-12-17): not adopted.** Rules 2 and 3 and the 50% dropout check hold. Rule 1
+  and the camera-off check fail. Nothing ships.
+  - The rule (`outputs/eval/compare_A10-pp-paintped-core.json`; Moderate 3D AP R40, two-seed means,
+    740 dev frames, 24 drives):
+
+    | | P3 | Painted (pedestrian) | Painted − P3 | 95% interval | Most a class may drop |
+    |---|---|---|---|---|---|
+    | Car | 73.17 | 73.07 | −0.10 | [−1.52, +0.88] | 1.0 |
+    | Pedestrian | 56.22 | 56.86 | +0.63 | [−1.33, +2.30] | 1.0 |
+    | Cyclist | 74.06 | 75.64 | +1.58 | [+0.15, +2.37] | 1.0 |
+    | mAP | 67.82 | 68.52 | +0.70 | [−0.17, +1.25] | — |
+
+    1. Pedestrian +0.63 < +1.5, and its interval includes zero: fails.
+    2. mAP +0.70 ≥ 0: holds.
+    3. No class more than 1.0 below P3 (Car −0.10): holds.
+    4. 50% point dropout costs 7% and 6% of mAP (< 8%): holds. Camera off
+       (`compare_A10-pp-paintped-core_camoff.json`, painted model with the paint zeroed − P3): Car
+       −0.01 [−1.42, +0.97], Pedestrian −4.37 [−5.49, −2.85], Cyclist +1.79 [+0.44, +2.60], mAP
+       −0.86 [−1.57, −0.28]. Pedestrians are more than 1.0 below P3: fails.
+  - Per seed (Car / Pedestrian / Cyclist / mAP):
+
+    | Seed | P3 | Painted | Painted, camera off | Painted, 50% of points dropped |
+    |---|---|---|---|---|
+    | 2 | 73.06 / 57.88 / 76.31 / 69.08 | 72.55 / 56.55 / 76.93 / 68.68 | 72.56 / 52.32 / 76.81 / 67.23 | 67.49 / 53.84 / 70.33 / 63.89 (−7%) |
+    | 3 | 73.27 / 54.57 / 71.81 / 66.55 | 73.59 / 57.16 / 74.35 / 68.37 | 73.76 / 51.39 / 74.90 / 66.68 | 66.32 / 53.69 / 72.47 / 64.16 (−6%) |
+
+  - **Reading.**
+    - The cyclist loss is gone. Without a cyclist channel, cyclists are 1.58 above P3 (A8: 5.38
+      below). Both changes were made together, so this cannot say which one did it.
+    - The pedestrian gain mostly went with it: +0.63, −1.33 in seed 2 and +2.59 in seed 3. A8's
+      +3.24 was on seeds 0 and 1. P3 alone ranges from 50.46 to 57.88 pedestrian AP over the four
+      seeds, so two seeds cannot separate a gain of a point or two from the seed.
+    - The model still leans on the paint. With the paint zeroed, pedestrians fall 4.37 below P3
+      (A8: 7.06), although half the training frames had none. A camera outage would still cost
+      pedestrians more than today's LiDAR-only model.
+    - Box painting has now had two tries under the same rule. Neither gives a pedestrian gain that
+      survives the camera-off check.
+  - **Next (the owner's decision).** As written above, nothing ships. The remaining pedestrian
+    option in the roadmap is a stronger LiDAR model, which changes the spec (it names
+    PointPillars).
+
 ## N1 — the first nuScenes model (written 2026-12-17, before any full run)
 - **What.** ADR-013's model exactly as configured (`configs/nuscenes_pointpillars.yaml`, commit
   edb8d5c): PointPillars on ten sweeps with a velocity output, the 10 detection classes, no GT
