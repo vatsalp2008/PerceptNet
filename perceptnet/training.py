@@ -274,15 +274,28 @@ def jitter_boxes(boxes: torch.Tensor, copies: int, std: Sequence[float], generat
     return b
 
 
+SCORE_TARGETS = ("binary", "iou")
+
+
 def fusion_targets(proposals: torch.Tensor, gt_boxes: torch.Tensor, gt_labels: torch.Tensor,
-                   num_classes: int, fg_iou: Sequence[float], bg_iou: Sequence[float]) -> dict:
+                   num_classes: int, fg_iou: Sequence[float], bg_iou: Sequence[float],
+                   score_target: str = "binary", iou_ramp: Sequence[float] = (0.25, 0.75)) -> dict:
     """Classification / regression targets for second-stage proposals.
 
     Each proposal takes the GT with the highest 3D IoU. Above that GT's class
-    ``fg_iou`` it is foreground (one-hot target, regressed toward the GT); below
-    ``bg_iou`` it is background (all-zero target); in between it is ignored.
-    Background proposals are what teach the head to *reject* LiDAR false positives.
+    ``fg_iou`` it is foreground (regressed toward the GT); below ``bg_iou`` it is
+    background; in between it is ignored. Background proposals are what teach the
+    head to *reject* LiDAR false positives.
+
+    ``score_target`` sets the class target. ``"binary"``: 1 for the matched GT's class
+    on foreground, all zero on background (v1.0 to v1.2's heads). ``"iou"`` (plan A9):
+    the matched GT's class gets ``clamp((IoU - lo) / (hi - lo), 0, 1)`` with
+    ``iou_ramp = (lo, hi)`` (OpenPCDet's ``roi_iou``), the others 0, and no proposal is
+    ignored, so the score learns how well the box overlaps the object. Box regression
+    still uses ``fg_iou``.
     """
+    if score_target not in SCORE_TARGETS:
+        raise ValueError(f"score_target must be one of {SCORE_TARGETS}, got {score_target!r}")
     from perceptnet.geometry.rotated_torch import iou_3d_cross
     from perceptnet.models.target_assigner import encode_box_residuals
 
@@ -303,9 +316,16 @@ def fusion_targets(proposals: torch.Tensor, gt_boxes: torch.Tensor, gt_labels: t
     fg_thr = torch.as_tensor(fg_iou, dtype=torch.float32, device=dev)[matched_cls]
     bg_thr = torch.as_tensor(bg_iou, dtype=torch.float32, device=dev)[matched_cls]
     fg = best_iou >= fg_thr
-    ignore = (best_iou >= bg_thr) & ~fg
-    cls_target[fg, matched_cls[fg]] = 1.0
-    cls_weight[ignore] = 0.0
+    if score_target == "iou":
+        lo, hi = float(iou_ramp[0]), float(iou_ramp[1])
+        if not hi > lo:
+            raise ValueError(f"iou_ramp must rise, got {list(iou_ramp)}")
+        rows = torch.arange(n, device=dev)
+        cls_target[rows, matched_cls] = ((best_iou - lo) / (hi - lo)).clamp(0.0, 1.0)
+    else:
+        ignore = (best_iou >= bg_thr) & ~fg
+        cls_target[fg, matched_cls[fg]] = 1.0
+        cls_weight[ignore] = 0.0
     reg_mask = fg
     if fg.any():
         reg_target[fg] = encode_box_residuals(gt[best_gt[fg]], props[fg])

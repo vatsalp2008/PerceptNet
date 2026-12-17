@@ -199,7 +199,8 @@ def main(argv=None):
             return None
         fused = head(feats, roi, camera_available=roi is not None, image_valid=valid)
         targets = fusion_targets(boxes, sample["boxes_3d"], sample["labels"], len(classes),
-                                 tgt["fg_iou"], tgt["bg_iou"])
+                                 tgt["fg_iou"], tgt["bg_iou"], tgt.get("score_target", "binary"),
+                                 tgt.get("iou_ramp", (0.25, 0.75)))
         return fusion_loss(fused, targets, tcfg.get("box_weight", 1.0), pos_weight=tcfg.get("pos_weight"))
 
     if args.smoke:

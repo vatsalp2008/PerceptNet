@@ -37,6 +37,11 @@ fusion:
 targets:
   fg_iou: [0.6, 0.5, 0.5]
   bg_iou: [0.45, 0.35, 0.35]
+  # the head's class target (perceptnet.training.fusion_targets): binary (1 on foreground, 0 on background,
+  # ignored in between; v1.2's head) or iou (plan A9: rises from 0 at iou_ramp[0] to 1 at iou_ramp[1], so the score
+  # predicts how well the box overlaps the object; no proposal ignored)
+  score_target: binary
+  iou_ramp: [0.25, 0.75]
   gt_jitter: 4                                    # noisy copies of each GT added as proposals
   jitter_min_points: 5                            # ... only of GTs with at least this many points (0 = all;
                                                   # v1.0.0: 0). v1.2's head (A3's H1): 5

@@ -47,12 +47,14 @@
 #       run A8-pp-paint-core-s<seed>
 #   f8  A8's final model: f3 with box painting, train cross-fitted, val by v1.2.0's camera;
 #       run F2-pp-paint-train-s<seed>
+#   a9  A9: h1p3 with the IoU score target (the head's score predicts the box's overlap with the object);
+#       run A9-fh-iou-core-s<seed>; scored on dev by head_dev_eval.sbatch
 # Runs land in $RUNS/<run> with run = <phase>-<model>-<arm>-<split>-s<seed>: phase B1, B3 for p3 / p4,
 # A2 for the CenterPillar arms (model cp; pp otherwise), A3 for the fusion heads (model fh), F1 for
 # the final models (fh's run is F1-fh-h1-train-s<seed>: the h1 recipe).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ARM=${1:?arm: prep, rings, cam_f, paint, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, a8, f3, f8, fh or fx}; shift
+ARM=${1:?arm: prep, rings, cam_f, paint, p0, p1, p3, p4, b2, c1, c1s, c3, h0, h1, h1p3, x1, x7, a8, a9, f3, f8, fh or fx}; shift
 
 if [ "$ARM" = cam_f ]; then
   WHICH=${1:?cam_f needs core or train}; shift
@@ -116,11 +118,13 @@ if [ "$ARM" = rings ]; then
 fi
 
 SEED=${1:?seed}; shift
-if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] || [ "$ARM" = x1 ] || [ "$ARM" = x7 ] || [ "$ARM" = fx ]; then
+if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] || [ "$ARM" = x1 ] || [ "$ARM" = x7 ] || [ "$ARM" = fx ] \
+    || [ "$ARM" = a9 ]; then
   R=${RUNS:-/scratch/$USER/perceptnet_runs}
   RUN=A3-fh-$ARM-core-s$SEED
   FOLDS=""
   [ "$ARM" = h1p3 ] && LIDAR_RUN=B3-pp-p3-core-s$SEED
+  if [ "$ARM" = a9 ]; then LIDAR_RUN=B3-pp-p3-core-s$SEED; RUN=A9-fh-iou-core-s$SEED; fi
   if [ "$ARM" = x1 ] || [ "$ARM" = x7 ]; then
     LIDAR_RUN=B3-pp-p3-core-s$SEED
     RUN=A6-fh-x1p3-core-s$SEED
@@ -145,6 +149,7 @@ if [ "$ARM" = h0 ] || [ "$ARM" = h1 ] || [ "$ARM" = h1p3 ] || [ "$ARM" = fh ] ||
   export EXTRA="--lidar-config $R/$LIDAR_RUN/config.yaml --seed $SEED"
   # configs/fusion.yaml is H1's recipe (v1.2's head); H0 is v1.0.0's
   [ "$ARM" = h0 ] && EXTRA+=" --set train.point_dropout_prob=0 targets.jitter_min_points=0"
+  [ "$ARM" = a9 ] && EXTRA+=" --set targets.score_target=iou"
   [ -n "$FOLDS" ] && EXTRA+=" $FOLDS"
   echo "$RUN: $EXTRA (LiDAR $LIDAR_RUN, camera $CAMERA_WEIGHTS)"
   exec bash cluster/explorer/launch.sh cluster/explorer/train_fusion.sbatch -J "pn_fus_${ARM}s${SEED}" "$@"

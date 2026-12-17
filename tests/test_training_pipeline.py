@@ -142,6 +142,36 @@ def test_fusion_targets_fg_bg_ignore():
     assert torch.isfinite(loss["loss"]) and fused["cls_logits"].grad[1].abs().sum() == 0   # ignored row
 
 
+def test_fusion_targets_iou_score_target():
+    """A9: the class target rises with the proposal's IoU from 0.25 to 0.75; nothing is ignored."""
+    from perceptnet.geometry.rotated_torch import iou_3d_cross
+
+    gt = torch.tensor([[10.0, 0, -1, 3.9, 1.6, 1.56, 0.0], [20.0, 5, -1, 0.8, 0.6, 1.73, 0.0]])
+    props = torch.tensor([[10.0, 0, -1, 3.9, 1.6, 1.56, 0.0],     # IoU 1 with the car -> 1
+                          [11.2, 0, -1, 3.9, 1.6, 1.56, 0.0],     # IoU ~0.53 -> ~0.56 (ignored if binary)
+                          [20.2, 5, -1, 0.8, 0.6, 1.73, 0.0],     # pedestrian, IoU ~0.6
+                          [30.0, 0, -1, 3.9, 1.6, 1.56, 0.0]])    # IoU 0 -> 0
+    labels = torch.tensor([0, 1])
+    t = fusion_targets(props, gt, labels, 3, [0.6, 0.5, 0.5], [0.45, 0.35, 0.35], "iou", [0.25, 0.75])
+    iou = iou_3d_cross(props, gt).max(dim=1).values
+    want = ((iou - 0.25) / 0.5).clamp(0, 1)
+    assert torch.allclose(t["cls_target"][[0, 1], 0], want[[0, 1]]) and t["cls_target"][[0, 1], 1:].sum() == 0
+    assert torch.allclose(t["cls_target"][2, 1], want[2]) and t["cls_target"][2, [0, 2]].sum() == 0
+    assert t["cls_target"][3].sum() == 0 and t["cls_weight"].tolist() == [1.0] * 4
+    assert 0.0 < float(t["cls_target"][1, 0]) < 1.0
+    # box regression still uses fg_iou, exactly as with the binary target
+    b = fusion_targets(props, gt, labels, 3, [0.6, 0.5, 0.5], [0.45, 0.35, 0.35])
+    assert t["reg_mask"].tolist() == b["reg_mask"].tolist() and torch.equal(t["reg_target"], b["reg_target"])
+    fused = {"cls_logits": torch.zeros(4, 3, requires_grad=True), "box_refine": torch.zeros(4, 7, requires_grad=True)}
+    loss = fusion_loss(fused, t)
+    loss["loss"].backward()
+    assert torch.isfinite(loss["loss"]) and fused["cls_logits"].grad[1].abs().sum() > 0   # counted, not ignored
+    with pytest.raises(ValueError, match="score_target"):
+        fusion_targets(props, gt, labels, 3, [0.6, 0.5, 0.5], [0.45, 0.35, 0.35], "soft")
+    with pytest.raises(ValueError, match="iou_ramp"):
+        fusion_targets(props, gt, labels, 3, [0.6, 0.5, 0.5], [0.45, 0.35, 0.35], "iou", [0.5, 0.5])
+
+
 def test_jitter_boxes_shape_and_spread():
     gt = torch.tensor([[10.0, 0, -1, 3.9, 1.6, 1.56, 0.0]])
     j = jitter_boxes(gt, 50, [0.25, 0.25, 0.1, 0.08, 0.08, 0.08, 0.15], torch.Generator().manual_seed(0))
