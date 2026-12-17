@@ -1,0 +1,164 @@
+{
+  "description": "Held-out dev split of whole nuScenes train scenes (ADR-013, ADR-009); train_core = train minus dev. Selection balances the shares of keyframes, of each class's objects (with LiDAR points), of night and rain keyframes and of each location's keyframes against the target fraction; every location appears.",
+  "generator": "scripts/make_nuscenes_dev.py",
+  "seed": 0,
+  "fraction": 0.1,
+  "tolerance": 0.01,
+  "restarts": 12,
+  "keys": [
+    "frames",
+    "car",
+    "truck",
+    "construction_vehicle",
+    "bus",
+    "trailer",
+    "barrier",
+    "motorcycle",
+    "bicycle",
+    "pedestrian",
+    "traffic_cone",
+    "night",
+    "rain",
+    "loc:boston-seaport",
+    "loc:singapore-hollandvillage",
+    "loc:singapore-onenorth",
+    "loc:singapore-queenstown"
+  ],
+  "weights": [
+    1.0,
+    1.0,
+    1.0,
+    2.0,
+    2.0,
+    2.0,
+    1.0,
+    2.0,
+    2.0,
+    1.0,
+    1.0,
+    2.0,
+    2.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "inputs_sha256": {
+    "nuscenes_infos_nuscenes_train.pkl": "7dcdcd320ef567d573d9acfc317962e1432b9a95a0e377c04794b0717ab2f988"
+  },
+  "scenes": {
+    "dev": 70,
+    "train_core": 630
+  },
+  "dev_shares": {
+    "frames": 0.1002,
+    "car": 0.0999,
+    "truck": 0.0995,
+    "construction_vehicle": 0.0998,
+    "bus": 0.1,
+    "trailer": 0.0995,
+    "barrier": 0.1,
+    "motorcycle": 0.1001,
+    "bicycle": 0.1002,
+    "pedestrian": 0.1002,
+    "traffic_cone": 0.1001,
+    "night": 0.0963,
+    "rain": 0.1016,
+    "loc:boston-seaport": 0.1004,
+    "loc:singapore-hollandvillage": 0.1005,
+    "loc:singapore-onenorth": 0.101,
+    "loc:singapore-queenstown": 0.0984
+  },
+  "train_core_class_statistics": {
+    "car": {
+      "count": 278674,
+      "size": [
+        4.64,
+        1.96,
+        1.74
+      ],
+      "z": 0.92
+    },
+    "truck": {
+      "count": 55504,
+      "size": [
+        6.99,
+        2.53,
+        2.87
+      ],
+      "z": 1.55
+    },
+    "construction_vehicle": {
+      "count": 9593,
+      "size": [
+        6.52,
+        2.85,
+        3.18
+      ],
+      "z": 1.64
+    },
+    "bus": {
+      "count": 10703,
+      "size": [
+        11.19,
+        2.95,
+        3.48
+      ],
+      "z": 1.93
+    },
+    "trailer": {
+      "count": 16345,
+      "size": [
+        12.42,
+        2.93,
+        3.87
+      ],
+      "z": 2.08
+    },
+    "barrier": {
+      "count": 94539,
+      "size": [
+        0.49,
+        2.51,
+        0.99
+      ],
+      "z": 0.61
+    },
+    "motorcycle": {
+      "count": 7716,
+      "size": [
+        2.1,
+        0.77,
+        1.47
+      ],
+      "z": 0.87
+    },
+    "bicycle": {
+      "count": 7172,
+      "size": [
+        1.7,
+        0.61,
+        1.31
+      ],
+      "z": 0.81
+    },
+    "pedestrian": {
+      "count": 144667,
+      "size": [
+        0.73,
+        0.67,
+        1.77
+      ],
+      "z": 1.05
+    },
+    "traffic_cone": {
+      "count": 55374,
+      "size": [
+        0.41,
+        0.4,
+        1.08
+      ],
+      "z": 0.57
+    }
+  }
+}
