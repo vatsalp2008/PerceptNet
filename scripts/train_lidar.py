@@ -106,6 +106,18 @@ def evenly_spaced(ids, n):
     return [ids[i] for i in idx]
 
 
+def check_scene_overlap(train_name, val_name, train_scenes, val_scenes):
+    """Refuse a val split that shares only some scenes with the train split (a mistake). One wholly
+    inside it is a final run on the full train split, as on KITTI (dev is inside train): its scores
+    show progress only. Returns whether the val split is held out."""
+    shared = set(train_scenes) & set(val_scenes)
+    if shared and shared != set(val_scenes):
+        raise ValueError(f"{train_name} and {val_name} share {len(shared)} scenes")
+    if shared:
+        print(f"note: {val_name} is inside {train_name}: its scores show progress only, they are not held out")
+    return not shared
+
+
 def build_nuscenes_datasets(args, cfg_dict, pp_cfg):
     """The native nuScenes model's datasets (ADR-013): records of the configured infos files,
     filtered to the split's scenes."""
@@ -116,8 +128,7 @@ def build_nuscenes_datasets(args, cfg_dict, pp_cfg):
     root = Path(args.data_root or ds["root"])
     records = [r for infos in ds["infos"] for r in load_records(root / infos)]
     train_scenes, val_scenes = set(read_scene_split(ds["train_split"])), set(read_scene_split(ds["val_split"]))
-    if train_scenes & val_scenes:
-        raise ValueError(f"{ds['train_split']} and {ds['val_split']} share scenes")
+    check_scene_overlap(ds["train_split"], ds["val_split"], train_scenes, val_scenes)
     train_recs = [r for r in records if r["scene"] in train_scenes]
     val_recs = [r for r in records if r["scene"] in val_scenes]
     if args.overfit is not None:

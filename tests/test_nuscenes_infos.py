@@ -378,3 +378,16 @@ def test_devkit_check_writes_global_frame_submission(nusc, tmp_path):
     np.testing.assert_allclose(row["rotation"], POSES["k0"][1], atol=1e-9)
     np.testing.assert_allclose(row["velocity"], [math.cos(math.radians(30)), math.sin(math.radians(30))], atol=1e-9)
     assert row["size"] == [2.0, 4.0, 1.5]                               # (w, l, h), as nuScenes stores sizes
+
+
+def test_scene_overlap_check():
+    """A val split inside the train split is a final run's progress monitor; a partial overlap is a mistake."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("train_lidar", REPO / "scripts/train_lidar.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.check_scene_overlap("tr", "va", {"a", "b"}, {"c"}) is True
+    assert mod.check_scene_overlap("tr", "dev", {"a", "b", "c"}, {"c"}) is False
+    with pytest.raises(ValueError, match="share 1 scenes"):
+        mod.check_scene_overlap("tr", "va", {"a", "b"}, {"b", "c"})
