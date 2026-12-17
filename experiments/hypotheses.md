@@ -850,3 +850,67 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     the camera off. Such a variant needs its own pre-registration. Fresh seeds for both arms would
     mean training two more P3 models, because these two seeds suggested the variant.
   - Phase 3 moves on to IoU-aware re-scoring, as planned.
+
+## A9 — IoU-aware re-scoring in the second stage (written 2026-12-16, before any run)
+- **Hypothesis.** The fusion head's score answers "is this an object?". It is trained to 1 above
+  `fg_iou` (0.6 / 0.5 / 0.5), to 0 below `bg_iou`, and ignored in between. KITTI's AP asks for
+  more: a box with IoU 0.45 against a pedestrian counts as a false positive at the 0.5 threshold,
+  yet it can score as high as a well-placed box. If the head's score is trained to predict the
+  box's overlap with the object instead, a soft target rising with IoU, then well-placed boxes
+  rank above poorly placed ones. OpenPCDet's KITTI model zoo reports an IoU-trained second stage
+  adding about 3–4 Moderate pedestrian AP to SECOND and to PointRCNN. Expected here: pedestrians
+  gain; cars change little; cyclists uncertain (about 110 Moderate cyclists on dev).
+- **Fixed before the runs:**
+  - Score target: each proposal takes the GT with the highest 3D IoU q, as today. That GT's class
+    gets the target clamp((q − 0.25) / 0.5, 0, 1); the other classes get 0. There is no ignore
+    band: every proposal counts. The ramp from 0.25 to 0.75 is OpenPCDet's (`roi_iou`,
+    `CLS_BG_THRESH` 0.25, `CLS_FG_THRESH` 0.75), the same for every class, not tuned here.
+    OpenPCDet matches each proposal only against GT of its own predicted class; here, as in
+    today's head, the best GT of any class is used.
+  - Box refinement is unchanged: regressed only for proposals above `fg_iou`.
+  - Everything else is H1's recipe (`configs/fusion.yaml`, v1.2's head): the train_core YOLO's
+    features, 20% camera dropout, point dropout in the head's scans, jittered GT copies, 20
+    epochs.
+  - Decode: the head's plain re-scoring for every class, i.e. per class the geometric mean of the
+    first-stage probability and the head's (now overlap-predicting) score, with the refined box.
+    This is the usual IoU-rectified score with equal weights. No per-class policy is chosen on
+    dev (`fusion.class_policy={}`).
+- **Arms.** Head seeds 0 and 1 on the P3 LiDAR models of the same seed: `A9-fh-iou-core-s{0,1}`
+  on `B3-pp-p3-core-s{0,1}` (`experiments.sh a9 <seed>`). Compared: LiDAR-only against fusion of
+  the same runs, as in A7. Reported, not part of the rule: A3's H1 heads on the same LiDAR models
+  (`A3-fh-h1p3-core-s{0,1}`) with the same plain decode, to show what the target itself changes.
+- **Dev rule.** Two-seed means, paired drive-level bootstrap (24 dev drives, 1000 resamples,
+  `compare_arms.py --modality-a lidar_only --modality-b fusion --min-gain mAP=0 Pedestrian=1.5
+  --max-drop Car=1.0 Pedestrian=1.0 Cyclist=1.0 --no-map-interval`, A8's rule). Adopt if all hold:
+  1. Pedestrian fusion − LiDAR-only ≥ +1.5 AP, with its 95% interval above zero;
+  2. mAP fusion − LiDAR-only ≥ 0;
+  3. no class below LiDAR-only by more than 1.0 AP;
+  4. at 50% point dropout, fusion loses less than 8% of its mAP (`robustness.py --split dev`).
+
+  The camera-off case needs no check: without an image the head passes the LiDAR detections
+  through (`fusion.no_camera: lidar`), exactly LiDAR-only.
+- **If adopted:**
+  - each class uses the re-scoring only if its own dev difference has a 95% interval above zero
+    (the rule `select_fusion_policy.py` applies since A6). The other classes pass through.
+    Pedestrians qualify by rule 1;
+  - the final head `F2-fh-iou-train-s0`: A9's recipe on F1's LiDAR model (`F1-pp-f3-train-s0`)
+    and v1.2.0's camera, with that policy and `no_camera: lidar`;
+  - the tracker: pedestrians already take the head's plain re-scoring (v1.2, A4b), now from the
+    new head. Track settings are re-tuned on the tuning sequences with the seed-0 train_core pair
+    (`tune_tracker.py`), as A4 tuned them;
+  - val is scored once: AP, loose IoU, the six robustness scenarios, the devkit check, tracking;
+  - **shipping rule:** a class ships re-scored only if its val fusion AP ≥ its v1.2 LiDAR-only val
+    AP (78.76 / 48.34 / 62.82) and val mAP ≥ 63.31. Pedestrian tracking MOTA on val must stay
+    within 1.0 of v1.2's 77.83. Otherwise every class stays passed through and nothing ships,
+    recorded as val-informed;
+  - run time: the head's ONNX and TensorRT engine are exported again. Inputs and outputs are
+    unchanged, so the node and the plugins are too.
+- **If not adopted:** recorded here and in ADR-001; nothing ships. The roadmap's last Phase 3 step
+  is a stronger LiDAR model, only if pedestrians are below 55 on val (v1.2: 48.34). It changes the
+  spec, so it is the owner's decision.
+- **Limitations, stated now:**
+  - With 24 dev drives an effect needs to be about 3 AP for its interval to clear zero (A7).
+  - The decoded score is a geometric mean with the first stage, so the head can only partly
+    re-rank the LiDAR's boxes.
+  - The camera features come from the train_core YOLO, which memorized its training frames (A6).
+    The IoU target does not depend on them, but the head still sees them.
