@@ -33,7 +33,12 @@ For the native nuScenes model (ADR-013) it is the official detection benchmark:
 - the nuScenes Detection Score, NDS = (5 mAP + sum over the five TP errors of (1 - min(1, error)))
   / 10, with mAP as a fraction;
 - bicycles and motorcycles inside a bicycle rack are left out (ground truth and detections), as
-  the devkit's ``filter_eval_boxes`` does, when the ground truth lists the racks (``bike_racks``).
+  the devkit's ``filter_eval_boxes`` does, when the ground truth lists the racks (``bike_racks``);
+- with the frame's ``ego_rotation`` in the ground truth (the vehicle frame's orientation in the
+  world), ranges and center distances are measured on the world's ground plane, as the devkit
+  does: on a slope the vehicle frame's x-y plane tilts, which moves boxes near a range limit;
+- barriers' heading error uses a period of pi (a barrier looks the same from both ends), as the
+  devkit's.
 
 Detections' attributes are not predicted by a network: :func:`default_attribute` derives them from
 the class and the predicted speed, as mmdetection3d does.
@@ -111,12 +116,21 @@ def _in_racks(boxes: np.ndarray, racks) -> np.ndarray:
         dx, dy = boxes[:, 0] - r[0], boxes[:, 1] - r[1]
         c, s = np.cos(-r[6]), np.sin(-r[6])
         lx, ly = dx * c - dy * s, dx * s + dy * c
-        inside |= (np.abs(lx) <= r[3] / 2) & (np.abs(ly) <= r[4] / 2)
+        inside |= (np.abs(lx) <= r[3] / 2) & (np.abs(ly) <= r[4] / 2) & (np.abs(boxes[:, 2] - r[2]) <= r[5] / 2)
     return inside
 
 
-def _in_range(boxes: np.ndarray, cls: str) -> np.ndarray:
-    return np.hypot(boxes[:, 0], boxes[:, 1]) <= CLASS_RANGE.get(cls, np.inf)
+def _ground_xy(boxes: np.ndarray, rotation=None) -> np.ndarray:
+    """Box centers' x, y on the world's ground plane (the devkit's), relative to the vehicle: the
+    vehicle-frame centers rotated by the frame's orientation, or as they are without one."""
+    if rotation is None or len(boxes) == 0:
+        return boxes[:, :2]
+    return boxes[:, :3] @ np.asarray(rotation, dtype=float)[:2].T
+
+
+def _in_range(boxes: np.ndarray, cls: str, rotation=None) -> np.ndarray:
+    xy = _ground_xy(boxes, rotation)
+    return np.hypot(xy[:, 0], xy[:, 1]) < CLASS_RANGE.get(cls, np.inf)       # strict, as the devkit
 
 
 def accumulate(gt_annos: Sequence[dict], dt_annos: Sequence[dict], cls: str, dist_th: float,
@@ -125,16 +139,18 @@ def accumulate(gt_annos: Sequence[dict], dt_annos: Sequence[dict], cls: str, dis
     distance threshold; ``None`` if the class has no ground truth to count. ``motion``: also the
     velocity and attribute errors (annotations then carry ``velocity``; ground truth ``attributes``,
     detections ``attribute``)."""
-    gts, gt_vel, gt_attr = [], [], []
+    gts, gt_xy, gt_vel, gt_attr = [], [], [], []
     for g in gt_annos:
         keep = np.asarray(g["name"]) == cls
         if "num_points" in g:
             keep &= np.asarray(g["num_points"]) > 0
         boxes = np.asarray(g["boxes_lidar"], dtype=float).reshape(-1, 7)
-        keep &= _in_range(boxes, cls)
+        rot = g.get("ego_rotation")
+        keep &= _in_range(boxes, cls, rot)
         if cls in TWO_WHEELERS:
             keep &= ~_in_racks(boxes, g.get("bike_racks"))
         gts.append(boxes[keep])
+        gt_xy.append(_ground_xy(boxes[keep], rot))
         if motion:
             gt_vel.append(np.asarray(g["velocity"], dtype=float).reshape(-1, 2)[keep])
             gt_attr.append(np.asarray(g["attributes"], dtype=object)[keep])
@@ -145,7 +161,7 @@ def accumulate(gt_annos: Sequence[dict], dt_annos: Sequence[dict], cls: str, dis
     for i, d in enumerate(dt_annos):
         keep = np.asarray(d["name"]) == cls
         boxes = np.asarray(d["boxes_lidar"], dtype=float).reshape(-1, 7)
-        keep &= _in_range(boxes, cls)
+        keep &= _in_range(boxes, cls, gt_annos[i].get("ego_rotation"))
         if cls in TWO_WHEELERS:
             keep &= ~_in_racks(boxes, gt_annos[i].get("bike_racks"))
         scores = np.asarray(d["score"], dtype=float)[keep]
@@ -161,7 +177,8 @@ def accumulate(gt_annos: Sequence[dict], dt_annos: Sequence[dict], cls: str, dis
     for score, i, box, vel, attr in preds:
         j = -1
         if len(gts[i]):
-            dist = np.hypot(gts[i][:, 0] - box[0], gts[i][:, 1] - box[1])
+            xy = _ground_xy(box[None], gt_annos[i].get("ego_rotation"))[0]
+            dist = np.hypot(gt_xy[i][:, 0] - xy[0], gt_xy[i][:, 1] - xy[1])
             dist[taken[i]] = np.inf
             k = int(np.argmin(dist))
             if dist[k] < dist_th:
@@ -171,9 +188,9 @@ def accumulate(gt_annos: Sequence[dict], dt_annos: Sequence[dict], cls: str, dis
         if j >= 0:
             taken[i][j] = True
             gt = gts[i][j]
-            errors["trans_err"].append(float(np.hypot(gt[0] - box[0], gt[1] - box[1])))
+            errors["trans_err"].append(float(dist[j]))
             errors["scale_err"].append(1.0 - scale_iou(gt[3:6], box[3:6]))
-            errors["orient_err"].append(yaw_diff(gt[6], box[6]))
+            errors["orient_err"].append(yaw_diff(gt[6], box[6], np.pi if cls == "barrier" else 2 * np.pi))
             if motion:
                 errors["vel_err"].append(float(np.hypot(*(gt_vel[i][j] - vel))))   # NaN without a velocity
                 want = str(gt_attr[i][j] or "")

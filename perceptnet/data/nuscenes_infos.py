@@ -191,6 +191,9 @@ def make_record(tables: NuScenesTables, token: str, max_sweeps: int = 10) -> dic
         "visibility": np.asarray(visibility, dtype=np.int64),
         "instance_tokens": np.asarray(instances, dtype=object),
         "bike_racks": np.asarray(racks, dtype=np.float32).reshape(-1, 7),
+        # the vehicle frame's orientation in the world (tilted on slopes): the devkit measures ranges and
+        # center distances on the world's ground plane, so the metric rotates by it (nuscenes_metrics)
+        "ego_rotation": quaternion_to_matrix(ego["rotation"]).astype(np.float32),
     }
 
 

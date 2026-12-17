@@ -142,3 +142,26 @@ def test_native_class_ranges():
     res = nuscenes_eval([native([far_cone], ["traffic_cone"], [[0.0, 0.0]])],
                         [det([far_cone], ["traffic_cone"], [[0.0, 0.0]])], ["traffic_cone"])
     assert res["classes"] == {}
+
+
+def test_devkit_details_barrier_heading_tilted_range_and_rack_height():
+    # a barrier detected facing the other way has no heading error (period pi, as the devkit)
+    flipped = np.array(BARRIER, dtype=float)
+    flipped[6] += np.pi
+    res = nuscenes_eval([native([BARRIER], ["barrier"], [[np.nan, np.nan]])],
+                        [det([flipped], ["barrier"], [[0.0, 0.0]])], ["barrier"])
+    assert res["classes"]["barrier"]["AOE"] == pytest.approx(0.0, abs=1e-9)
+    # on a 5-degree slope a truck 49.95 m ahead in the tilted vehicle frame is 50.0x m away on the
+    # ground plane: outside the 50 m range, as the devkit sees it
+    pitch = np.radians(5.0)
+    R = np.array([[np.cos(pitch), 0, -np.sin(pitch)], [0, 1, 0], [np.sin(pitch), 0, np.cos(pitch)]])
+    truck = [49.95, 0.0, -4.4, 7.0, 2.5, 2.9, 0.0]
+    g = native([truck], ["truck"], [[0.0, 0.0]])
+    assert nuscenes_eval([g], [det([truck], ["truck"], [[0.0, 0.0]])], ["truck"])["classes"]   # flat: counted
+    g["ego_rotation"] = R
+    assert np.hypot(*(R[:2] @ np.array(truck[:3]))) > 50.0
+    assert nuscenes_eval([g], [det([truck], ["truck"], [[0.0, 0.0]])], ["truck"])["classes"] == {}
+    # a bicycle above a rack's height is not in the rack
+    bike = [3.0, 3.0, 2.5, 1.7, 0.6, 1.2, 0.0]
+    g = native([bike], ["bicycle"], [[0.0, 0.0]], racks=[[3.0, 3.0, 0.5, 4.0, 2.0, 1.0, 0.0]])
+    assert nuscenes_eval([g], [det([bike], ["bicycle"], [[0.0, 0.0]])], ["bicycle"])["classes"]
