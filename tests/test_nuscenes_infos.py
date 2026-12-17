@@ -232,3 +232,54 @@ def torch_equal(a, b):
     import torch
 
     return bool(torch.equal(a, b))
+
+
+def test_velocity_output_through_targets_loss_and_decoding():
+    """ADR-013 step 3: model.velocity adds (vx, vy) to the box code, trained as is and decoded."""
+    import torch
+
+    from perceptnet.models.lidar_branch import PointPillars, PointPillarsConfig, decode_box_predictions
+    from perceptnet.models.losses import PointPillarsLoss
+    from perceptnet.models.postprocess import decode_detections
+    from perceptnet.training import PointPillarsTargetCollator, build_assigner, lidar_training_step
+
+    cfg = PointPillarsConfig(num_point_features=5, voxel_size=(0.4, 0.4, 8.0), pc_range=(-12.8, -12.8, -3.0, 12.8,
+                             12.8, 5.0), max_pillars=2000, max_points_per_pillar=8, num_classes=2,
+                             anchor_sizes=[[4.6, 1.9, 1.7], [0.7, 0.6, 1.8]], anchor_z=[0.9, 0.9],
+                             backbone_layer_nums=(1, 1, 1), bev_pad_multiple=8, velocity=True)
+    assert cfg.box_code_size == 9 and PointPillarsConfig().box_code_size == 7
+    model = PointPillars(cfg)
+    assert model.head.conv_box.out_channels == cfg.num_anchors_per_loc * 9
+    boxes = torch.tensor([[5.0, 2.0, 0.9, 4.6, 1.9, 1.7, 0.1], [-4.0, -6.0, 0.9, 0.7, 0.6, 1.8, 1.4]])
+    vel = torch.tensor([[6.0, -1.0], [0.0, 1.2]])
+    rng = np.random.default_rng(0)
+    pts = torch.from_numpy(np.c_[rng.uniform(-12, 12, (3000, 2)), rng.uniform(-2, 3, 3000),
+                                 rng.uniform(0, 1, 3000), rng.uniform(0, 0.5, 3000)].astype(np.float32))
+    sample = {"frame_id": "t", "points": pts, "boxes_3d": boxes, "labels": torch.tensor([0, 1]), "velocity": vel}
+    collate = PointPillarsTargetCollator(cfg, build_assigner({"class_pos_iou": [0.6, 0.5],
+                                                              "class_neg_iou": [0.45, 0.35]}, cfg))
+    batch = collate([sample])
+    bt, ct = batch["box_targets"][0], batch["cls_targets"][0]
+    assert bt.shape[-1] == 9
+    pos = ct >= 0
+    assert pos.any()
+    # positives carry their object's velocity, and decoding the targets gives the boxes back
+    collate._ensure_anchors()
+    dec = decode_box_predictions(bt[pos], collate._anchors[pos])
+    for row in dec:
+        k = int(torch.argmin(torch.linalg.norm(boxes[:, :2] - row[:2], dim=1)))
+        assert torch.allclose(row[:6], boxes[k, :6], atol=1e-4) and torch.allclose(row[7:], vel[k])
+    loss_fn = PointPillarsLoss(num_classes=2, code_weights=[1, 1, 1, 1, 1, 1, 1, 0.2, 0.2], normalize="frame")
+    losses = lidar_training_step(model, batch, loss_fn, torch.device("cpu"))
+    losses["loss"].backward()
+    assert torch.isfinite(losses["loss"]) and model.head.conv_box.weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="code_weights"):
+        lidar_training_step(model, batch, PointPillarsLoss(num_classes=2, code_weights=[1] * 7), torch.device("cpu"))
+    with pytest.raises(ValueError, match="velocity"):
+        collate([{k: v for k, v in sample.items() if k != "velocity"}])
+    # decoding detections returns the velocity alongside the 7-number boxes
+    A = len(collate._anchors)
+    cls = torch.full((A, 2), -9.0)
+    cls[pos.nonzero()[0, 0], ct[pos][0]] = 5.0
+    det = decode_detections(cls, bt.clone(), None, collate._anchors)
+    assert det["boxes"].shape == (1, 7) and det["velocity"].shape == (1, 2)

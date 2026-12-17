@@ -75,6 +75,14 @@ class PointPillarsConfig:
     # frame, where with 100 mostly empty slots per pillar BatchNorm acts like instance
     # normalization. Evaluation (running statistics) gives the same output either way.
     pfn_batch_norm: str = "frame"
+    # Regress each box's ground-plane velocity (vx, vy) as two more box numbers (nuScenes,
+    # ADR-013). They are predicted directly, not relative to the anchor.
+    velocity: bool = False
+
+    @property
+    def box_code_size(self) -> int:
+        """Numbers per box: x, y, z, l, w, h, heading, then vx, vy with ``velocity``."""
+        return 9 if self.velocity else 7
 
     @property
     def grid_size(self):
@@ -299,7 +307,7 @@ class AnchorHead(nn.Module):
         self.cfg = cfg
         n_anchor = cfg.num_anchors_per_loc
         self.conv_cls = nn.Conv2d(in_channels, n_anchor * cfg.num_classes, 1)
-        self.conv_box = nn.Conv2d(in_channels, n_anchor * 7, 1)
+        self.conv_box = nn.Conv2d(in_channels, n_anchor * cfg.box_code_size, 1)
         self.conv_dir = nn.Conv2d(in_channels, n_anchor * cfg.num_dir_bins, 1)
         self.init_weights()
 
@@ -396,12 +404,14 @@ def decode_box_predictions(box_preds: torch.Tensor, anchors: torch.Tensor) -> to
     """Decode SECOND-style box residuals to absolute boxes.
 
     Args:
-        box_preds: ``(num_anchors, 7)`` residuals ``(dx, dy, dz, dl, dw, dh, dtheta)``.
+        box_preds: ``(num_anchors, 7)`` residuals ``(dx, dy, dz, dl, dw, dh, dtheta)``, or
+            ``(num_anchors, 9)`` with a velocity ``(vx, vy)`` predicted directly (returned as is).
         anchors: ``(num_anchors, 7)`` anchor boxes.
     """
     xa, ya, za, dxa, dya, dza, ra = anchors.unbind(-1)
     diag = torch.sqrt(dxa ** 2 + dya ** 2)
-    tx, ty, tz, tdx, tdy, tdz, tr = box_preds.unbind(-1)
+    extra = box_preds[..., 7:]
+    tx, ty, tz, tdx, tdy, tdz, tr = box_preds[..., :7].unbind(-1)
     x = tx * diag + xa
     y = ty * diag + ya
     z = tz * dza + za
@@ -409,7 +419,8 @@ def decode_box_predictions(box_preds: torch.Tensor, anchors: torch.Tensor) -> to
     dy = torch.exp(tdy) * dya
     dz = torch.exp(tdz) * dza
     r = tr + ra
-    return torch.stack([x, y, z, dx, dy, dz, r], dim=-1)
+    boxes = torch.stack([x, y, z, dx, dy, dz, r], dim=-1)
+    return torch.cat([boxes, extra], dim=-1) if extra.shape[-1] else boxes
 
 
 # --------------------------------------------------------------------------- #

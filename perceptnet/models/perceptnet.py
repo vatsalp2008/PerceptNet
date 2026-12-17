@@ -69,7 +69,7 @@ def flatten_head(out: dict, cfg):
     def flat(t, last):
         return t.permute(0, 2, 3, 1).reshape(-1, last)
 
-    return (flat(out["cls_preds"], cfg.num_classes), flat(out["box_preds"], 7),
+    return (flat(out["cls_preds"], cfg.num_classes), flat(out["box_preds"], getattr(cfg, "box_code_size", 7)),
             flat(out["dir_preds"], cfg.num_dir_bins), H, W)
 
 

@@ -149,6 +149,7 @@ class AnchorTargetAssigner:
         anchor_classes: Optional[torch.Tensor] = None,
         ignore_boxes: Optional[torch.Tensor] = None,
         ignore_labels: Optional[torch.Tensor] = None,
+        gt_velocity: Optional[torch.Tensor] = None,
     ) -> dict:
         """Args:
             anchors: ``(A, 7)``.
@@ -161,13 +162,15 @@ class AnchorTargetAssigner:
                 from (e.g. thinned below their minimum points by point dropout): background
                 anchors overlapping one (IoU at least the class's negative threshold) are
                 ignored instead of trained as background.
+            gt_velocity: optional ``(M, 2)`` ground-plane velocities (nuScenes, ADR-013): the box
+                targets then have nine columns, the matched object's (vx, vy) last, as is.
 
         Returns dict of ``cls_targets (A,)`` (-1 background, >=0 class; -2 ignore),
-        ``box_targets (A, 7)``, ``dir_targets (A,)``, ``reg_mask (A,)`` bool.
+        ``box_targets (A, 7)`` (or 9 with ``gt_velocity``), ``dir_targets (A,)``, ``reg_mask (A,)`` bool.
         """
         A = anchors.shape[0]
         cls_targets = torch.full((A,), -1, dtype=torch.long)
-        box_targets = torch.zeros((A, 7), dtype=torch.float32)
+        box_targets = torch.zeros((A, 7 if gt_velocity is None else 9), dtype=torch.float32)
         dir_targets = torch.zeros((A,), dtype=torch.long)
 
         gt_boxes = torch.as_tensor(gt_boxes, dtype=torch.float32).reshape(-1, 7)
@@ -204,7 +207,9 @@ class AnchorTargetAssigner:
         if len(pos_idx):
             m = torch.from_numpy(matched_gt)[pos_idx]
             cls_targets[pos_idx] = gt_labels[m]
-            box_targets[pos_idx] = encode_box_residuals(gt_boxes[m], anchors[pos_idx].float().cpu())
+            box_targets[pos_idx, :7] = encode_box_residuals(gt_boxes[m], anchors[pos_idx].float().cpu())
+            if gt_velocity is not None:
+                box_targets[pos_idx, 7:] = torch.as_tensor(gt_velocity, dtype=torch.float32).reshape(-1, 2)[m]
             dir_targets[pos_idx] = direction_targets(gt_boxes[m][:, 6], self.dir_offset, self.num_dir_bins)
 
         self._ignore_regions(anchors, cls_targets, ignore_boxes, ignore_labels, anchor_classes)

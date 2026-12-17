@@ -99,12 +99,13 @@ def decode_detections(
 
     Args:
         cls_preds: ``(A, num_classes)`` logits.
-        box_preds: ``(A, 7)`` residuals.
+        box_preds: ``(A, 7)`` residuals, or ``(A, 9)`` with a velocity (nuScenes, ADR-013).
         dir_preds: ``(A, num_dir_bins)`` direction logits, or ``None`` to skip.
         anchors: ``(A, 7)``.
 
     Returns ``{boxes (N,7), scores (N,), labels (N,), anchor_idx (N,)}`` sorted by
-    descending score; ``anchor_idx`` indexes the input anchors.
+    descending score, plus ``velocity (N, 2)`` for a model that predicts it; ``anchor_idx``
+    indexes the input anchors.
     """
     with stage("decode"):
         scores_all = torch.sigmoid(cls_preds)
@@ -115,6 +116,8 @@ def decode_detections(
         idx = idx[torch.sort(scores[idx], descending=True, stable=True).indices[:nms_pre]]
 
         boxes = decode_box_predictions(box_preds[idx], anchors[idx])
+        velocity = boxes[:, 7:9] if boxes.shape[1] > 7 else None
+        boxes = boxes[:, :7]
         if dir_preds is not None:
             boxes = apply_direction(boxes, dir_preds[idx], dir_offset, num_dir_bins)
         scores, labels = scores[idx], labels[idx]
@@ -122,4 +125,7 @@ def decode_detections(
     with stage("nms"):
         keep = nms_bev(boxes, scores, None if class_agnostic else labels, nms_iou,
                        rotated=rotated_nms)[:max_detections]
-    return {"boxes": boxes[keep], "scores": scores[keep], "labels": labels[keep], "anchor_idx": idx[keep]}
+    det = {"boxes": boxes[keep], "scores": scores[keep], "labels": labels[keep], "anchor_idx": idx[keep]}
+    if velocity is not None:
+        det["velocity"] = velocity[keep]
+    return det

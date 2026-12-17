@@ -70,8 +70,12 @@ class PointPillarsLoss(torch.nn.Module):
 
     def __init__(self, num_classes: int = 3, cls_weight: float = 1.0,
                  box_weight: float = 2.0, dir_weight: float = 0.2, sin_difference: bool = True,
-                 normalize: str = "batch"):
+                 normalize: str = "batch", code_weights=None):
         super().__init__()
+        # per box number, e.g. nine with a velocity: [1, 1, 1, 1, 1, 1, 1, 0.2, 0.2] (OpenPCDet's
+        # nuScenes PointPillars). None weighs every number 1.
+        self.register_buffer("code_weights", None if code_weights is None
+                             else torch.as_tensor(code_weights, dtype=torch.float32), persistent=False)
         if normalize not in ("batch", "frame"):
             raise ValueError(f"normalize must be 'batch' or 'frame', got {normalize!r}")
         self.num_classes = num_classes
@@ -113,6 +117,12 @@ class PointPillarsLoss(torch.nn.Module):
             bp, bt = box_preds[positives], box_targets[positives]
             if self.sin_difference:
                 bp, bt = add_sin_difference(bp, bt)
+            if self.code_weights is not None:
+                if len(self.code_weights) != bp.shape[-1]:
+                    raise ValueError(f"loss.code_weights has {len(self.code_weights)} numbers, the boxes "
+                                     f"{bp.shape[-1]}")
+                cw = self.code_weights.to(bp.device)
+                bp, bt = bp * cw, bt * cw                   # smooth-L1 of scaled numbers, as OpenPCDet
             if weight is None:
                 box_loss = smooth_l1_loss(bp, bt, reduction="sum") * scale
                 dir_loss = F.cross_entropy(dir_preds[positives], dir_targets[positives])

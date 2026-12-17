@@ -88,9 +88,13 @@ class PointPillarsTargetCollator:
 
     def __call__(self, batch: List[Dict]) -> Dict:
         self._ensure_anchors()
+        velocity = getattr(self.cfg, "velocity", False)
+        if velocity and any("velocity" not in s for s in batch):
+            raise ValueError("model.velocity is on, but the samples carry no velocity (a nuScenes dataset has them)")
         targets = [
             self.assigner.assign(self._anchors, s["boxes_3d"], s["labels"], self._anchor_classes,
-                                 ignore_boxes=s.get("ignore_boxes"), ignore_labels=s.get("ignore_labels"))
+                                 ignore_boxes=s.get("ignore_boxes"), ignore_labels=s.get("ignore_labels"),
+                                 gt_velocity=s["velocity"] if velocity else None)
             for s in batch
         ]
         return {
@@ -134,7 +138,7 @@ def lidar_training_step(model, batch: Dict, loss_fn, device) -> Dict[str, torch.
     return loss_fn(
         cls_p.float(), box_p.float(), dir_p.float(),
         batch["cls_targets"].reshape(-1).to(device, non_blocking=True),
-        batch["box_targets"].reshape(-1, 7).to(device, non_blocking=True),
+        batch["box_targets"].reshape(-1, getattr(model.cfg, "box_code_size", 7)).to(device, non_blocking=True),
         batch["dir_targets"].reshape(-1).to(device, non_blocking=True),
         batch_size=len(batch["points"]),
     )
