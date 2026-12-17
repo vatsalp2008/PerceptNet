@@ -57,10 +57,12 @@ def nusc(tmp_path):
         "sample": [{"token": "k0", "timestamp": 1_000_000, "prev": "", "next": "k1", "scene_token": "sc"},
                    {"token": "k1", "timestamp": 1_500_000, "prev": "k0", "next": "", "scene_token": "sc"}],
         "category": [{"token": "c_car", "name": "vehicle.car"}, {"token": "c_ped", "name": "human.pedestrian.adult"},
-                     {"token": "c_dog", "name": "animal"}, {"token": "c_cone", "name": "movable_object.trafficcone"}],
+                     {"token": "c_dog", "name": "animal"}, {"token": "c_cone", "name": "movable_object.trafficcone"},
+                     {"token": "c_rack", "name": "static_object.bicycle_rack"}],
         "attribute": [{"token": "a_moving", "name": "vehicle.moving"}],
         "instance": [{"token": "i_car", "category_token": "c_car"}, {"token": "i_ped", "category_token": "c_ped"},
-                     {"token": "i_dog", "category_token": "c_dog"}, {"token": "i_cone", "category_token": "c_cone"}],
+                     {"token": "i_dog", "category_token": "c_dog"}, {"token": "i_cone", "category_token": "c_cone"},
+                     {"token": "i_rack", "category_token": "c_rack"}],
     }
     order = ["s3", "s2", "s1", "k0", "k1"]           # the LiDAR's sample_data chain, oldest first
     tables["sample_data"] = [
@@ -89,6 +91,9 @@ def nusc(tmp_path):
         {"token": "a_cone", "sample_token": "k1", "instance_token": "i_cone", "visibility_token": "4",
          "attribute_tokens": [], "translation": [110.0, 205.0, 0.4], "size": [0.4, 0.4, 0.8],
          "rotation": yaw_quat(0.0), "num_lidar_pts": 0, "num_radar_pts": 0, "prev": "", "next": ""},
+        {"token": "a_rack", "sample_token": "k0", "instance_token": "i_rack", "visibility_token": "4",
+         "attribute_tokens": [], "translation": list(to_global([4.0, 6.0, 0.5], "k0")), "size": [2.0, 5.0, 1.0],
+         "rotation": POSES["k0"][1], "num_lidar_pts": 30, "num_radar_pts": 0, "prev": "", "next": ""},
     ]
     for name, rows in tables.items():
         (v / f"{name}.json").write_text(json.dumps(rows))
@@ -103,7 +108,9 @@ def test_keyframes_scenes_and_classes(nusc):
     r0, r1 = records(nusc)
     assert [r["token"] for r in (r0, r1)] == ["k0", "k1"]
     assert (r0["scene"], r0["location"], r0["description"]) == ("scene-0001", "singapore-onenorth", "Night, rain, turn")
-    assert list(r0["gt_names"]) == ["car", "pedestrian"]           # the dog is not a detection class
+    assert list(r0["gt_names"]) == ["car", "pedestrian"]           # the dog and the rack are not detection classes
+    np.testing.assert_allclose(r0["bike_racks"], [[4.0, 6.0, 0.5, 5.0, 2.0, 1.0, 0.0]], atol=1e-4)
+    assert r1["bike_racks"].shape == (0, 7)
     assert list(r1["gt_names"]) == ["car", "traffic_cone"]
     assert list(r0["num_lidar_pts"]) == [120, 9] and list(r0["num_radar_pts"]) == [3, 0]
     assert list(r0["attributes"]) == ["vehicle.moving", ""] and list(r0["visibility"]) == [4, 2]

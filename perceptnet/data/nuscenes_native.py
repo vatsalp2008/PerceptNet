@@ -133,7 +133,8 @@ class NuScenesNativeDataset:
                 "name": names[keep], "boxes_lidar": np.asarray(rec["gt_boxes"], dtype=np.float64)[keep],
                 "velocity": np.asarray(rec["gt_velocity"], dtype=np.float64)[keep],
                 "attributes": np.asarray(rec["attributes"], dtype=object)[keep],
-                "num_points": (np.asarray(rec["num_lidar_pts"]) + np.asarray(rec["num_radar_pts"]))[keep]}
+                "num_points": (np.asarray(rec["num_lidar_pts"]) + np.asarray(rec["num_radar_pts"]))[keep],
+                "bike_racks": np.asarray(rec.get("bike_racks", np.zeros((0, 7))), dtype=np.float64).reshape(-1, 7)}
 
     def __getitem__(self, key) -> Dict:
         epoch, idx = key if isinstance(key, tuple) else (None, key)

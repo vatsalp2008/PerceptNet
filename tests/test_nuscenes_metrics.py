@@ -75,3 +75,70 @@ def test_missed_class_scores_zero_with_unit_errors():
     p = res["classes"]["Pedestrian"]
     assert p["mAP"] == 0.0 and (p["ATE"], p["ASE"], p["AOE"]) == (1.0, 1.0, 1.0)
     assert res["summary"]["mAP"] == pytest.approx(50.0) and res["summary"]["mATE"] == pytest.approx(0.5)
+
+
+def native(boxes, names, vel, attrs=None, points=None, racks=None):
+    boxes = np.array(boxes, dtype=float).reshape(-1, 7)
+    a = {"name": np.array(names, dtype=object), "boxes_lidar": boxes, "velocity": np.array(vel, dtype=float),
+         "attributes": np.array(attrs or [""] * len(boxes), dtype=object),
+         "num_points": np.array(points or [10] * len(boxes))}
+    if racks is not None:
+        a["bike_racks"] = np.array(racks, dtype=float).reshape(-1, 7)
+    return a
+
+
+def det(boxes, names, vel, scores=None):
+    from perceptnet.evaluation.nuscenes_metrics import default_attribute
+
+    boxes = np.array(boxes, dtype=float).reshape(-1, 7)
+    return {"name": np.array(names, dtype=object), "boxes_lidar": boxes, "velocity": np.array(vel, dtype=float),
+            "attribute": np.array([default_attribute(n, v) for n, v in zip(names, vel)], dtype=object),
+            "score": np.array(scores or [0.9] * len(boxes))}
+
+
+CONE = [5.0, 5.0, 0.4, 0.4, 0.4, 0.8, 0.0]
+BARRIER = [8.0, -4.0, 0.5, 2.0, 0.5, 1.0, 0.0]
+
+
+def test_velocity_attribute_errors_and_nds():
+    from perceptnet.evaluation.nuscenes_metrics import NOT_MEASURED, default_attribute
+
+    names = ["car", "traffic_cone", "barrier"]
+    g = native([CAR, CONE, BARRIER], names, [[5.0, 0.0], [np.nan, np.nan], [np.nan, np.nan]],
+               attrs=["vehicle.moving", "", ""])
+    d = det([CAR, CONE, BARRIER], names, [[3.0, 0.0], [0.0, 0.0], [0.0, 0.0]])
+    res = nuscenes_eval([g], [d], names)
+    car = res["classes"]["car"]
+    assert car["AVE"] == pytest.approx(2.0) and car["AAE"] == pytest.approx(0.0)   # 3 m/s vs 5: moving, right
+    assert np.isnan(res["classes"]["traffic_cone"]["AVE"]) and np.isnan(res["classes"]["traffic_cone"]["AOE"])
+    assert np.isnan(res["classes"]["barrier"]["AAE"]) and not np.isnan(res["classes"]["barrier"]["AOE"])
+    assert NOT_MEASURED["traffic_cone"] == {"AOE", "AVE", "AAE"}
+    s = res["summary"]
+    assert s["mAP"] == pytest.approx(100.0) and s["mAVE"] == pytest.approx(2.0)        # cones/barriers skipped
+    want = 100 * (5 * 1.0 + (1 - 0) + (1 - 0) + (1 - 0) + (1 - min(1, 2.0)) + (1 - 0)) / 10
+    assert s["NDS"] == pytest.approx(want)
+    # a slow car reads as parked, a wrong attribute costs 1
+    slow = det([CAR], ["car"], [[0.1, 0.0]])
+    assert default_attribute("car", [0.1, 0.0]) == "vehicle.parked"
+    assert nuscenes_eval([native([CAR], ["car"], [[5.0, 0.0]], ["vehicle.moving"])], [slow],
+                         ["car"])["classes"]["car"]["AAE"] == pytest.approx(1.0)
+    # ground truth without a velocity is left out of AVE (devkit's NaN-aware running mean)
+    nan_gt = native([CAR], ["car"], [[np.nan, np.nan]], ["vehicle.parked"])
+    assert nuscenes_eval([nan_gt], [det([CAR], ["car"], [[9.0, 0.0]])], ["car"])["classes"]["car"]["AVE"] == 1.0
+
+
+def test_two_wheelers_in_a_bicycle_rack_are_not_counted():
+    bike = [3.0, 3.0, 0.5, 1.7, 0.6, 1.2, 0.0]
+    rack = [3.0, 3.0, 0.5, 4.0, 2.0, 1.0, 0.0]
+    g = native([bike], ["bicycle"], [[0.0, 0.0]], racks=[rack])
+    assert nuscenes_eval([g], [det([bike], ["bicycle"], [[0.0, 0.0]])], ["bicycle"])["classes"] == {}
+    g_free = native([bike], ["bicycle"], [[0.0, 0.0]], racks=[[30.0, 30.0, 0.5, 4.0, 2.0, 1.0, 0.0]])
+    assert nuscenes_eval([g_free], [det([bike], ["bicycle"], [[0.0, 0.0]])],
+                         ["bicycle"])["classes"]["bicycle"]["mAP"] == pytest.approx(100.0)
+
+
+def test_native_class_ranges():
+    far_cone = [0.0, 35.0, 0.4, 0.4, 0.4, 0.8, 0.0]          # cones count to 30 m
+    res = nuscenes_eval([native([far_cone], ["traffic_cone"], [[0.0, 0.0]])],
+                        [det([far_cone], ["traffic_cone"], [[0.0, 0.0]])], ["traffic_cone"])
+    assert res["classes"] == {}

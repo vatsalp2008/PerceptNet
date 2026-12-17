@@ -12,7 +12,8 @@ A record holds:
 * ``gt_boxes`` ``(N, 7)``: x, y, z (center), l, w, h, yaw; ``gt_velocity`` ``(N, 2)``: vx, vy in
   m/s in the same frame, NaN where the devkit's ``box_velocity`` gives none; ``gt_names``: the
   devkit's 10 detection classes (annotations of other categories are dropped); point counts,
-  attributes, visibility and instance tokens.
+  attributes, visibility and instance tokens; ``bike_racks`` ``(K, 7)``, for the evaluation's
+  bicycle-rack filter.
 * The scene's name, location and description (night and rain are read from it).
 
 ``box_velocity`` follows ``nuscenes.NuScenes.box_velocity``: the difference between the previous
@@ -52,6 +53,7 @@ CATEGORY_TO_DETECTION = {
     "vehicle.truck": "truck",
 }
 MAX_TIME_DIFF = 1.5          # s, nuscenes.NuScenes.box_velocity
+BIKE_RACK = "static_object.bicycle_rack"     # the devkit's evaluation drops two-wheelers inside one
 
 
 def read_scene_split(split) -> List[str]:
@@ -145,15 +147,23 @@ def make_record(tables: NuScenesTables, token: str, max_sweeps: int = 10) -> dic
                        "time_lag": float(1e-6 * (t_key - sd["timestamp"]))})
 
     boxes, velocity, names, n_lidar, n_radar, attrs, visibility, instances = [], [], [], [], [], [], [], []
+    racks = []
     R_ego_global = T_ego_global[:3, :3]
-    for a in tables.annotations_of.get(token, []):
-        name = CATEGORY_TO_DETECTION.get(tables.instance_category[a["instance_token"]])
-        if name is None:
-            continue
+
+    def to_frame(a):
         center = T_ego_global @ np.r_[np.asarray(a["translation"], dtype=np.float64), 1.0]
         R = R_ego_global @ quaternion_to_matrix(a["rotation"])
         width, length, height = a["size"]
-        boxes.append([center[0], center[1], center[2], length, width, height, np.arctan2(R[1, 0], R[0, 0])])
+        return [center[0], center[1], center[2], length, width, height, np.arctan2(R[1, 0], R[0, 0])]
+
+    for a in tables.annotations_of.get(token, []):
+        category = tables.instance_category[a["instance_token"]]
+        if category == BIKE_RACK:
+            racks.append(to_frame(a))
+        name = CATEGORY_TO_DETECTION.get(category)
+        if name is None:
+            continue
+        boxes.append(to_frame(a))
         velocity.append((R_ego_global @ tables.box_velocity(a))[:2])
         names.append(name)
         n_lidar.append(int(a["num_lidar_pts"]))
@@ -180,6 +190,7 @@ def make_record(tables: NuScenesTables, token: str, max_sweeps: int = 10) -> dic
         "attributes": np.asarray(attrs, dtype=object),
         "visibility": np.asarray(visibility, dtype=np.int64),
         "instance_tokens": np.asarray(instances, dtype=object),
+        "bike_racks": np.asarray(racks, dtype=np.float32).reshape(-1, 7),
     }
 
 
