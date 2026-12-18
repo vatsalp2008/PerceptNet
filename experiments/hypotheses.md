@@ -1091,3 +1091,27 @@ sequences, so no number below is a score, and nothing here is chosen from it.
     model's pre-registration.
   - `N1-pp-nus-train-s0` (finished, epoch 24) is therefore scored once on val
     (`cluster/explorer/nuscenes_final_eval.sbatch`).
+- **Val, once (2026-12-18): parity passes.** `N1-pp-nus-train-s0`, 6,019 keyframes of the 150 val
+  scenes (`outputs/eval/N1-pp-nus-train-s0_nuscenes_val.json`; logged in the val ledger): **mAP
+  39.05 (≥ 34.33), NDS 52.86 (≥ 49.1)**. The official devkit scores the same detections
+  identically (every AP and TP error within 0.001).
+
+  | Class | AP | ATE | ASE | AOE | AVE | AAE |
+  |---|---|---|---|---|---|---|
+  | car | 80.37 | 0.190 | 0.151 | 0.127 | 0.283 | 0.214 |
+  | pedestrian | 67.58 | 0.155 | 0.278 | 0.461 | 0.303 | 0.088 |
+  | bus | 58.03 | 0.407 | 0.181 | 0.129 | 0.445 | 0.214 |
+  | truck | 45.39 | 0.373 | 0.193 | 0.143 | 0.284 | 0.271 |
+  | barrier | 38.76 | 0.554 | 0.295 | 0.061 | – | – |
+  | trailer | 29.68 | 0.612 | 0.219 | 0.683 | 0.234 | 0.192 |
+  | motorcycle | 29.18 | 0.265 | 0.246 | 0.593 | 0.779 | 0.147 |
+  | traffic cone | 28.97 | 0.234 | 0.365 | – | – | – |
+  | construction vehicle | 11.44 | 0.849 | 0.480 | 1.126 | 0.134 | 0.304 |
+  | bicycle | 1.09 | 0.327 | 0.264 | 0.847 | 0.383 | 0.040 |
+
+  - Means: mATE 0.397 m, mASE 0.267, mAOE 0.463 rad, mAVE 0.356 m/s, mAAE 0.184.
+  - Night (602 keyframes): mAP 37.45, NDS 50.88. Rain (1,088 keyframes): mAP 36.63, NDS 51.96.
+  - Bicycles stay near zero (1.09), as on dev and as in the nuScenes paper's PointPillars.
+  - Per the plan, this makes a v2.0.0 candidate (`perceptnet-nuscenes`); the owner is asked
+    before any release. Next steps (class-balanced sampling, GT sampling, a multi-head) are each
+    pre-registered on dev.

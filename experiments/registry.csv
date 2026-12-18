@@ -29,3 +29,5 @@ B3-pp-p3-core-s2,B3,pp,p3,train_core,dev,2,done,73.06,57.88,76.31,69.08,A10's ba
 B3-pp-p3-core-s3,B3,pp,p3,train_core,dev,3,done,73.27,54.57,71.81,66.55,A10's baseline arm (fresh seed); LiDAR-only -10% at 50% dropout
 A10-pp-paintped-core-s2,A10,pp,paintped,train_core,dev,2,done,72.55,56.55,76.93,68.68,pedestrian-only box painting + 50% paint dropout; paint zeroed 72.56 / 52.32 / 76.81; -7% at 50% dropout; not adopted
 A10-pp-paintped-core-s3,A10,pp,paintped,train_core,dev,3,done,73.59,57.16,74.35,68.37,pedestrian-only box painting + 50% paint dropout; paint zeroed 73.76 / 51.39 / 74.90; -6% at 50% dropout; not adopted
+N1-pp-nus-core-s0,N1,pp-nus,n1,nuscenes_train_core,nuscenes_dev,0,done,,,,,nuScenes dev (70 scenes) epoch 24: mAP 39.33 / NDS 52.15; car 80.19 / ped 68.69 / bicycle 0.10; dev gate passes
+N1-pp-nus-train-s0,N1,pp-nus,n1,nuscenes_train,nuscenes_val,0,done,,,,,nuScenes val once: mAP 39.05 / NDS 52.86 (devkit agrees); night 37.45 / 50.88; rain 36.63 / 51.96; parity (34.33 / 49.1) passes
