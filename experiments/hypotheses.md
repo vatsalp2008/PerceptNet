@@ -1079,3 +1079,15 @@ sequences, so no number below is a score, and nothing here is chosen from it.
   - The model-zoo tables do not state their split. The nuScenes paper's table is on val, and the
     repositories evaluate on val by default.
   - The scratch purge (ADR-013) may force a re-download partway through.
+- **Dev gate (2026-12-17): passes.** `N1-pp-nus-core-s0` at epoch 24 (`last_eval.json`, 70 dev
+  scenes): NDS 52.15 (≥ 44), mAP 39.33 (≥ 28), every class AP above 0.
+  - AP per class: car 80.19, pedestrian 68.69, bus 54.13, truck 45.74, trailer 35.98,
+    motorcycle 32.59, barrier 31.27, traffic cone 25.26, construction vehicle 19.37, bicycle 0.10.
+  - TP errors: mATE 0.41 m, mASE 0.26, mAOE 0.55 rad, mAVE 0.33 m/s, mAAE 0.20.
+  - Night: NDS 48.96, mAP 39.59 (326 keyframes). Rain: mAP 30.68 (567 keyframes).
+  - Bicycle clears "above 0" by 0.10 AP on 752 objects: it passes as written, but bicycles are
+    barely detected. One head without class balancing (no CBGS, no GT sampling) is the likely cause;
+    the nuScenes paper's PointPillars is also near zero on bicycles (1.1 AP, test set, its Table 7). A fix belongs to the next
+    model's pre-registration.
+  - `N1-pp-nus-train-s0` (finished, epoch 24) is therefore scored once on val
+    (`cluster/explorer/nuscenes_final_eval.sbatch`).
